@@ -162,9 +162,11 @@ def make_asymmetric(n: int = 96) -> Mesh:
     (flattening that side).
 
     ``uv_mesh`` uses the spherical angles of each final vertex about the origin
-    (the ellipsoid centre): phi = atan2(y, x), theta = arccos(z / r), as
-    (phi, theta) * mean_radius / 0.1 m, where mean_radius = mean of the
-    semi-axes. phi jumps at the +/-pi seam; texturing treats it as periodic.
+    (the ellipsoid centre) with the polar axis along y: phi = atan2(z, x),
+    theta = arccos(y / r), as (phi, theta) * mean_radius / 0.1 m, where
+    mean_radius = mean of the semi-axes. The uv poles are at +/-y (top and
+    bottom when y is vertical, e.g. on a turntable about y) and phi jumps at the
+    +/-pi seam on the -x (flattened) side; texturing treats it as periodic.
     """
     n_phi, n_th = n, max(n // 2, 2)
     phi = np.arange(n_phi) * 2 * np.pi / n_phi
@@ -194,7 +196,7 @@ def make_asymmetric(n: int = 96) -> Mesh:
             faces.append((b, c, d))
 
     rad = np.linalg.norm(v, axis=1)
-    phi_v = np.arctan2(v[:, 1], v[:, 0])
-    th_v = np.arccos(np.clip(v[:, 2] / rad, -1, 1))
+    phi_v = np.arctan2(v[:, 2], v[:, 0])
+    th_v = np.arccos(np.clip(v[:, 1] / rad, -1, 1))
     uv = np.stack([phi_v, th_v], axis=1) * (_ASYM_AXES.mean() / _ASYM_TILE_M)
     return Mesh(v, np.array(faces, dtype=np.int32), {"uv_mesh": uv})

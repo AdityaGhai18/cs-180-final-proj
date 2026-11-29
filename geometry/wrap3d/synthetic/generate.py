@@ -30,7 +30,7 @@ import cv2
 import numpy as np
 
 from ..data.clip import frames_sha256
-from ..groundtruth.mesh_projection import dense_gt_frame, landmarks_from_mesh
+from ..groundtruth.mesh_projection import dense_gt_frame, landmarks_from_mesh, vertex_normals
 from ..groundtruth.schema import save_landmarks
 from ..mesh import Mesh, make_asymmetric, make_cylinder, make_plane
 from ..render import Open3DRaycastRenderer, RenderOutput
@@ -70,13 +70,7 @@ def object_diameter(mesh: Mesh) -> float:
 
 
 def _with_vertex_normals(mesh: Mesh) -> Mesh:
-    tri = mesh.vertices[mesh.faces]
-    fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])  # area-weighted
-    vn = np.zeros_like(mesh.vertices)
-    for k in range(3):
-        np.add.at(vn, mesh.faces[:, k], fn)
-    vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-12)
-    return Mesh(mesh.vertices, mesh.faces, {**mesh.attributes, "vnormal": vn})
+    return Mesh(mesh.vertices, mesh.faces, {**mesh.attributes, "vnormal": vertex_normals(mesh)})
 
 
 def _composite_mask(ro: RenderOutput, rb: RenderOutput) -> np.ndarray:

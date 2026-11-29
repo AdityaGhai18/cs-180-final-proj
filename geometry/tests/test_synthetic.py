@@ -2,6 +2,7 @@ from dataclasses import replace
 
 import cv2
 import numpy as np
+import pytest
 
 from wrap3d.camera import invert_pose, project, transform
 from wrap3d.data.synthetic import load_synthetic
@@ -59,6 +60,35 @@ def test_uv_ref_constant_for_surface_point(tiny_scene):
         assert np.max(np.abs(sampled - expected), initial=0.0) < 1e-3, f"frame {t}"
         n_checked.append(len(px))
     assert n_checked[0] == 20 and min(n_checked) >= 3, n_checked
+
+
+def test_uv_ref_nan_on_newly_revealed_surface(tiny_scene):
+    """Frame-0 rule: at the last turntable frame, visible surface that faced away
+    from the frame-0 camera has no reference coordinate."""
+    clip = tiny_scene("cylinder", "turntable")
+    gt = clip.dense_gt
+    mesh = object_mesh("cylinder")
+    radius = float(np.hypot(mesh.vertices[0, 0], mesh.vertices[0, 2]))
+    T0 = gt.frame(0).T_cam_obj
+    f = gt.frame(gt.n_frames - 1)
+    ys, xs = np.nonzero(f.visible)
+    X = _ray_cylinder(clip.K, f.T_cam_obj, np.stack([xs, ys], 1).astype(float), radius)
+    n = X * np.array([1.0, 0.0, 1.0]) / radius
+    to_cam0 = invert_pose(T0)[:3, 3] - X
+    facing0 = np.sum(n * to_cam0, axis=1) / np.linalg.norm(to_cam0, axis=1)
+    hidden0 = facing0 < -0.05
+    seen0 = facing0 > 0.1
+    assert hidden0.sum() > 50
+    assert np.isnan(f.uv_ref[ys[hidden0], xs[hidden0]]).all()
+    assert np.isfinite(f.uv_ref[ys[seen0], xs[seen0]]).all(axis=1).mean() > 0.99
+
+
+@pytest.mark.parametrize("shape,trajectory", [("plane", "translate"), ("asymmetric", "cam_rot_center")])
+def test_landmarks_visible_without_occlusion(tiny_scene, shape, trajectory):
+    ls = tiny_scene(shape, trajectory).landmarks["synthetic"]
+    assert len(ls.landmarks) == 30
+    states = [s for lm in ls.landmarks for (_, _, s) in lm.track.values()]
+    assert len(states) == 30 * len(ls.frames) and set(states) == {"visible"}
 
 
 def test_pose_reprojects_onto_mask(tiny_scene):

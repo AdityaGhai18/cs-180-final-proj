@@ -49,7 +49,8 @@ def rot_y(deg: float) -> np.ndarray:
 
 # Base orientation of each primitive in the world. The cylinder's uv seam
 # (object +x) and the asymmetric shape's phi seam and flattened side (object -x)
-# face away from the camera, and stay hidden through a 60 deg turn.
+# face away from the camera, and stay hidden through a 60 deg turn. Both
+# shapes' uv poles lie on the object y axis (top and bottom), the turntable axis.
 BASE_ROTATION = {"plane": np.eye(3), "cylinder": rot_y(-90.0), "asymmetric": rot_y(90.0)}
 
 

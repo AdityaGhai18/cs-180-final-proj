@@ -7,6 +7,7 @@ rendered depth map (NaN where the object is not visible).
 """
 from __future__ import annotations
 
+import cv2
 import numpy as np
 
 from ..camera import Intrinsics, project, transform
@@ -16,16 +17,22 @@ from ..texture import Placement
 from .schema import DenseGTFrame, Landmark, LandmarkSet
 
 REL_TOL = 0.01
+EDGE_MARGIN_PX = 3
+MIN_FACING = 0.3
 
 
-def depth_test(K: Intrinsics, P_cam: np.ndarray, depth: np.ndarray, rel_tol: float = REL_TOL):
+def depth_test(K: Intrinsics, P_cam: np.ndarray, depth: np.ndarray, rel_tol: float = REL_TOL,
+               any_tap: bool = False):
     """Project camera-frame points and test them against a depth map.
 
     Returns ``(uv, in_frame, visible)``. ``in_frame``: Z > 0 and the projection
     falls on a pixel (pixel-centre convention). ``visible``: in frame and
     ``|Z - Z_map| <= rel_tol * Z_map``, where Z_map is the depth map sampled
     bilinearly (if all 4 taps are finite) or at the nearest pixel; either passing
-    counts. NaN depth means "not visible there".
+    counts. With ``any_tap``, any single finite tap of the 2x2 bilinear
+    neighbourhood passing also counts, so a point within a pixel of the mask
+    edge is not lost to NaN taps (used for landmarks). NaN depth means "not
+    visible there".
     """
     P = np.asarray(P_cam, float).reshape(-1, 3)
     H, W = depth.shape
@@ -51,8 +58,23 @@ def depth_test(K: Intrinsics, P_cam: np.ndarray, depth: np.ndarray, rel_tol: flo
     fx, fy = np.clip(u - x0, 0, 1), np.clip(v - y0, 0, 1)
     bil = (depth[y0, x0] * (1 - fx) * (1 - fy) + depth[y0, x0 + 1] * fx * (1 - fy)
            + depth[y0 + 1, x0] * (1 - fx) * fy + depth[y0 + 1, x0 + 1] * fx * fy)
-    visible[idx] = close(near) | close(bil)
+    ok = close(near) | close(bil)
+    if any_tap:
+        for dy in (0, 1):
+            for dx in (0, 1):
+                ok |= close(depth[y0 + dy, x0 + dx])
+    visible[idx] = ok
     return uv, in_frame, visible
+
+
+def vertex_normals(mesh: Mesh) -> np.ndarray:
+    """Area-weighted unit vertex normals, oriented like the faces' winding."""
+    tri = mesh.vertices[mesh.faces]
+    fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    vn = np.zeros_like(mesh.vertices)
+    for k in range(3):
+        np.add.at(vn, mesh.faces[:, k], fn)
+    return vn / np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-12)
 
 
 def dense_gt_frame(
@@ -121,23 +143,40 @@ def landmarks_from_mesh(
     clip_identity: dict | None = None,
 ) -> LandmarkSet:
     """Landmarks at mesh vertices, chosen by farthest-point sampling (object
-    frame) among vertices visible at frame 0.
+    frame) among well-observed frame-0 vertices: visible by the depth test,
+    projecting at least ``EDGE_MARGIN_PX`` inside the frame-0 mask (finite
+    ``depth_frames[0]``), and with |cos| between the vertex normal and the
+    viewing ray > ``MIN_FACING``. Without these, farthest-point sampling picks
+    silhouette vertices whose visibility flickers.
 
     Per frame, the state is ``out_of_frame`` if the projection leaves the image
-    (or is behind the camera), ``visible`` if it passes the depth test against
-    ``depth_frames[t]`` (NaN where the object is not visible), else ``occluded``.
-    Every frame gets an entry, with the projected position.
+    (or is behind the camera), ``visible`` if it passes the depth test
+    (``any_tap``) against ``depth_frames[t]`` (NaN where the object is not
+    visible), else ``occluded``. Every frame gets an entry, with the projected
+    position.
     """
     V = mesh.vertices
-    _, _, vis0 = depth_test(K, transform(poses[0], V), np.asarray(depth_frames[0]))
-    cand = np.nonzero(vis0)[0]
+    depth0 = np.asarray(depth_frames[0])
+    P0 = transform(poses[0], V)
+    uv0, _, vis0 = depth_test(K, P0, depth0, any_tap=True)
+    k = 2 * EDGE_MARGIN_PX + 1
+    inner = cv2.erode(np.isfinite(depth0).astype(np.uint8), np.ones((k, k), np.uint8)) > 0
+    H, W = depth0.shape
+    px = np.rint(np.nan_to_num(uv0, nan=-1.0)).astype(int)
+    inb = (px[:, 0] >= 0) & (px[:, 0] < W) & (px[:, 1] >= 0) & (px[:, 1] < H)
+    inside = np.zeros(len(V), bool)
+    inside[inb] = inner[px[inb, 1], px[inb, 0]]
+    n_cam = vertex_normals(mesh) @ poses[0][:3, :3].T
+    facing = np.abs(np.sum(n_cam * P0, axis=1)) / np.linalg.norm(P0, axis=1)
+    cand = np.nonzero(vis0 & inside & (facing > MIN_FACING))[0]
     if cand.size == 0:
         raise ValueError("landmarks_from_mesh: no mesh vertex is visible at frame 0")
     pick = cand[_farthest_points(V[cand], n, np.random.default_rng(seed))]
 
     tracks: list[dict[int, tuple[float, float, str]]] = [{} for _ in pick]
     for t, T in enumerate(poses):
-        uv, in_frame, vis = depth_test(K, transform(T, V[pick]), np.asarray(depth_frames[t]))
+        uv, in_frame, vis = depth_test(K, transform(T, V[pick]), np.asarray(depth_frames[t]),
+                                       any_tap=True)
         for i in range(len(pick)):
             state = "visible" if vis[i] else ("occluded" if in_frame[i] else "out_of_frame")
             tracks[i][t] = (float(uv[i, 0]), float(uv[i, 1]), state)
@@ -151,5 +190,7 @@ def landmarks_from_mesh(
         target={"object": "synthetic mesh", "mask_source": "gt"},
         frames=list(range(len(poses))),
         landmarks=[Landmark(i, 0, tr) for i, tr in enumerate(tracks)],
-        notes=f"mesh vertices {pick.tolist()}; depth-test visibility, {REL_TOL:.0%} tolerance",
+        notes=(f"mesh vertices {pick.tolist()}; candidates >= {EDGE_MARGIN_PX} px inside the "
+               f"frame-0 mask with facing > {MIN_FACING}; depth-test visibility, "
+               f"{REL_TOL:.0%} tolerance"),
     )
