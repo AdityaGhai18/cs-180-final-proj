@@ -32,7 +32,7 @@ from __future__ import annotations
 import heapq
 import random
 import time
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
 import cv2
@@ -40,7 +40,9 @@ import numpy as np
 
 from ..camera import Intrinsics, transform
 from ..data.clip import Clip
+from ..depth import DepthResult, cached_depth, match_depth_to_K, resolve_depth_model
 from ..groundtruth.schema import LandmarkSet
+from ..intrinsics import resolve_intrinsics
 from ..methods.base import InitData, WrapMethod, validate_output
 from ..metrics import (changed_outside, coverage_frame, coverage_summary, depth_scale,
                        distortion_frame, distortion_summary, image_slip_frame, jump_count,
@@ -89,28 +91,30 @@ def load_texture(name: str) -> np.ndarray:
     raise ValueError(f"unknown texture {name!r}; expected orange_peel, numbered_grid or checkerboard")
 
 
-# --- run inputs: Task 14 plugs resolve_intrinsics / cached_depth in here ------------
+# --- run inputs: intrinsics and depth ---------------------------------------------
 
 def resolve_K(clip: Clip, cfg: RunConfig, needs_K: bool) -> Intrinsics | None:
+    """``resolve_intrinsics(clip, cfg.intrinsics_mode, cfg.focal_perturb)``; None if unneeded."""
     if cfg.intrinsics_mode not in INTRINSICS_MODES:
         raise ValueError(f"intrinsics_mode {cfg.intrinsics_mode!r} not in {INTRINSICS_MODES}")
     if not needs_K:
         return None
-    if cfg.intrinsics_mode != "dataset" or cfg.focal_perturb is not None:
-        raise NotImplementedError(
-            f"intrinsics_mode={cfg.intrinsics_mode!r}, focal_perturb={cfg.focal_perturb!r} "
-            "needs resolve_intrinsics (Task 14); only intrinsics_mode='dataset' without "
-            "focal_perturb is supported")
-    if clip.K is None:
-        raise ValueError(f"{clip.id}: method needs K but the clip has no dataset K")
-    return clip.K
+    return resolve_intrinsics(clip, cfg.intrinsics_mode, cfg.focal_perturb)
 
 
-def resolve_depth(clip: Clip, cfg: RunConfig):
+def resolve_depth(clip: Clip, cfg: RunConfig, K: Intrinsics | None = None) -> DepthResult | None:
+    """Frame-0 depth from ``cfg.depth_source`` (cached), matched to the run's ``K``.
+
+    With a ``K``, metric depth with a known model focal is rescaled by
+    ``K.fx / focal_px`` (``match_depth_to_K``); its ``note`` says what was done.
+    """
     if cfg.depth_source is None:
         return None
-    raise NotImplementedError(
-        f"depth_source={cfg.depth_source!r} needs cached_depth / resolve_depth_model (Task 14)")
+    depth = cached_depth(clip, resolve_depth_model(clip, cfg.depth_source))
+    if K is None:
+        prefix = depth.note + "; " if depth.note else ""
+        return replace(depth, note=prefix + "not rescaled: method has no K")
+    return match_depth_to_K(depth, K)
 
 
 def build_init(clip: Clip, method: WrapMethod, cfg: RunConfig) -> InitData:
@@ -119,9 +123,10 @@ def build_init(clip: Clip, method: WrapMethod, cfg: RunConfig) -> InitData:
     mask0 = np.asarray(masks[0], bool)
     dense = clip.dense_gt
     placement = dense.placement if dense is not None else Placement.from_mask(mask0)
+    K = resolve_K(clip, cfg, method.needs_K)
     return InitData(frame=clip.frame(0), mask=mask0, timestamp=float(clip.timestamps[0]),
-                    K=resolve_K(clip, cfg, method.needs_K), placement=placement,
-                    controls=dict(cfg.controls), depth=resolve_depth(clip, cfg))
+                    K=K, placement=placement, controls=dict(cfg.controls),
+                    depth=resolve_depth(clip, cfg, K))
 
 
 # --- shared texture stage ---------------------------------------------------------
@@ -250,6 +255,7 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
         "seed": cfg.seed,
         "placement": placement,
         "depth_model": depth.model_id if depth is not None else None,
+        "depth": depth.meta() if depth is not None else None,
         "clip_meta": clip.meta,
     }
     write_json(run_dir / "run.json", run)

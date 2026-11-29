@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 import pytest
 
+from wrap3d.depth import DepthResult
 from wrap3d.methods.base import InitData, OracleMethod, WrapOutput
 from wrap3d.runner import RunConfig, run_offline
 
@@ -143,12 +144,91 @@ def test_needs_k_gets_dataset_K_and_logs_source(tiny_scene, tmp_path):
     assert run["K_source"] == "dataset" and run["K"]["fx"] == clip.K.fx
 
 
-@pytest.mark.parametrize("kw", [{"intrinsics_mode": "estimated"}, {"focal_perturb": 1.1},
-                                {"depth_source": "depthpro"}])
-def test_task14_modes_not_implemented(tiny_scene, tmp_path, kw):
+class _CaptureInit(_NeedsK):
+    name = "capture_init"
+
+    def initialize(self, init):
+        self.depth = init.depth
+        super().initialize(init)
+
+
+class _FakeDepthPro:
+    name = "depthpro"
+
+    def predict(self, rgb):
+        h, w = rgb.shape[:2]
+        return DepthResult(depth=np.full((h, w), 2.0, np.float32), kind="metric_Z",
+                           model_id="fake/depthpro", focal_px=100.0, device="cpu", ms=1.0)
+
+
+@pytest.fixture
+def tmp_caches(tmp_path, monkeypatch):
+    """Point the depth and intrinsics caches at tmp dirs (no model is ever loaded)."""
+    import wrap3d.depth as depth_mod
+    import wrap3d.intrinsics as intr_mod
+    monkeypatch.setattr(depth_mod, "DEPTH_CACHE", tmp_path / "depth")
+    monkeypatch.setattr(intr_mod, "INTRINSICS_CACHE", tmp_path / "intr")
+    return tmp_path
+
+
+def test_guess_mode_K_logged(tiny_scene, tmp_path):
+    clip = dataclasses.replace(tiny_scene("cylinder", "turntable"), K=None)
+    m = _NeedsK()
+    run_dir = run_offline(clip, m, _cfg(controls=_gt_controls(clip), intrinsics_mode="guess"),
+                          out_root=tmp_path)
+    run, _, _ = _load(run_dir)
+    assert m.K.source == "guess:hfov60" and run["K_source"] == "guess:hfov60"
+    assert run["K"]["width"] == clip.frame(0).shape[1]
+
+
+def test_focal_perturb_applied(tiny_scene, tmp_path):
     clip = tiny_scene("cylinder", "turntable")
-    with pytest.raises(NotImplementedError, match="Task 14"):
-        run_offline(clip, _NeedsK(), _cfg(controls=_gt_controls(clip), **kw), out_root=tmp_path)
+    m = _NeedsK()
+    run_dir = run_offline(clip, m, _cfg(controls=_gt_controls(clip), focal_perturb=1.1),
+                          out_root=tmp_path)
+    run, _, _ = _load(run_dir)
+    assert m.K.fx == pytest.approx(1.1 * clip.K.fx) and m.K.cx == clip.K.cx
+    assert run["K_source"] == "dataset+perturb×1.1"
+
+
+def test_dataset_mode_without_K_raises(tiny_scene, tmp_path):
+    clip = dataclasses.replace(tiny_scene("cylinder", "turntable"), K=None)
+    with pytest.raises(ValueError, match="no dataset K"):
+        run_offline(clip, _NeedsK(), _cfg(controls=_gt_controls(clip)), out_root=tmp_path)
+
+
+def test_estimated_mode_on_clip_without_K(tiny_scene, tmp_caches):
+    from wrap3d.intrinsics import estimate_from_first_frame
+    clip = dataclasses.replace(tiny_scene("cylinder", "turntable"), K=None)
+    estimate_from_first_frame(clip, model=_FakeDepthPro())  # fill the tmp cache
+    m = _NeedsK()
+    run_dir = run_offline(clip, m, _cfg(controls=_gt_controls(clip), intrinsics_mode="estimated"),
+                          out_root=tmp_caches / "runs")
+    run, _, _ = _load(run_dir)
+    assert m.K.fx == 100.0 and run["K_source"] == "estimated:depthpro@frame0"
+
+
+def test_depth_source_fills_init_depth_rescaled_to_K(tiny_scene, tmp_caches):
+    from wrap3d.depth import cached_depth
+    clip = dataclasses.replace(tiny_scene("cylinder", "turntable"), K=None)
+    cached_depth(clip, "depthpro", model=_FakeDepthPro())  # fill the tmp cache
+    m = _CaptureInit()
+    cfg = _cfg(controls=_gt_controls(clip), intrinsics_mode="guess", depth_source="depthpro")
+    run_dir = run_offline(clip, m, cfg, out_root=tmp_caches / "runs")
+    run, _, _ = _load(run_dir)
+    assert m.depth.kind == "metric_Z" and m.depth.model_id == "fake/depthpro"
+    assert m.depth.focal_px == pytest.approx(m.K.fx)
+    np.testing.assert_allclose(m.depth.depth, 2.0 * m.K.fx / 100.0, rtol=1e-6)
+    assert run["depth_model"] == "fake/depthpro"
+    assert run["depth"]["kind"] == "metric_Z"
+    assert "rescaled" in run["depth"]["note"]
+
+
+def test_unknown_depth_source_raises(tiny_scene, tmp_path):
+    clip = tiny_scene("cylinder", "turntable")
+    with pytest.raises(ValueError, match="depth source"):
+        run_offline(clip, _NeedsK(), _cfg(controls=_gt_controls(clip), depth_source="midas"),
+                    out_root=tmp_path)
 
 
 def test_writes_videos(tiny_scene, tmp_path):
