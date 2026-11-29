@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wrap3d"
+version = "0.1.0"
+description = "3D texture-wrapping research layer"
+requires-python = "==3.12.*"
+
+[tool.setuptools.packages.find]
+include = ["wrap3d*"]

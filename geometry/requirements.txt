@@ -1,0 +1,8 @@
+# Overrides the root numpy==1.26.4 pin: opencv-python 5.1 requires numpy>=2.
+numpy==2.5.5
+open3d==0.20.0
+opencv-python==5.1.0.95
+scipy==1.18.1
+pytest==9.2.0
+remotezip==0.12.6
+timm==1.0.31
