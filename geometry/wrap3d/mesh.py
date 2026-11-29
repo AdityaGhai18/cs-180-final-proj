@@ -174,7 +174,6 @@ def make_asymmetric(n: int = 96) -> Mesh:
     dirs = np.concatenate([[[0, 0, 1.0]], ring.reshape(-1, 3), [[0, 0, -1.0]]], axis=0)
     v = dirs * _ASYM_AXES
 
-    center = _ASYM_BUMP_DIR * _ASYM_AXES
     # centre of the bump on the surface: scale the direction to hit the ellipsoid
     center = _ASYM_BUMP_DIR / np.sqrt(np.sum((_ASYM_BUMP_DIR / _ASYM_AXES) ** 2))
     d2 = np.sum((v - center) ** 2, axis=1)
