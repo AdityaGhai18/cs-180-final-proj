@@ -91,3 +91,55 @@ def test_cache_masks_script_mocked(tmp_path, monkeypatch, capsys):
     mod.main(["davis", "--all"], models=(FakeDetector(), FakeTracker(), "cpu"))
     assert seen == [("davis/fake#2", "a thing", "cpu")]
     assert f"davis/fake#2 ('a thing'): {T} masks" in capsys.readouterr().out
+
+
+class OffsetDetector(FakeDetector):
+    """Returns one instance with a chosen overlap to the gt box (10:18, 11:21)."""
+
+    def __init__(self, box):
+        super().__init__()
+        self.box = box
+
+    def detect(self, frame, prompt):
+        return np.stack([_box(*self.box)]), np.array([0.8]), 0.01
+
+
+def test_weak_iou_pick_is_flagged(tmp_path, caplog):
+    import pytest
+
+    # Box rows 14:20 (clipped at H=20) x cols 17:25 = 48 px; IoU 16 / (80 + 48 - 16) = 1/7.
+    with caplog.at_level("WARNING", logger="wrap3d.data.masks"):
+        cache_edgetam_masks(_clip(), "a thing", detector=OffsetDetector((14, 17, 22, 25)),
+                            tracker=FakeTracker(), root=tmp_path)
+    assert any("weak SAM 3 pick" in r.getMessage() for r in caplog.records)
+    meta = json.loads((tmp_path / "davis__fake#2" / "edgetam_meta.json").read_text())
+    assert meta["weak_pick"] is True
+    assert meta["pick_iou"] == pytest.approx(16 / 112)
+
+    # A strong pick is recorded as not weak.
+    cache_edgetam_masks(_clip(), "a thing", detector=FakeDetector(), tracker=FakeTracker(),
+                        root=tmp_path / "strong")
+    meta = json.loads((tmp_path / "strong" / "davis__fake#2" / "edgetam_meta.json").read_text())
+    assert meta["weak_pick"] is False and meta["pick_iou"] > 0.5
+
+    # No overlap at all: refuse rather than cache the wrong object.
+    with pytest.raises(RuntimeError, match="no SAM 3 instance overlaps"):
+        cache_edgetam_masks(_clip(), "a thing", detector=OffsetDetector((0, 0, 5, 5)),
+                            tracker=FakeTracker(), root=tmp_path / "none")
+    assert not (tmp_path / "none" / "davis__fake#2" / f"{EDGETAM_SOURCE}.npz").exists()
+
+
+def test_layer1_models_refuses_uncached_download(monkeypatch):
+    import pytest
+
+    from wrap3d.data import masks as masks_mod
+
+    monkeypatch.delenv("WRAP3D_ALLOW_DOWNLOAD", raising=False)
+    monkeypatch.setattr(masks_mod, "try_to_load_from_cache", lambda repo, filename: None)
+    assert masks_mod.missing_layer1_models() == ["facebook/sam3", "yonigozlan/EdgeTAM-hf"]
+    with pytest.raises(RuntimeError) as e:
+        masks_mod.layer1_models(None)
+    msg = str(e.value)
+    for needle in ("facebook/sam3", "3.44 GB", "https://huggingface.co/facebook/sam3",
+                   "yonigozlan/EdgeTAM-hf", "WRAP3D_ALLOW_DOWNLOAD=1"):
+        assert needle in msg

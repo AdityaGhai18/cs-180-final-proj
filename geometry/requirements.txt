@@ -8,3 +8,5 @@ remotezip==0.12.6
 timm==1.0.31
 # Depth Pro post-processing (Z linear in focal) verified against this exact version.
 transformers==5.24.1
+# Local-cache probe for layer 1 models (wrap3d/data/masks.py); installed with transformers.
+huggingface_hub==2.5.0
