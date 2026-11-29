@@ -1,0 +1,85 @@
+"""Build landmark JSON under annotations/.
+
+    python scripts/build_landmarks.py tapvid --check car-shadow   # scale-convention evidence
+    python scripts/build_landmarks.py tapvid --all                # every DAVIS_TARGETS entry
+
+``--check`` writes overlays for both scale modes on frames 0 and 20 to
+annotations/evidence/tapvid_scale/ and prints how closely TAP-Vid's frames match
+our DAVIS frames. ``--all`` refuses to run until ``TAPVID_SCALE_MODE`` is set.
+"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+
+from wrap3d.data.davis import DAVIS_ROOT, load_davis
+from wrap3d.data.davis_targets import DAVIS_TARGETS
+from wrap3d.groundtruth.schema import ANNOTATIONS_DIR, save_landmarks
+from wrap3d.groundtruth.tapvid import SCALE_MODES, load_tapvid, tapvid_overlay, tapvid_to_landmarks
+
+TAPVID_PKL = Path(__file__).resolve().parents[1] / "data/tapvid/tapvid_davis/tapvid_davis.pkl"
+EVIDENCE_DIR = ANNOTATIONS_DIR / "evidence" / "tapvid_scale"
+
+# Confirmed 2026-11-29 with `--check car-shadow` (frames 0 and 20). Evidence:
+# annotations/evidence/tapvid_scale/car-shadow_norm_x_size_minus_half.png (and the
+# _norm_x_size.png alternative beside it).
+# - Scale: points are normalized by the frame size. Scaled by the same rule, they sit on the
+#   same wheel hubs, door handle, side marker and pedestrian in TAP-Vid's 256x256 view and in
+#   our 854x480 frames. The pickle's own frames are 854x480 and match our DAVIS JPEGs
+#   (mean |diff| ~1 grey level).
+# - Half pixel: the two modes differ by 0.5 px at 480p, which the zoomed crops cannot separate
+#   by eye. The tapnet README ("A Note on Coordinates") says normalized (0, 0) is the upper-left
+#   corner of the upper-left pixel, and visible points are clipped to exactly 1.0 at the image
+#   edge (lab-coat). With our pixel-centre convention that is x * W - 0.5.
+TAPVID_SCALE_MODE: str | None = "norm_x_size_minus_half"
+
+
+def check(name: str, tv: dict, frames=(0, 20)) -> None:
+    targets = DAVIS_TARGETS.get(name) or [(1, "")]
+    clip = load_davis(name, targets[0][0], root=DAVIS_ROOT)
+    video = tv[name]["video"]
+    print(f"{name}: TAP-Vid video {tv[name]['video_shape']}, ours {clip.n_frames} x "
+          f"{clip.frame(0).shape}")
+    if tuple(np.shape(video)[1:3]) == clip.frame(0).shape[:2]:
+        for t in frames:
+            d = np.abs(np.asarray(video[t], np.int16) - clip.frame(t).astype(np.int16))
+            print(f"  frame {t}: mean |TAP-Vid - ours| = {d.mean():.2f} (max {d.max()})")
+    for mode in SCALE_MODES:
+        path = tapvid_overlay(name, tv, clip, mode, EVIDENCE_DIR / f"{name}_{mode}.png", frames=frames)
+        print(f"  {mode}: {path}")
+
+
+def build_all(tv: dict) -> None:
+    if TAPVID_SCALE_MODE not in SCALE_MODES:
+        raise SystemExit("TAPVID_SCALE_MODE is not confirmed; run --check first and set it")
+    for name, targets in DAVIS_TARGETS.items():
+        if not targets:
+            raise SystemExit(f"DAVIS_TARGETS[{name!r}] is empty; run scripts/inspect_instances.py")
+        for instance_id, _ in targets:
+            clip = load_davis(name, instance_id, root=DAVIS_ROOT)
+            ls = tapvid_to_landmarks(name, tv, clip, scale_mode=TAPVID_SCALE_MODE)
+            path = save_landmarks(ls)
+            n_all = tv[name]["points"].shape[0]
+            flag = "  WEAK" if "weak" in ls.notes else ""
+            print(f"{clip.id}: {len(ls.landmarks)} of {n_all} tracks on target{flag} -> {path}")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("source", choices=["tapvid"])
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--check", metavar="CLIP")
+    g.add_argument("--all", action="store_true")
+    ap.add_argument("--pkl", type=Path, default=TAPVID_PKL)
+    args = ap.parse_args()
+    tv = load_tapvid(args.pkl)
+    if args.check:
+        check(args.check, tv)
+    else:
+        build_all(tv)
+
+
+if __name__ == "__main__":
+    main()
