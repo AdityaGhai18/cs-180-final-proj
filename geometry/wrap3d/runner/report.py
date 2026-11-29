@@ -1,0 +1,95 @@
+"""Aggregate run directories into per-experiment markdown tables.
+
+Layout read: ``<root>/<exp>/<clip with "/" -> "__">/<method>/<run_id>/`` holding
+``run.json`` + ``metrics.json`` (offline runs) or ``replay.json`` (replay runs).
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from .runlog import RUNS_DIR
+
+DEFAULT_COLUMNS = [
+    "clip", "method", "label",
+    "slip.median", "slip.p95", "slip.missing_frac",
+    "coverage.mean", "coverage.frac_below_0_5",
+    "jumps", "lost_frac",
+    "timing_ms.update_p50", "timing_ms.update_p95",
+    "replay.fps", "replay.latency_p50_ms", "replay.latency_p95_ms",
+    "replay.precision", "replay.device",
+]
+ALWAYS = ["landmark_strength", "controls"]
+
+
+def _flatten(d: dict, prefix: str) -> dict:
+    out = {}
+    for k, v in d.items():
+        if isinstance(v, dict):
+            out.update(_flatten(v, f"{prefix}{k}."))
+        else:
+            out[f"{prefix}{k}"] = v
+    return out
+
+
+def _load(path: Path):
+    return json.loads(path.read_text()) if path.is_file() else None
+
+
+def collect_runs(exp: str, root: Path = RUNS_DIR) -> list[dict]:
+    """Latest complete run per (clip, method, label), replay metrics merged as ``replay.*``."""
+    base = Path(root) / exp
+    offline: dict[tuple, tuple[str, dict]] = {}
+    replays: dict[tuple, tuple[str, dict]] = {}
+    if not base.is_dir():
+        return []
+    for run_dir in sorted(p for p in base.glob("*/*/*") if p.is_dir()):
+        run, metrics, replay = (_load(run_dir / n) for n in ("run.json", "metrics.json", "replay.json"))
+        clip = run_dir.parents[1].name.replace("__", "/")
+        method = run_dir.parent.name
+        if run is not None:
+            if run.get("status") != "complete" or metrics is None:
+                continue
+            key = (clip, method, (run.get("config") or {}).get("label") or "")
+            row = {"clip": clip, "method": method, "label": key[2],
+                   "landmark_strength": run.get("landmark_strength"),
+                   "controls": "control" if run.get("controls_used") else "",
+                   "run_dir": str(run_dir), **_flatten(metrics, "")}
+            if key not in offline or run_dir.name > offline[key][0]:
+                offline[key] = (run_dir.name, row)
+        elif replay is not None:
+            key = (clip, method, (replay.get("config") or {}).get("label") or "")
+            if key not in replays or run_dir.name > replays[key][0]:
+                replays[key] = (run_dir.name, {"controls": "control" if replay.get("controls_used") else "",
+                                               "run_dir": str(run_dir),
+                                               **_flatten({k: v for k, v in replay.items()
+                                                           if k not in ("per_repeat", "config", "controls_used")},
+                                                          "replay.")})
+    rows = []
+    for key in sorted(set(offline) | set(replays)):
+        row = dict(offline[key][1]) if key in offline else \
+            {"clip": key[0], "method": key[1], "label": key[2], "landmark_strength": None,
+             "controls": replays[key][1]["controls"], "run_dir": replays[key][1]["run_dir"]}
+        if key in replays:
+            row.update({k: v for k, v in replays[key][1].items() if k.startswith("replay.")})
+            row["controls"] = row["controls"] or replays[key][1]["controls"]
+        rows.append(row)
+    return rows
+
+
+def _cell(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return str(v)
+    if isinstance(v, float):
+        return "" if v != v else f"{v:.4g}"
+    return str(v).replace("|", "\\|").replace("\n", " ")
+
+
+def markdown_table(rows: list[dict], columns: list[str]) -> str:
+    """Markdown table; ``landmark_strength`` and ``controls`` are always shown. Missing cells are empty."""
+    cols = list(columns) + [c for c in ALWAYS if c not in columns]
+    lines = ["| " + " | ".join(cols) + " |", "|" + "|".join("---" for _ in cols) + "|"]
+    lines += ["| " + " | ".join(_cell(r.get(c)) for c in cols) + " |" for r in rows]
+    return "\n".join(lines) + "\n"
