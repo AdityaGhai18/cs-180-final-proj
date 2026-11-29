@@ -17,8 +17,13 @@ Scoring rules decided here (plan, Metric definitions):
   per-frame median landmark slip.
 - Pose errors exclude frame 0 (the reference, error 0 by construction). The
   translation scale ``s`` is ``depth_scale`` of GT depth over the method's depth
-  (``Z`` of ``pose @ obj_xyz``) on frame 0's valid mask pixels; with no method
-  depth, ``s = 1``. Both are logged as ``pose.s`` / ``pose.s_source``.
+  (``Z`` of ``pose @ obj_xyz``) on frame 0's valid mask pixels. With no method
+  depth, or a non-finite ``depth_scale``, ``s`` falls back to 1 and ``s_source``
+  says so. Both are logged as ``pose.s`` / ``pose.s_source``.
+- ``device`` is what the method declares (``method.device`` or
+  ``diagnostics["device"]``); ``None`` when it declares nothing.
+- Videos: ``grid.mp4`` (numbered-grid diagnostic) and ``material.mp4``
+  (``cfg.texture`` presentation).
 - ``failures/`` holds the diagnostic composites of the 5 frames with the highest
   per-frame median slip (dense uv error when there are no landmarks).
 """
@@ -205,7 +210,7 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
 
     Writes ``run.json`` (config and provenance), ``per_frame.jsonl``,
     ``metrics.json``, ``failures/`` and, if ``cfg.write_videos``,
-    ``diagnostic.mp4`` and ``presentation.mp4``.
+    ``grid.mp4`` (diagnostic) and ``material.mp4`` (presentation).
     """
     clip.validate()
     if cfg.mask_source not in clip.masks:
@@ -234,7 +239,7 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
         "config": cfg.to_log(),
         **git_info(),
         "versions": package_versions(),
-        "device": getattr(method, "device", None) or "cpu",
+        "device": getattr(method, "device", None),  # None: the method declared none
         "K": K,
         "K_source": K.source if K is not None else None,
         "mask_source": cfg.mask_source,
@@ -261,14 +266,14 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
     distortion_frames, n_excluded = [], 0
     jump_series: list[float] = []
     T_est, T_gt = [], []
-    s, s_source = 1.0, "none: method returned no depth on frame 0"
+    s, s_source = 1.0, "fallback:1.0 (method returned no depth on frame 0)"
     changed_px = 0
     failures: list[tuple[float, int, np.ndarray]] = []
     device_seen = None
     failures_dir = run_dir / "failures"
     failures_dir.mkdir()
-    diag_video = VideoWriter(run_dir / "diagnostic.mp4") if cfg.write_videos else None
-    pres_video = VideoWriter(run_dir / "presentation.mp4") if cfg.write_videos else None
+    diag_video = VideoWriter(run_dir / "grid.mp4") if cfg.write_videos else None
+    pres_video = VideoWriter(run_dir / "material.mp4") if cfg.write_videos else None
 
     try:
         with JsonlWriter(run_dir / "per_frame.jsonl") as rows:
@@ -311,6 +316,10 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
                         if Z is not None:
                             s = depth_scale(gt.depth, Z, mask & valid)
                             s_source = "depth_scale(gt depth, method Z) on frame 0 valid mask"
+                            if not np.isfinite(s):
+                                s, s_source = 1.0, ("fallback:1.0 (depth_scale non-finite: no "
+                                                    "finite positive GT/method depth overlap "
+                                                    "on frame 0)")
                 else:
                     cov, cov_gt = coverage_frame(cov_valid, mask)
                     if scorer is not None:
@@ -380,7 +389,7 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
     write_json(run_dir / "metrics.json", metrics)
 
     run.update(status="complete", device=device_seen or run["device"],
-               video_codec={"diagnostic": diag_video.codec, "presentation": pres_video.codec}
+               video_codec={"grid": diag_video.codec, "material": pres_video.codec}
                if diag_video is not None else None)
     write_json(run_dir / "run.json", run)
     return run_dir

@@ -101,7 +101,7 @@ def test_run_json_provenance_keys(tiny_scene, tmp_path):
     assert run["versions"]["numpy"] == np.__version__
     assert isinstance(run["git_commit"], str) and len(run["git_commit"]) == 40
     assert isinstance(run["git_dirty"], bool)
-    assert run["device"] == "cpu"
+    assert run["device"] is None  # the oracle declares no device
     assert run["seed"] == 7 and run["config"]["seed"] == 7
     assert run["config"]["label"] == "prov"
     assert run["config"]["controls"] == ["gt_uv_frames"]
@@ -156,10 +156,10 @@ def test_writes_videos(tiny_scene, tmp_path):
     run_dir = run_offline(clip, OracleMethod(),
                           _cfg(controls=_gt_controls(clip), write_videos=True),
                           out_root=tmp_path)
-    for name in ("diagnostic.mp4", "presentation.mp4"):
+    for name in ("grid.mp4", "material.mp4"):
         path = run_dir / name
         assert path.exists() and path.stat().st_size > 0, name
-    cap = cv2.VideoCapture(str(run_dir / "presentation.mp4"))
+    cap = cv2.VideoCapture(str(run_dir / "material.mp4"))
     assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == clip.n_frames
     cap.release()
 
@@ -191,3 +191,38 @@ def test_pose_metrics_with_gt_pose(tiny_scene, tmp_path):
     assert pose["rot_deg_median"] < 1e-6 and pose["trans_frac_median"] < 1e-6
     assert pose["s"] == pytest.approx(1.0, abs=1e-4)
     assert pose["s_source"].startswith("depth_scale")
+
+
+class _PoseNoDepthOverlap(_PoseOracle):
+    """GT pose, but object points are all NaN so depth_scale has nothing to compare."""
+
+    name = "pose_nan_depth"
+
+    def update(self, frame, mask, timestamp):
+        out = super().update(frame, mask, timestamp)
+        out.obj_xyz = np.full(out.uv.shape[:2] + (3,), np.nan)
+        return out
+
+
+def test_nonfinite_depth_scale_falls_back_explicitly(tiny_scene, tmp_path):
+    clip = tiny_scene("cylinder", "turntable")
+    run_dir = run_offline(clip, _PoseNoDepthOverlap(),
+                          _cfg(controls={"gt_frame": clip.dense_gt.frame}), out_root=tmp_path)
+    _, metrics, _ = _load(run_dir)
+    pose = metrics["pose"]
+    assert pose["s"] == 1.0
+    assert pose["s_source"].startswith("fallback:1.0 (depth_scale non-finite")
+    assert pose["trans_frac_median"] is not None
+
+
+class _DeviceMethod(FrozenMethod):
+    name = "device_method"
+    device = "mps"
+
+
+def test_device_logged_from_method(tiny_scene, tmp_path):
+    clip = tiny_scene("cylinder", "turntable")
+    run_dir = run_offline(clip, _DeviceMethod(), _cfg(controls=_gt_controls(clip)),
+                          out_root=tmp_path)
+    run, _, _ = _load(run_dir)
+    assert run["device"] == "mps"
