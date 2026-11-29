@@ -42,3 +42,38 @@ def test_run_replay_writes_json(tiny_scene, tmp_path):
     assert r["n_frames_processed"] >= 2
     for key in ("resolution", "precision", "device", "git_commit", "versions"):
         assert key in r
+
+
+def test_unreported_precision_device_not_guessed(tiny_scene, tmp_path):
+    clip = tiny_scene("cylinder", "turntable")
+    cfg = RunConfig(experiment="replay_test", mask_source="gt", landmark_source=None,
+                    controls={"gt_uv_frames": lambda t: clip.dense_gt.frame(t).uv_ref},
+                    write_videos=False)
+    r = json.loads((run_replay(clip, OracleMethod(), cfg, repeats=2, out_root=tmp_path)
+                    / "replay.json").read_text())
+    assert r["precision"] == "unreported" and r["device"] == "unreported"
+
+
+def test_reported_precision_device_logged_and_disagreement_flagged(tiny_scene, tmp_path):
+    clip = tiny_scene("cylinder", "turntable")
+    cfg = RunConfig(experiment="replay_test", mask_source="gt", landmark_source=None,
+                    controls={"gt_uv_frames": lambda t: clip.dense_gt.frame(t).uv_ref},
+                    write_videos=False)
+
+    class Reporting(OracleMethod):
+        runs = 0
+
+        def initialize(self, init):
+            super().initialize(init)
+            type(self).runs += 1
+
+        def update(self, frame, mask, timestamp):
+            out = super().update(frame, mask, timestamp)
+            out.diagnostics = {"precision": "fp16", "device": f"dev{type(self).runs % 2}"}
+            return out
+
+    r = json.loads((run_replay(clip, Reporting(), cfg, repeats=2, out_root=tmp_path)
+                    / "replay.json").read_text())
+    assert r["precision"] == "fp16"
+    assert r["device"] == "differs across repeats"
+    assert [p["device"] for p in r["per_repeat"]] == ["dev1", "dev0"]

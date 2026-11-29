@@ -77,6 +77,7 @@ def _one_repeat(clip: Clip, method: WrapMethod, cfg: RunConfig) -> dict:
     method.initialize(init)
     startup_s = time.perf_counter() - t0
     precision = device = None
+    UNREPORTED = "unreported"
 
     def update(k: int) -> float:
         nonlocal precision, device
@@ -100,7 +101,14 @@ def _one_repeat(clip: Clip, method: WrapMethod, cfg: RunConfig) -> dict:
             "latency_p50_ms": float(np.percentile(lats, 50)) if lats else 0.0,
             "latency_p95_ms": float(np.percentile(lats, 95)) if lats else 0.0,
             "startup_ms": 1000 * startup_s, "n_frames_processed": len(steps) + 1,
-            "precision": precision, "device": device}
+            "precision": precision or getattr(method, "precision", None) or UNREPORTED,
+            "device": device or getattr(method, "device", None) or UNREPORTED}
+
+
+def _agreed(per_repeat: list[dict], key: str) -> str:
+    """The value all repeats reported, or "differs across repeats" (see ``per_repeat``)."""
+    values = {r[key] for r in per_repeat}
+    return values.pop() if len(values) == 1 else "differs across repeats"
 
 
 def run_replay(clip: Clip, method: WrapMethod, cfg: RunConfig, repeats: int = 3,
@@ -119,8 +127,8 @@ def run_replay(clip: Clip, method: WrapMethod, cfg: RunConfig, repeats: int = 3,
         "fps_clock": FPS, **med, "per_repeat": per_repeat,
         "n_frames_processed": per_repeat[0]["n_frames_processed"],
         "resolution": [w, h],
-        "precision": per_repeat[0]["precision"] or getattr(method, "precision", None) or "fp32",
-        "device": per_repeat[0]["device"] or getattr(method, "device", None) or "cpu",
+        "precision": _agreed(per_repeat, "precision"),
+        "device": _agreed(per_repeat, "device"),
         "config": cfg.to_log(), "controls_used": sorted(cfg.controls), "control": bool(cfg.controls),
         **git_info(), "versions": package_versions()})
     return run_dir
