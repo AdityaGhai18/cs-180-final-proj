@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
+import open3d as o3d
 
-from ..camera import Intrinsics, project, transform
+from ..camera import Intrinsics, invert_pose, project, transform
 from ..mesh import Mesh
 from ..render import Open3DRaycastRenderer, RenderOutput
 from ..texture import Placement
@@ -21,18 +22,14 @@ EDGE_MARGIN_PX = 3
 MIN_FACING = 0.3
 
 
-def depth_test(K: Intrinsics, P_cam: np.ndarray, depth: np.ndarray, rel_tol: float = REL_TOL,
-               any_tap: bool = False):
+def depth_test(K: Intrinsics, P_cam: np.ndarray, depth: np.ndarray, rel_tol: float = REL_TOL):
     """Project camera-frame points and test them against a depth map.
 
     Returns ``(uv, in_frame, visible)``. ``in_frame``: Z > 0 and the projection
     falls on a pixel (pixel-centre convention). ``visible``: in frame and
     ``|Z - Z_map| <= rel_tol * Z_map``, where Z_map is the depth map sampled
     bilinearly (if all 4 taps are finite) or at the nearest pixel; either passing
-    counts. With ``any_tap``, any single finite tap of the 2x2 bilinear
-    neighbourhood passing also counts, so a point within a pixel of the mask
-    edge is not lost to NaN taps (used for landmarks). NaN depth means "not
-    visible there".
+    counts. NaN depth means "not visible there".
     """
     P = np.asarray(P_cam, float).reshape(-1, 3)
     H, W = depth.shape
@@ -58,12 +55,7 @@ def depth_test(K: Intrinsics, P_cam: np.ndarray, depth: np.ndarray, rel_tol: flo
     fx, fy = np.clip(u - x0, 0, 1), np.clip(v - y0, 0, 1)
     bil = (depth[y0, x0] * (1 - fx) * (1 - fy) + depth[y0, x0 + 1] * fx * (1 - fy)
            + depth[y0 + 1, x0] * (1 - fx) * fy + depth[y0 + 1, x0 + 1] * fx * fy)
-    ok = close(near) | close(bil)
-    if any_tap:
-        for dy in (0, 1):
-            for dx in (0, 1):
-                ok |= close(depth[y0 + dy, x0 + dx])
-    visible[idx] = ok
+    visible[idx] = close(near) | close(bil)
     return uv, in_frame, visible
 
 
@@ -129,6 +121,35 @@ def _farthest_points(X: np.ndarray, n: int, rng: np.random.Generator) -> np.ndar
     return np.array(chosen)
 
 
+def _vertex_visibility(scene, K: Intrinsics, T_cam_obj: np.ndarray, V: np.ndarray,
+                       depth: np.ndarray, rel_tol: float = REL_TOL):
+    """``(uv, in_frame, visible)`` for mesh vertices ``V`` (object frame).
+
+    ``visible``: in frame; the ray from the camera centre to the vertex hits the
+    mesh no earlier than ``(1 - rel_tol)`` of the way (no self-occlusion, the
+    1% depth test along the ray); and some pixel of the 3x3 neighbourhood of the
+    vertex's pixel has finite ``depth`` (the object is visible there, so nothing
+    else covers it). Ray casting avoids depth-map sampling at grazing angles.
+    """
+    o = invert_pose(T_cam_obj)[:3, 3]
+    rays = np.concatenate([np.broadcast_to(o, V.shape), V - o], axis=1).astype(np.float32)
+    t_hit = scene.cast_rays(o3d.core.Tensor(rays))["t_hit"].numpy()
+    unoccluded = ~(t_hit < 1.0 - rel_tol)
+
+    P = transform(T_cam_obj, V)
+    H, W = depth.shape
+    with np.errstate(divide="ignore", invalid="ignore"):
+        uv = project(K, P)
+    in_frame = ((P[:, 2] > 0) & np.isfinite(uv).all(axis=1)
+                & (uv[:, 0] >= -0.5) & (uv[:, 0] < W - 0.5)
+                & (uv[:, 1] >= -0.5) & (uv[:, 1] < H - 0.5))
+    near_mask = cv2.dilate(np.isfinite(depth).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    on_mask = np.zeros(len(V), bool)
+    px = np.rint(uv[in_frame]).astype(int)
+    on_mask[in_frame] = near_mask[np.clip(px[:, 1], 0, H - 1), np.clip(px[:, 0], 0, W - 1)]
+    return uv, in_frame, in_frame & unoccluded & on_mask
+
+
 def landmarks_from_mesh(
     mesh: Mesh,
     poses: list[np.ndarray],
@@ -143,22 +164,24 @@ def landmarks_from_mesh(
     clip_identity: dict | None = None,
 ) -> LandmarkSet:
     """Landmarks at mesh vertices, chosen by farthest-point sampling (object
-    frame) among well-observed frame-0 vertices: visible by the depth test,
-    projecting at least ``EDGE_MARGIN_PX`` inside the frame-0 mask (finite
+    frame) among well-observed frame-0 vertices: visible, projecting at least ``EDGE_MARGIN_PX`` inside the frame-0 mask (finite
     ``depth_frames[0]``), and with |cos| between the vertex normal and the
     viewing ray > ``MIN_FACING``. Without these, farthest-point sampling picks
     silhouette vertices whose visibility flickers.
 
     Per frame, the state is ``out_of_frame`` if the projection leaves the image
-    (or is behind the camera), ``visible`` if it passes the depth test
-    (``any_tap``) against ``depth_frames[t]`` (NaN where the object is not
+    (or is behind the camera), ``visible`` if it passes ``_vertex_visibility``
+    against the mesh and ``depth_frames[t]`` (NaN where the object is not
     visible), else ``occluded``. Every frame gets an entry, with the projected
     position.
     """
     V = mesh.vertices
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(o3d.core.Tensor(V.astype(np.float32)),
+                        o3d.core.Tensor(mesh.faces.astype(np.uint32)))
     depth0 = np.asarray(depth_frames[0])
     P0 = transform(poses[0], V)
-    uv0, _, vis0 = depth_test(K, P0, depth0, any_tap=True)
+    uv0, _, vis0 = _vertex_visibility(scene, K, poses[0], V, depth0)
     k = 2 * EDGE_MARGIN_PX + 1
     inner = cv2.erode(np.isfinite(depth0).astype(np.uint8), np.ones((k, k), np.uint8)) > 0
     H, W = depth0.shape
@@ -175,8 +198,7 @@ def landmarks_from_mesh(
 
     tracks: list[dict[int, tuple[float, float, str]]] = [{} for _ in pick]
     for t, T in enumerate(poses):
-        uv, in_frame, vis = depth_test(K, transform(T, V[pick]), np.asarray(depth_frames[t]),
-                                       any_tap=True)
+        uv, in_frame, vis = _vertex_visibility(scene, K, T, V[pick], np.asarray(depth_frames[t]))
         for i in range(len(pick)):
             state = "visible" if vis[i] else ("occluded" if in_frame[i] else "out_of_frame")
             tracks[i][t] = (float(uv[i, 0]), float(uv[i, 1]), state)
@@ -191,6 +213,6 @@ def landmarks_from_mesh(
         frames=list(range(len(poses))),
         landmarks=[Landmark(i, 0, tr) for i, tr in enumerate(tracks)],
         notes=(f"mesh vertices {pick.tolist()}; candidates >= {EDGE_MARGIN_PX} px inside the "
-               f"frame-0 mask with facing > {MIN_FACING}; depth-test visibility, "
-               f"{REL_TOL:.0%} tolerance"),
+               f"frame-0 mask with facing > {MIN_FACING}; visibility by ray cast to the "
+               f"vertex ({REL_TOL:.0%} tolerance) and the gt mask"),
     )
