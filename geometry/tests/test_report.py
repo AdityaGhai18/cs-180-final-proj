@@ -61,3 +61,17 @@ def test_collect_latest_complete_and_replay_merge(tmp_path):
     assert base["slip.median"] == 2.0 and base["replay.fps"] == 30.0
     assert next(r for r in rows if r["label"] == "ablation").get("replay.fps") is None
     assert collect_runs("exp9", tmp_path) == []
+
+
+def test_expected_but_unrun_shows_empty_row(tmp_path):
+    _write(tmp_path, "exp1", "a", "pnp", "20260101-000000-aaaaaa", _run("a", "pnp"),
+           {"slip": {"median": 1.0}})
+    exp = [("a", "pnp", ""), ("a", "homography", ""), ("b", "pnp", "")]
+    rows = collect_runs("exp1", tmp_path, expected=exp)
+    assert len(rows) == 3
+    stub = next(r for r in rows if r["clip"] == "b")
+    assert stub["run_dir"] == "" and stub["controls"] == "" and "slip.median" not in stub
+    md = markdown_table(rows, ["clip", "method", "slip.median"])
+    line = next(l for l in md.splitlines() if l.startswith("| b | pnp"))
+    assert line == "| b | pnp |  |  |  |"
+    assert collect_runs("exp9", tmp_path, expected=[("a", "pnp", "")])[0]["run_dir"] == ""

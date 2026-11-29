@@ -36,13 +36,16 @@ def _load(path: Path):
     return json.loads(path.read_text()) if path.is_file() else None
 
 
-def collect_runs(exp: str, root: Path = RUNS_DIR) -> list[dict]:
-    """Latest complete run per (clip, method, label), replay metrics merged as ``replay.*``."""
+def collect_runs(exp: str, root: Path = RUNS_DIR,
+                 expected: list[tuple[str, str, str]] | None = None) -> list[dict]:
+    """Latest complete run per (clip, method, label), replay metrics merged as ``replay.*``.
+
+    ``expected`` (clip, method, label) keys with no run get a stub row (``run_dir`` ""),
+    so "not run yet" shows as empty cells instead of a missing row.
+    """
     base = Path(root) / exp
     offline: dict[tuple, tuple[str, dict]] = {}
     replays: dict[tuple, tuple[str, dict]] = {}
-    if not base.is_dir():
-        return []
     for run_dir in sorted(p for p in base.glob("*/*/*") if p.is_dir()):
         run, metrics, replay = (_load(run_dir / n) for n in ("run.json", "metrics.json", "replay.json"))
         clip = run_dir.parents[1].name.replace("__", "/")
@@ -66,7 +69,11 @@ def collect_runs(exp: str, root: Path = RUNS_DIR) -> list[dict]:
                                                            if k not in ("per_repeat", "config", "controls_used")},
                                                           "replay.")})
     rows = []
-    for key in sorted(set(offline) | set(replays)):
+    for key in sorted(set(offline) | set(replays) | set(expected or ())):
+        if key not in offline and key not in replays:
+            rows.append({"clip": key[0], "method": key[1], "label": key[2], "landmark_strength": None,
+                         "controls": "", "run_dir": ""})
+            continue
         row = dict(offline[key][1]) if key in offline else \
             {"clip": key[0], "method": key[1], "label": key[2], "landmark_strength": None,
              "controls": replays[key][1]["controls"], "run_dir": replays[key][1]["run_dir"]}
