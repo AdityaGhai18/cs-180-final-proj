@@ -20,6 +20,8 @@ On macOS, Open3D needs `brew install libusb` first.
 
 Slow tests are skipped unless `--runslow` is passed.
 
+Renderer timing (Open3D raycast, 640×480, ~50k tris, Apple M4 Pro): median 21.5 ms
+
 ## Data
 
 | dataset | URL | size | licence | date |
