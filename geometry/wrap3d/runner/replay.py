@@ -1,0 +1,126 @@
+"""Replay runner: a method's fps, latency and startup under layer 1's real-time clock.
+
+The clock is reproduced from ``realtime_tracking/tracking/evaluate.py`` (layer 1):
+frame k arrives at ``(k - 1) / FPS``; frame 0 is the startup frame, processed at
+t = 0 and excluded from latency and fps. After a step the next frame is
+``max(last + 1, floor(t * FPS + 1e-9) + 1)`` (frames that arrived while the method
+was busy are skipped), the clock waits for that frame to arrive, and the output
+is available at ``t + step``. Latency is ``finish - arrival(src)``;
+fps is ``len(step_times) / sum(step_times)``.
+
+This measures wrapping only, on cached masks: masks come from the clip, not from a
+segmenter running inside the clock. Timing runs repeat and report the median;
+resolution, precision and device are logged.
+"""
+from __future__ import annotations
+
+import math
+import statistics
+import time
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+
+from ..data.clip import Clip
+from ..methods.base import WrapMethod
+from .offline import RunConfig, build_init
+from .runlog import RUNS_DIR, git_info, make_run_dir, package_versions, write_json
+
+FPS = 30.0
+LABEL = "wrapping only, cached masks"
+
+
+def arrival(k: int, fps: float = FPS) -> float:
+    """Simulated time frame k arrives (layer 1: the clock starts when startup on frame 0 is done)."""
+    return (k - 1) / fps
+
+
+class ReplayClock:
+    """Layer 1's real-time loop, one step at a time: ``next_frame()`` then ``finish(step)``."""
+
+    def __init__(self, n_frames: int, fps: float = FPS):
+        self.n_frames, self.fps = n_frames, fps
+        self.t, self.last = 0.0, 0
+        self.idx = 0
+
+    def next_frame(self) -> int | None:
+        """Frame to process next (the clock waits for its arrival), or None when done."""
+        idx = max(self.last + 1, math.floor(self.t * self.fps + 1e-9) + 1)
+        if idx >= self.n_frames:
+            return None
+        self.t = max(self.t, arrival(idx, self.fps))
+        self.idx = idx
+        return idx
+
+    def finish(self, step: float) -> tuple[int, float, float]:
+        """Record that the step on the current frame took ``step`` s; ``(frame, arrival, finish)``."""
+        self.t += step
+        self.last = self.idx
+        return self.idx, arrival(self.idx, self.fps), self.t
+
+
+def replay_schedule(step_seconds: Callable[[int], float], n_frames: int,
+                    fps: float = FPS) -> list[tuple[int, float, float]]:
+    """``(frame, arrival, finish)`` per processed frame; frame 0 is the startup frame (finish 0)."""
+    out = [(0, arrival(0, fps), 0.0)]
+    clock = ReplayClock(n_frames, fps)
+    while (k := clock.next_frame()) is not None:
+        out.append(clock.finish(step_seconds(k)))
+    return out
+
+
+def _one_repeat(clip: Clip, method: WrapMethod, cfg: RunConfig) -> dict:
+    masks = clip.masks[cfg.mask_source]
+    init = build_init(clip, method, cfg)
+    t0 = time.perf_counter()
+    method.initialize(init)
+    startup_s = time.perf_counter() - t0
+    precision = device = None
+
+    def update(k: int) -> float:
+        nonlocal precision, device
+        frame, mask = clip.frame(k), np.asarray(masks[k], bool)
+        u0 = time.perf_counter()
+        out = method.update(frame, mask, float(clip.timestamps[k]))
+        dt = time.perf_counter() - u0
+        precision = out.diagnostics.get("precision", precision)
+        device = out.diagnostics.get("device", device)
+        return dt
+
+    # frame 0 is the startup frame: its update is run (state setup) but not timed into fps/latency
+    update(0)
+    clock, steps, lats = ReplayClock(clip.n_frames), [], []
+    while (k := clock.next_frame()) is not None:
+        step = update(k)
+        _, arr, fin = clock.finish(step)
+        steps.append(step)
+        lats.append(1000 * (fin - arr))
+    return {"fps": len(steps) / sum(steps) if steps else 0.0,
+            "latency_p50_ms": float(np.percentile(lats, 50)) if lats else 0.0,
+            "latency_p95_ms": float(np.percentile(lats, 95)) if lats else 0.0,
+            "startup_ms": 1000 * startup_s, "n_frames_processed": len(steps) + 1,
+            "precision": precision, "device": device}
+
+
+def run_replay(clip: Clip, method: WrapMethod, cfg: RunConfig, repeats: int = 3,
+               out_root: Path = RUNS_DIR) -> Path:
+    """Replay ``clip`` through ``method`` ``repeats`` times; write ``replay.json``; return the run dir."""
+    clip.validate()
+    if cfg.mask_source not in clip.masks:
+        raise ValueError(f"{clip.id}: no mask source {cfg.mask_source!r}; have {sorted(clip.masks)}")
+    per_repeat = [_one_repeat(clip, method, cfg) for _ in range(repeats)]
+    med = {k: float(statistics.median(r[k] for r in per_repeat))
+           for k in ("fps", "latency_p50_ms", "latency_p95_ms", "startup_ms")}
+    run_dir = make_run_dir(out_root, cfg.experiment, clip.id, method.name)
+    h, w = clip.frame(0).shape[:2]
+    write_json(run_dir / "replay.json", {
+        "label": LABEL, "clip_id": clip.id, "method": method.name, "repeats": repeats,
+        "fps_clock": FPS, **med, "per_repeat": per_repeat,
+        "n_frames_processed": per_repeat[0]["n_frames_processed"],
+        "resolution": [w, h],
+        "precision": per_repeat[0]["precision"] or getattr(method, "precision", None) or "fp32",
+        "device": per_repeat[0]["device"] or getattr(method, "device", None) or "cpu",
+        "config": cfg.to_log(), "controls_used": sorted(cfg.controls), "control": bool(cfg.controls),
+        **git_info(), "versions": package_versions()})
+    return run_dir

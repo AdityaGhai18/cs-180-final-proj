@@ -108,6 +108,17 @@ def resolve_depth(clip: Clip, cfg: RunConfig):
         f"depth_source={cfg.depth_source!r} needs cached_depth / resolve_depth_model (Task 14)")
 
 
+def build_init(clip: Clip, method: WrapMethod, cfg: RunConfig) -> InitData:
+    """Frame-0 ``InitData`` for ``method``; shared by the offline and replay runners."""
+    masks = clip.masks[cfg.mask_source]
+    mask0 = np.asarray(masks[0], bool)
+    dense = clip.dense_gt
+    placement = dense.placement if dense is not None else Placement.from_mask(mask0)
+    return InitData(frame=clip.frame(0), mask=mask0, timestamp=float(clip.timestamps[0]),
+                    K=resolve_K(clip, cfg, method.needs_K), placement=placement,
+                    controls=dict(cfg.controls), depth=resolve_depth(clip, cfg))
+
+
 # --- shared texture stage ---------------------------------------------------------
 
 def shade_and_composite(texture, frame, mask, uv, valid):
@@ -206,10 +217,9 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
             raise ValueError(f"{clip.id}: no landmark source {cfg.landmark_source!r}; "
                              f"have {sorted(clip.landmarks)}")
         landmarks = clip.landmarks[cfg.landmark_source]
-    K = resolve_K(clip, cfg, method.needs_K)
-    depth = resolve_depth(clip, cfg)
+    init = build_init(clip, method, cfg)
+    K, depth, placement = init.K, init.depth, init.placement
     dense = clip.dense_gt
-    placement = dense.placement if dense is not None else Placement.from_mask(np.asarray(masks[0], bool))
     texture = load_texture(cfg.texture)
     grid = numbered_grid()
 
@@ -242,10 +252,8 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
     random.seed(cfg.seed)
     np.random.seed(cfg.seed)
 
-    mask0 = np.asarray(masks[0], bool)
     t0 = time.perf_counter()
-    method.initialize(InitData(frame=clip.frame(0), mask=mask0, timestamp=float(clip.timestamps[0]),
-                               K=K, placement=placement, controls=dict(cfg.controls), depth=depth))
+    method.initialize(init)
     startup_ms = (time.perf_counter() - t0) * 1e3
 
     scorer = LandmarkScorer(landmarks, with_image_slip=dense is not None) if landmarks else None
