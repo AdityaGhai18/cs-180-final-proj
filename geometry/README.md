@@ -34,13 +34,23 @@ fp16 with no CPU fallback; `ms` is preprocess + inference + post-process:
 | `dav2_metric_outdoor_small` | mps / float16 | 50 | `metric_Z` (max 80 m) | no focal output: not rescaled to K |
 
 Depth Pro's post-processing computes `Z = f / (width · inverse_depth)`, linear in
-`f` (checked from the installed source), so depth is cached per clip and frame and
-rescaled by `f_run / f_model` when a run's `K` differs (`depth.match_depth_to_K`).
+`f` (checked from the installed source), so depth is cached per clip and frame. The
+runner passes the raw model depth in `InitData.depth`; a method that unprojects it
+with a different `K` rescales by `f_run / f_model` itself
+(`depth.rescale_depth_to_focal` / `depth.match_depth_to_K`).
+
+Model loads use the local Hugging Face cache only (`local_files_only=True`); a
+missing checkpoint raises. After the user approves a download, fetch it once with
+`DepthModel.load(name, allow_download=True)` or `WRAP3D_ALLOW_DOWNLOAD=1`, e.g.
+`WRAP3D_ALLOW_DOWNLOAD=1 python -m pytest tests/test_depth_intrinsics.py --runslow`.
 
 ## Data
 
 | dataset | URL | size | licence | date |
 |---------|-----|------|---------|------|
+| DAVIS 2017 val 480p, 5 clips (`car-roundabout`, `car-shadow`, `bmx-trees`, `dance-twirl`, `lab-coat`): JPEG frames + palette annotations, fetched by `python realtime_tracking/download_ref_davis.py <clips>` with HTTP range requests into `realtime_tracking/data/ref_davis17/` | https://data.vision.ee.ethz.ch/csergi/share/davis/DAVIS-2017-trainval-480p.zip | DAVIS_SIZE on disk (from the 830 MB zip) | DAVIS terms at davischallenge.org (not checked here) | 2026-11-29 |
+| Ref-DAVIS17 text expressions (fetched by the same helper) | https://www.mpi-inf.mpg.de/fileadmin/inf/d2/khoreva/davis_text_annotations.zip | 92 KB on disk | see the Ref-DAVIS17 authors' page (not checked here) | 2026-11-29 |
+| TAP-Vid-DAVIS (`python scripts/download_tapvid.py` into `data/tapvid/`; URL from the google-deepmind/tapnet TAP-Vid README) | https://storage.googleapis.com/dm-tapnet/tapvid_davis.zip | 1,668,710,491 B zip (sha256 `60eb6239…2031b6`); 2.48 GB `tapvid_davis.pkl` | annotations CC BY 4.0; videos owned by their creators (archive README) | 2026-11-29 |
 | Depth Pro (`apple/DepthPro-hf`, rev de816c8c), model | https://huggingface.co/apple/DepthPro-hf | 1.90 GB | apple-amlr (Apple ML Research, research use) | 2026-11-29 |
 | Depth Anything V2 Small (`depth-anything/Depth-Anything-V2-Small-hf`, rev 5426e4f0), model | https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf | 99 MB | apache-2.0 | 2026-11-29 |
 | DA-V2 Metric Indoor Small (`depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf`, rev 8078d68a), model | https://huggingface.co/depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf | 99 MB | not stated on the HF card (check upstream before redistribution) | 2026-11-29 |

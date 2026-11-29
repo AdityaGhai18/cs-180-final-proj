@@ -208,7 +208,7 @@ def test_estimated_mode_on_clip_without_K(tiny_scene, tmp_caches):
     assert m.K.fx == 100.0 and run["K_source"] == "estimated:depthpro@frame0"
 
 
-def test_depth_source_fills_init_depth_rescaled_to_K(tiny_scene, tmp_caches):
+def test_depth_source_fills_init_depth_raw(tiny_scene, tmp_caches):
     from wrap3d.depth import cached_depth
     clip = dataclasses.replace(tiny_scene("cylinder", "turntable"), K=None)
     cached_depth(clip, "depthpro", model=_FakeDepthPro())  # fill the tmp cache
@@ -216,12 +216,13 @@ def test_depth_source_fills_init_depth_rescaled_to_K(tiny_scene, tmp_caches):
     cfg = _cfg(controls=_gt_controls(clip), intrinsics_mode="guess", depth_source="depthpro")
     run_dir = run_offline(clip, m, cfg, out_root=tmp_caches / "runs")
     run, _, _ = _load(run_dir)
+    assert m.K.fx != 100.0  # guess K differs from the model focal...
     assert m.depth.kind == "metric_Z" and m.depth.model_id == "fake/depthpro"
-    assert m.depth.focal_px == pytest.approx(m.K.fx)
-    np.testing.assert_allclose(m.depth.depth, 2.0 * m.K.fx / 100.0, rtol=1e-6)
+    assert m.depth.focal_px == 100.0  # ...but InitData.depth stays raw (ruling R13)
+    np.testing.assert_array_equal(m.depth.depth, 2.0)
+    assert m.depth.note == ""
     assert run["depth_model"] == "fake/depthpro"
-    assert run["depth"]["kind"] == "metric_Z"
-    assert "rescaled" in run["depth"]["note"]
+    assert run["depth"]["kind"] == "metric_Z" and run["depth"]["focal_px"] == 100.0
 
 
 def test_unknown_depth_source_raises(tiny_scene, tmp_path):

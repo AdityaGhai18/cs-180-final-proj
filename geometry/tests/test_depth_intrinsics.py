@@ -80,6 +80,15 @@ def test_match_depth_to_K_leaves_other_kinds_with_note():
 
 # --- depth model selection and cache ------------------------------------------------
 
+def test_load_missing_model_raises_without_download(monkeypatch):
+    from wrap3d.depth import ALLOW_DOWNLOAD_ENV, DepthModel
+    missing = "wrap3d-test/no-such-depth-model"
+    monkeypatch.setitem(depth_mod.MODEL_IDS, "dav2_rel_small", missing)
+    monkeypatch.delenv(ALLOW_DOWNLOAD_ENV, raising=False)
+    with pytest.raises(RuntimeError, match="not in the local Hugging Face cache") as e:
+        DepthModel.load("dav2_rel_small", device="cpu")
+    assert missing in str(e.value) and "approval" in str(e.value)
+
 def test_resolve_depth_model(tiny_scene):
     clip = tiny_scene("cylinder", "turntable")
     assert clip.meta["scene_type"] == "indoor"

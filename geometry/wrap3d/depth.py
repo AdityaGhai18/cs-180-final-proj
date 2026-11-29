@@ -21,6 +21,11 @@ rescaled; ``match_depth_to_K`` says so in the result's ``note``.
 
 Device: MPS in fp16 when available, else CPU fp32. Any MPS failure (load or
 inference, or an all-non-finite output) falls back to CPU fp32 with a warning.
+
+Downloads: checkpoints load from the local Hugging Face cache only
+(``local_files_only=True``). A missing checkpoint raises; downloading needs the
+user's approval and then an explicit opt-in, ``DepthModel.load(...,
+allow_download=True)`` or ``WRAP3D_ALLOW_DOWNLOAD=1`` in the environment.
 """
 from __future__ import annotations
 
@@ -61,6 +66,7 @@ DEPTH_KINDS: dict[str, DepthKind] = {
 }
 DEPTH_SOURCES = ("depthpro", "dav2_metric", "dav2_rel_small")
 DEPTH_CACHE = Path(__file__).parents[1] / "data" / "cache" / "depth"
+ALLOW_DOWNLOAD_ENV = "WRAP3D_ALLOW_DOWNLOAD"
 
 
 @dataclass
@@ -137,7 +143,10 @@ class DepthModel:
         self.kind = DEPTH_KINDS[name]
 
     @classmethod
-    def load(cls, name: ModelName, device: str | None = None) -> "DepthModel":
+    def load(cls, name: ModelName, device: str | None = None,
+             allow_download: bool | None = None) -> "DepthModel":
+        """Load from the local HF cache; ``allow_download`` (default: the
+        ``WRAP3D_ALLOW_DOWNLOAD=1`` env var) permits fetching a missing checkpoint."""
         if name not in MODEL_IDS:
             raise ValueError(f"unknown depth model {name!r}; expected one of {list(MODEL_IDS)}")
         import torch
@@ -145,8 +154,21 @@ class DepthModel:
 
         device = device or _default_device()
         model_id = MODEL_IDS[name]
-        processor = AutoImageProcessor.from_pretrained(model_id)
-        model = cls._from_pretrained(name)
+        if allow_download is None:
+            allow_download = os.environ.get(ALLOW_DOWNLOAD_ENV) == "1"
+        local_only = not allow_download
+        try:
+            processor = AutoImageProcessor.from_pretrained(model_id, local_files_only=local_only)
+            model = cls._from_pretrained(name, local_only)
+        except OSError as e:
+            if not local_only:
+                raise
+            raise RuntimeError(
+                f"{model_id} is not in the local Hugging Face cache and downloads are off. "
+                f"Downloading it needs the user's approval; then pass allow_download=True or "
+                f"set {ALLOW_DOWNLOAD_ENV}=1 once.") from e
+        if allow_download:
+            log.warning("%s: downloads allowed (fetched if missing from the HF cache)", model_id)
         dtype = torch.float16 if device == "mps" else torch.float32
         try:
             model = model.to(device=device, dtype=dtype)
@@ -162,19 +184,21 @@ class DepthModel:
         return cls(name, model, processor, device, dtype)
 
     @staticmethod
-    def _from_pretrained(name: str):
+    def _from_pretrained(name: str, local_only: bool):
         model_id = MODEL_IDS[name]
         if name == "depthpro":
             from transformers import DepthProForDepthEstimation
             model, info = DepthProForDepthEstimation.from_pretrained(
-                model_id, use_fov_model=True, output_loading_info=True)
+                model_id, use_fov_model=True, output_loading_info=True,
+                local_files_only=local_only)
             missing = [k for k in info.get("missing_keys", []) if k.startswith("fov_model")]
             if model.fov_model is None or missing:
                 raise RuntimeError(f"{model_id}: FOV head not loaded (missing {missing[:3]}...); "
                                    "focal_length would be unavailable or random")
             return model
         from transformers import AutoModelForDepthEstimation
-        model = AutoModelForDepthEstimation.from_pretrained(model_id)
+        model = AutoModelForDepthEstimation.from_pretrained(model_id,
+                                                            local_files_only=local_only)
         expected = "relative" if DEPTH_KINDS[name] == "relative_inverse" else "metric"
         got = getattr(model.config, "depth_estimation_type", None)
         if got != expected:

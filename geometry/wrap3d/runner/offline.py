@@ -32,7 +32,7 @@ from __future__ import annotations
 import heapq
 import random
 import time
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 import cv2
@@ -40,7 +40,7 @@ import numpy as np
 
 from ..camera import Intrinsics, transform
 from ..data.clip import Clip
-from ..depth import DepthResult, cached_depth, match_depth_to_K, resolve_depth_model
+from ..depth import DepthResult, cached_depth, resolve_depth_model
 from ..groundtruth.schema import LandmarkSet
 from ..intrinsics import resolve_intrinsics
 from ..methods.base import InitData, WrapMethod, validate_output
@@ -102,19 +102,16 @@ def resolve_K(clip: Clip, cfg: RunConfig, needs_K: bool) -> Intrinsics | None:
     return resolve_intrinsics(clip, cfg.intrinsics_mode, cfg.focal_perturb)
 
 
-def resolve_depth(clip: Clip, cfg: RunConfig, K: Intrinsics | None = None) -> DepthResult | None:
-    """Frame-0 depth from ``cfg.depth_source`` (cached), matched to the run's ``K``.
+def resolve_depth(clip: Clip, cfg: RunConfig) -> DepthResult | None:
+    """Frame-0 depth from ``cfg.depth_source`` (cached), RAW as the model produced it.
 
-    With a ``K``, metric depth with a known model focal is rescaled by
-    ``K.fx / focal_px`` (``match_depth_to_K``); its ``note`` says what was done.
+    Not rescaled to the run's ``K`` (ruling R13): a method that unprojects it
+    rescales by ``K.fx / depth.focal_px`` itself (``rescale_depth_to_focal`` or
+    ``match_depth_to_K`` in ``wrap3d.depth``).
     """
     if cfg.depth_source is None:
         return None
-    depth = cached_depth(clip, resolve_depth_model(clip, cfg.depth_source))
-    if K is None:
-        prefix = depth.note + "; " if depth.note else ""
-        return replace(depth, note=prefix + "not rescaled: method has no K")
-    return match_depth_to_K(depth, K)
+    return cached_depth(clip, resolve_depth_model(clip, cfg.depth_source))
 
 
 def build_init(clip: Clip, method: WrapMethod, cfg: RunConfig) -> InitData:
@@ -123,10 +120,9 @@ def build_init(clip: Clip, method: WrapMethod, cfg: RunConfig) -> InitData:
     mask0 = np.asarray(masks[0], bool)
     dense = clip.dense_gt
     placement = dense.placement if dense is not None else Placement.from_mask(mask0)
-    K = resolve_K(clip, cfg, method.needs_K)
     return InitData(frame=clip.frame(0), mask=mask0, timestamp=float(clip.timestamps[0]),
-                    K=K, placement=placement, controls=dict(cfg.controls),
-                    depth=resolve_depth(clip, cfg, K))
+                    K=resolve_K(clip, cfg, method.needs_K), placement=placement,
+                    controls=dict(cfg.controls), depth=resolve_depth(clip, cfg))
 
 
 # --- shared texture stage ---------------------------------------------------------
