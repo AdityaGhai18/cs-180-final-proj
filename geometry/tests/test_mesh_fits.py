@@ -112,3 +112,36 @@ def test_fit_ellipsoid_degenerate_raises():
     tilted = flat @ Rotation.from_rotvec([0.3, 0.2, 0.1]).as_matrix().T + [0.0, 0.0, 2.0]
     with pytest.raises(ValueError):
         fit_ellipsoid(tilted)
+
+
+def _arc_cylinder_error(deg, seed):
+    rng = np.random.default_rng(seed)
+    radius = 0.3
+    R = Rotation.from_rotvec([0.4, 0.1, -0.3]).as_matrix()
+    th = rng.uniform(0, np.radians(deg), N_TOTAL - N_OUT)
+    loc = np.stack([radius * np.cos(th), rng.uniform(-0.5, 0.5, len(th)), radius * np.sin(th)], axis=1)
+    pts = np.array([0.05, 0.1, 2.5]) + loc @ R.T + rng.normal(0, 0.01, loc.shape)
+    fit = fit_cylinder(_with_outliers(rng, pts), seed=0)
+    return abs(fit.radius - radius) / radius, _angle_deg(fit.axis, R[:, 1])
+
+
+def test_fit_cylinder_partial_arc_120():
+    # measured over these seeds: radius error 0.1..3.0%, axis error < 0.2 degrees
+    errs = [_arc_cylinder_error(120, s) for s in range(8)]
+    assert max(e[0] for e in errs) < 0.04
+    assert max(e[1] for e in errs) < 1.0
+
+
+def test_to_mesh_inliers_vs_explicit_points():
+    rng = np.random.default_rng(5)
+    st = rng.uniform(-0.5, 0.5, (400, 2))
+    pts = np.concatenate([np.c_[st, np.full(400, 2.0)], [[5.0, 5.0, 3.0], [-5.0, 4.0, 3.0]]])
+    fit = fit_plane(pts, seed=0)
+    assert not fit.inliers[-2:].any()
+    default = fit.to_mesh()  # own inliers: outliers ignored
+    assert np.abs(default.vertices[:, :2]).max() < 0.6
+    other = np.array([[0.0, 0.0, 2.0], [3.0, 0.0, 2.0], [0.0, 3.0, 2.0]])  # not the fitted set
+    explicit = fit.to_mesh(other)
+    assert np.abs(explicit.vertices[:, :2]).max() > 2.9
+    with pytest.raises(ValueError):
+        type(fit)(fit.normal, fit.d, fit.inliers).to_mesh()

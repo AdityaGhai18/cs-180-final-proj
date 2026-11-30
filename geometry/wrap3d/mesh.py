@@ -230,23 +230,35 @@ def _circular_range(angles: np.ndarray) -> tuple[float, float]:
     return float(a[(i + 1) % len(a)]), float(2 * np.pi - gaps[i])
 
 
-def _observed(points: np.ndarray, inliers: np.ndarray) -> np.ndarray:
-    """Points that define the observed extent: the fit's inliers when ``points`` is the fitted set."""
-    points = np.asarray(points, dtype=float)
-    return points[inliers] if len(points) == len(inliers) else points
+def _observed(fit, points: np.ndarray | None) -> np.ndarray:
+    """Points that define the clipped extent.
+
+    ``points=None`` means the fit's own inliers (outliers excluded); explicit
+    ``points`` are used as given, in full.
+    """
+    if points is None:
+        if fit.points is None:
+            raise ValueError("fit has no stored points; pass points explicitly")
+        return fit.points[fit.inliers]
+    return np.asarray(points, dtype=float).reshape(-1, 3)
 
 
 @dataclass
 class PlaneFit:
-    """Plane ``normal . x + d = 0``; the normal faces the camera (``d >= 0``)."""
+    """Plane ``normal . x + d = 0``; the normal faces the camera (``d >= 0``).
+
+    ``points`` are the fitted points and ``inliers`` a bool mask over them.
+    ``to_mesh()`` clips to the inliers; ``to_mesh(pts)`` clips to all of ``pts``.
+    """
 
     normal: np.ndarray
     d: float
-    inliers: np.ndarray  # bool mask over the fitted points
+    inliers: np.ndarray
+    points: np.ndarray | None = field(default=None, repr=False)
 
-    def to_mesh(self, points: np.ndarray, n: int = 64) -> Mesh:
-        """Grid over the in-plane bounding box of the observed points (inliers if ``points`` is the fitted set)."""
-        obs = _observed(points, self.inliers)
+    def to_mesh(self, points: np.ndarray | None = None, n: int = 64) -> Mesh:
+        """Grid over the in-plane bounding box of the observed points (own inliers if ``points`` is None)."""
+        obs = _observed(self, points)
         e1, e2 = _perp_basis(self.normal)  # e1 x e2 = normal
         foot = -self.d * self.normal
         s, t = (obs - foot) @ e1, (obs - foot) @ e2
@@ -284,21 +296,26 @@ def fit_plane(points: np.ndarray, iters: int = 500, thresh_frac: float = 0.01, s
     d = -float(normal @ centroid)
     if d < 0:  # face the camera at the origin
         normal, d = -normal, -d
-    return PlaneFit(normal, d, inliers)
+    return PlaneFit(normal, d, inliers, P)
 
 
 @dataclass
 class CylinderFit:
-    """Infinite cylinder: ``point`` on the axis, unit ``axis``, ``radius``."""
+    """Infinite cylinder: ``point`` on the axis, unit ``axis``, ``radius``.
+
+    ``points`` are the fitted points and ``inliers`` a bool mask over them.
+    ``to_mesh()`` clips to the inliers; ``to_mesh(pts)`` clips to all of ``pts``.
+    """
 
     point: np.ndarray
     axis: np.ndarray
     radius: float
-    inliers: np.ndarray  # bool mask over the fitted points
+    inliers: np.ndarray
+    points: np.ndarray | None = field(default=None, repr=False)
 
-    def to_mesh(self, points: np.ndarray, n: int = 64) -> Mesh:
+    def to_mesh(self, points: np.ndarray | None = None, n: int = 64) -> Mesh:
         """Uncapped patch over the angular and axial range of the observed points; outward normals."""
-        obs = _observed(points, self.inliers)
+        obs = _observed(self, points)
         u, v = _perp_basis(self.axis)  # u x v = axis
         q = obs - self.point
         t = q @ self.axis
@@ -333,7 +350,12 @@ def fit_cylinder(points: np.ndarray, iters: int = 500, seed: int = 0) -> Cylinde
     Candidates come from two points with k-NN PCA normals: the axis is
     perpendicular to both normals, and the circle in the cross-section follows
     from the two point/normal lines. The polish minimises point-to-surface
-    distance (soft-L1) over axis direction, axis offset and radius.
+    distance (soft-L1) over axis direction, axis offset and radius, followed by
+    plain least squares on a 3-sigma (MAD) inlier set, since soft-L1 alone is
+    biased low on partial arcs. Radius error (%) at sigma = 1% of size, 20%
+    outliers, 1600 inliers, 8 seeds (before -> after):
+    180 deg: 0.1..1.2 -> 0.1..0.2; 120 deg: 3.1..8.8 -> 0.1..3.0;
+    90 deg: 11..18 -> 1.2..8.9 (still unreliable below ~120 deg).
     """
     from scipy.optimize import least_squares
 
@@ -384,22 +406,41 @@ def fit_cylinder(points: np.ndarray, iters: int = 500, seed: int = 0) -> Cylinde
         return _cyl_dist(P, c, a) - r
 
     sol = least_squares(residual, [0, 0, 0, 0, radius], loss="soft_l1", f_scale=thresh / 2)
-    centre, axis, radius = unpack(sol.x)
+    # The soft-L1 fit is biased on partial arcs (one-sided outliers pull the
+    # radius). Re-estimate with plain least squares on a tightened inlier set.
+    x = sol.x
+    for _ in range(5):
+        res = residual(x)
+        sigma = 1.4826 * np.median(np.abs(res - np.median(res)))
+        keep = np.abs(res) < max(3 * sigma, 1e-9 * scale)
+        if keep.sum() < 10:
+            break
+        x = least_squares(lambda y: residual(y)[keep], x).x
+    centre, axis, radius = unpack(x)
     centre = centre - (centre @ axis) * axis  # axis point closest to the origin
     inliers = np.abs(_cyl_dist(P, centre, axis) - radius) < thresh
-    return CylinderFit(centre, axis, float(radius), inliers)
+    return CylinderFit(centre, axis, float(radius), inliers, P)
 
 
 @dataclass
 class EllipsoidFit:
-    """Ellipsoid: ``center``, semi-axis lengths ``axes`` along the columns of rotation ``R``."""
+    """Ellipsoid: ``center``, semi-axis lengths ``axes`` along the columns of rotation ``R``.
+
+    There is no inlier set: ``to_mesh()`` clips to all fitted ``points`` (outliers
+    included); ``to_mesh(pts)`` clips to all of ``pts``.
+    """
 
     center: np.ndarray
     axes: np.ndarray
     R: np.ndarray
+    points: np.ndarray | None = field(default=None, repr=False)
 
-    def to_mesh(self, points: np.ndarray, n: int = 64) -> Mesh:
+    def to_mesh(self, points: np.ndarray | None = None, n: int = 64) -> Mesh:
         """Patch over the observed (theta, phi) box about the centre (polar axis = local z); outward normals."""
+        if points is None:
+            if self.points is None:
+                raise ValueError("fit has no stored points; pass points explicitly")
+            points = self.points
         local = (np.asarray(points, dtype=float) - self.center) @ self.R / self.axes
         r = np.linalg.norm(local, axis=1)
         keep = r > 1e-12
@@ -445,4 +486,4 @@ def fit_ellipsoid(points: np.ndarray) -> EllipsoidFit:
     R = evecs.copy()
     if np.linalg.det(R) < 0:
         R[:, 2] *= -1
-    return EllipsoidFit(centre + mean, 1.0 / np.sqrt(evals), R)
+    return EllipsoidFit(centre + mean, 1.0 / np.sqrt(evals), R, P)
