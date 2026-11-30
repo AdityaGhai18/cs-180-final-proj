@@ -200,3 +200,249 @@ def make_asymmetric(n: int = 96) -> Mesh:
     th_v = np.arccos(np.clip(v[:, 1] / rad, -1, 1))
     uv = np.stack([phi_v, th_v], axis=1) * (_ASYM_AXES.mean() / _ASYM_TILE_M)
     return Mesh(v, np.array(faces, dtype=np.int32), {"uv_mesh": uv})
+
+
+# --------------------------------------------------------------------------
+# Primitive fits (spec 6.3). Each fit clips its mesh to the observed points'
+# extent along the fit's own parameterisation. Camera at the origin, +z
+# forward (OpenCV).
+# --------------------------------------------------------------------------
+
+
+def _scale(points: np.ndarray) -> float:
+    """Bounding-box diagonal: the length scale for RANSAC thresholds."""
+    return float(np.linalg.norm(points.max(axis=0) - points.min(axis=0)))
+
+
+def _perp_basis(axis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Unit (u, v) with u x v = axis."""
+    helper = np.eye(3)[int(np.argmin(np.abs(axis)))]
+    u = np.cross(axis, helper)
+    u /= np.linalg.norm(u)
+    return u, np.cross(axis, u)
+
+
+def _circular_range(angles: np.ndarray) -> tuple[float, float]:
+    """Smallest arc (start, length) covering ``angles``: the complement of the largest gap."""
+    a = np.sort(np.mod(angles, 2 * np.pi))
+    gaps = np.diff(np.concatenate([a, [a[0] + 2 * np.pi]]))
+    i = int(np.argmax(gaps))
+    return float(a[(i + 1) % len(a)]), float(2 * np.pi - gaps[i])
+
+
+def _observed(points: np.ndarray, inliers: np.ndarray) -> np.ndarray:
+    """Points that define the observed extent: the fit's inliers when ``points`` is the fitted set."""
+    points = np.asarray(points, dtype=float)
+    return points[inliers] if len(points) == len(inliers) else points
+
+
+@dataclass
+class PlaneFit:
+    """Plane ``normal . x + d = 0``; the normal faces the camera (``d >= 0``)."""
+
+    normal: np.ndarray
+    d: float
+    inliers: np.ndarray  # bool mask over the fitted points
+
+    def to_mesh(self, points: np.ndarray, n: int = 64) -> Mesh:
+        """Grid over the in-plane bounding box of the observed points (inliers if ``points`` is the fitted set)."""
+        obs = _observed(points, self.inliers)
+        e1, e2 = _perp_basis(self.normal)  # e1 x e2 = normal
+        foot = -self.d * self.normal
+        s, t = (obs - foot) @ e1, (obs - foot) @ e2
+        s0, s1, t0, t1 = s.min(), s.max(), t.min(), t.max()
+        S, T = np.meshgrid(np.linspace(s0, s1, n + 1), np.linspace(t0, t1, n + 1))
+        v = foot + S.ravel()[:, None] * e1 + T.ravel()[:, None] * e2
+        width = max(s1 - s0, 1e-12)
+        uv = np.stack([S.ravel(), T.ravel()], axis=1) / width
+        return Mesh(v, _grid_faces(n + 1, n + 1), {"uv_mesh": uv})
+
+
+def fit_plane(points: np.ndarray, iters: int = 500, thresh_frac: float = 0.01, seed: int = 0) -> PlaneFit:
+    """RANSAC plane (inlier distance ``thresh_frac`` x bbox diagonal), refined by SVD on the inliers."""
+    P = np.asarray(points, dtype=float).reshape(-1, 3)
+    if len(P) < 3:
+        raise ValueError("need at least 3 points to fit a plane")
+    rng = np.random.default_rng(seed)
+    thresh = thresh_frac * _scale(P)
+    best, best_count = None, -1
+    for _ in range(iters):
+        tri = P[rng.choice(len(P), 3, replace=False)]
+        nrm = np.cross(tri[1] - tri[0], tri[2] - tri[0])
+        norm = np.linalg.norm(nrm)
+        if norm < 1e-12:
+            continue
+        nrm /= norm
+        mask = np.abs((P - tri[0]) @ nrm) < thresh
+        if mask.sum() > best_count:
+            best, best_count = mask, int(mask.sum())
+    if best is None or best_count < 3:
+        raise ValueError("degenerate points: no plane found")
+    centroid = P[best].mean(axis=0)
+    normal = np.linalg.svd(P[best] - centroid, full_matrices=False)[2][2]
+    inliers = np.abs((P - centroid) @ normal) < thresh
+    d = -float(normal @ centroid)
+    if d < 0:  # face the camera at the origin
+        normal, d = -normal, -d
+    return PlaneFit(normal, d, inliers)
+
+
+@dataclass
+class CylinderFit:
+    """Infinite cylinder: ``point`` on the axis, unit ``axis``, ``radius``."""
+
+    point: np.ndarray
+    axis: np.ndarray
+    radius: float
+    inliers: np.ndarray  # bool mask over the fitted points
+
+    def to_mesh(self, points: np.ndarray, n: int = 64) -> Mesh:
+        """Uncapped patch over the angular and axial range of the observed points; outward normals."""
+        obs = _observed(points, self.inliers)
+        u, v = _perp_basis(self.axis)  # u x v = axis
+        q = obs - self.point
+        t = q @ self.axis
+        theta0, span = _circular_range(np.arctan2(q @ v, q @ u))
+        t0, t1 = t.min(), t.max()
+        T, H = np.meshgrid(theta0 + np.linspace(0, span, n + 1), np.linspace(t0, t1, n + 1))
+        Tr, Hr = T.ravel()[:, None], H.ravel()[:, None]
+        verts = self.point + self.radius * (np.cos(Tr) * u + np.sin(Tr) * v) + Hr * self.axis
+        uv = np.stack([T.ravel() * self.radius, H.ravel()], axis=1) / max(t1 - t0, 1e-12)
+        # e_theta x e_axis points outward for a right-handed (u, v, axis) frame
+        return Mesh(verts, _grid_faces(n + 1, n + 1), {"uv_mesh": uv})
+
+
+def _knn_normals(P: np.ndarray, k: int = 20) -> np.ndarray:
+    from scipy.spatial import cKDTree
+
+    k = min(k, len(P))
+    idx = cKDTree(P).query(P, k=k)[1]
+    nb = P[idx] - P[idx].mean(axis=1, keepdims=True)
+    cov = np.einsum("nki,nkj->nij", nb, nb)
+    return np.linalg.eigh(cov)[1][:, :, 0]  # smallest-eigenvalue direction
+
+
+def _cyl_dist(P: np.ndarray, point: np.ndarray, axis: np.ndarray) -> np.ndarray:
+    q = P - point
+    return np.linalg.norm(q - np.outer(q @ axis, axis), axis=1)
+
+
+def fit_cylinder(points: np.ndarray, iters: int = 500, seed: int = 0) -> CylinderFit:
+    """RANSAC on axis and radius, then a robust least-squares polish.
+
+    Candidates come from two points with k-NN PCA normals: the axis is
+    perpendicular to both normals, and the circle in the cross-section follows
+    from the two point/normal lines. The polish minimises point-to-surface
+    distance (soft-L1) over axis direction, axis offset and radius.
+    """
+    from scipy.optimize import least_squares
+
+    P = np.asarray(points, dtype=float).reshape(-1, 3)
+    if len(P) < 10:
+        raise ValueError("need at least 10 points to fit a cylinder")
+    rng = np.random.default_rng(seed)
+    scale = _scale(P)
+    thresh = 0.02 * scale
+    normals = _knn_normals(P)
+    best, best_count = None, -1
+    for _ in range(iters):
+        i, j = rng.choice(len(P), 2, replace=False)
+        axis = np.cross(normals[i], normals[j])
+        norm = np.linalg.norm(axis)
+        if norm < 0.2:
+            continue
+        axis /= norm
+        u, v = _perp_basis(axis)
+        p = np.array([[P[i] @ u, P[i] @ v], [P[j] @ u, P[j] @ v]])
+        m = np.array([[normals[i] @ u, normals[i] @ v], [normals[j] @ u, normals[j] @ v]])
+        m /= np.linalg.norm(m, axis=1, keepdims=True) + 1e-12
+        A = np.array([m[0], -m[1]]).T
+        if abs(np.linalg.det(A)) < 0.1:
+            continue
+        t = np.linalg.solve(A, p[1] - p[0])
+        c2 = p[0] + t[0] * m[0]
+        radius = float(np.linalg.norm(p[0] - c2))
+        if not (1e-3 * scale < radius < 5 * scale):
+            continue
+        centre = c2[0] * u + c2[1] * v
+        count = int(np.sum(np.abs(_cyl_dist(P, centre, axis) - radius) < thresh))
+        if count > best_count:
+            best, best_count = (centre, axis, radius), count
+    if best is None:
+        raise ValueError("degenerate points: no cylinder candidate found")
+
+    centre, axis, radius = best
+    u, v = _perp_basis(axis)
+
+    def unpack(x):
+        a = axis + x[0] * u + x[1] * v
+        a = a / np.linalg.norm(a)
+        return centre + x[2] * u + x[3] * v, a, x[4]
+
+    def residual(x):
+        c, a, r = unpack(x)
+        return _cyl_dist(P, c, a) - r
+
+    sol = least_squares(residual, [0, 0, 0, 0, radius], loss="soft_l1", f_scale=thresh / 2)
+    centre, axis, radius = unpack(sol.x)
+    centre = centre - (centre @ axis) * axis  # axis point closest to the origin
+    inliers = np.abs(_cyl_dist(P, centre, axis) - radius) < thresh
+    return CylinderFit(centre, axis, float(radius), inliers)
+
+
+@dataclass
+class EllipsoidFit:
+    """Ellipsoid: ``center``, semi-axis lengths ``axes`` along the columns of rotation ``R``."""
+
+    center: np.ndarray
+    axes: np.ndarray
+    R: np.ndarray
+
+    def to_mesh(self, points: np.ndarray, n: int = 64) -> Mesh:
+        """Patch over the observed (theta, phi) box about the centre (polar axis = local z); outward normals."""
+        local = (np.asarray(points, dtype=float) - self.center) @ self.R / self.axes
+        r = np.linalg.norm(local, axis=1)
+        keep = r > 1e-12
+        local, r = local[keep], r[keep]
+        theta = np.arccos(np.clip(local[:, 2] / r, -1, 1))
+        phi0, span = _circular_range(np.arctan2(local[:, 1], local[:, 0]))
+        Th, Ph = np.meshgrid(np.linspace(theta.min(), theta.max(), n + 1), phi0 + np.linspace(0, span, n + 1))
+        # rows follow phi, columns follow theta
+        d = np.stack([np.sin(Th) * np.cos(Ph), np.sin(Th) * np.sin(Ph), np.cos(Th)], axis=-1).reshape(-1, 3)
+        verts = self.center + (d * self.axes) @ self.R.T
+        uv = np.stack([Ph.ravel(), Th.ravel()], axis=1) * (self.axes.mean() / _ASYM_TILE_M)
+        # e_theta x e_phi points outward, and rows=phi, cols=theta give that order
+        return Mesh(verts, _grid_faces(n + 1, n + 1), {"uv_mesh": uv})
+
+
+def fit_ellipsoid(points: np.ndarray) -> EllipsoidFit:
+    """Algebraic least squares of x'Ax + 2b'x = 1 on mean-centred points.
+
+    Raises ValueError if the points do not determine a quadric (rank
+    deficient, e.g. coplanar) or the quadric is not a real ellipsoid (A not
+    positive-definite).
+    """
+    P = np.asarray(points, dtype=float).reshape(-1, 3)
+    if len(P) < 9:
+        raise ValueError("need at least 9 points to fit an ellipsoid")
+    mean = P.mean(axis=0)
+    Q = P - mean
+    x, y, z = Q.T
+    D = np.stack([x * x, y * y, z * z, 2 * y * z, 2 * x * z, 2 * x * y, 2 * x, 2 * y, 2 * z], axis=1)
+    if np.linalg.matrix_rank(D, tol=1e-8 * np.linalg.norm(D, 2)) < 9:
+        raise ValueError("degenerate points: they do not determine an ellipsoid")
+    c = np.linalg.lstsq(D, np.ones(len(D)), rcond=None)[0]
+    A = np.array([[c[0], c[5], c[4]], [c[5], c[1], c[3]], [c[4], c[3], c[2]]])
+    b = c[6:9]
+    w = np.linalg.eigvalsh(A)
+    if w[0] <= 1e-12 * max(w[-1], 1e-300):
+        raise ValueError("fitted quadric is not positive-definite (not an ellipsoid)")
+    centre = -np.linalg.solve(A, b)
+    k = 1.0 + b @ np.linalg.solve(A, b)
+    if k <= 0:
+        raise ValueError("fitted quadric is not a real ellipsoid")
+    evals, evecs = np.linalg.eigh(A / k)
+    R = evecs.copy()
+    if np.linalg.det(R) < 0:
+        R[:, 2] *= -1
+    return EllipsoidFit(centre + mean, 1.0 / np.sqrt(evals), R)
