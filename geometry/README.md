@@ -66,6 +66,7 @@ missing checkpoint raises. After the user approves a download, fetch it once wit
 | YCB-Video (BOP) `ycbv_base.zip` (camera files, dataset notes) (`python scripts/download_ycbv.py --base` into `data/ycbv/`) | https://huggingface.co/datasets/bop-benchmark/ycbv/resolve/main/ycbv_base.zip | 15,805 B | YCB-Video: see the BOP / PoseCNN pages (not checked here) | 2026-11-30 |
 | YCB-Video `ycbv_models.zip` (21 meshes in mm: `models/`, `models_eval/`, `models_fine/`) (same command) | https://huggingface.co/datasets/bop-benchmark/ycbv/resolve/main/ycbv_models.zip | 524,634,729 B | as above | 2026-11-30 |
 | YCB-Video test subset, by HTTP range requests into the 14.97 GB `ycbv_test_all.zip` (never downloaded whole): `scene_{gt,camera,gt_info}.json` of all 12 test scenes (`--meta`), and `rgb/`, `depth/`, `mask_visib/` (chosen objects only) of scenes 49 and 53 (`--scenes 53:13 53:4 49:3`) | https://huggingface.co/datasets/bop-benchmark/ycbv/resolve/main/ycbv_test_all.zip | 2.4 GB on disk (3,237 frames: 6,474 rgb/depth images, 4,073 masks); about 3.1 GB transferred (0.02 GB json, 1.76 GB scene 49, scene 53's 0.68 GB fetched twice before the script grouped objects per scene) | as above | 2026-11-30 |
+| Kubric MOVi-E 256x256 validation, shards 00000-00008 of 64 (the first 9 of the 64 TFRecords; 35 videos, of which 10 qualify), read anonymously with gcsfs from the public bucket and converted once by `data/.kubric_env/bin/python scripts/convert_kubric.py --n 10` into `data/kubric/` (raw shards kept in `data/kubric_raw/`) | gs://kubric-public/tfds/movi_e/256x256/1.0.0 | 978,991,371 B fetched (9 shards of 81-120 MB plus `dataset_info.json`, `features.json`); converted scenes 76 MB | Kubric is Apache-2.0; the MOVi assets are Google Scanned Objects (CC BY 4.0) and the backgrounds HDRI Haven (CC0) (per the Kubric repository, not re-checked here) | 2026-11-30 |
 
 Models live in the Hugging Face cache (`~/.cache/huggingface/hub`), not under `data/`.
 
@@ -161,6 +162,45 @@ scenes range from 47.8 to 128.4 degrees).
 
 Scene 59 rotates most (128 deg), but its cracker box is often occluded (mean visible fraction 0.71);
 scene 53 is the smallest scene (0.68 GB) and holds both the bowl and a fully visible can.
+
+### Kubric MOVi-E
+
+Reader: `wrap3d.data.kubric.load_kubric(scene_dir)`, clip id `kubric/<scene_id>` (`scene_id = movi_e_<video_name>`),
+`scene_type` `indoor`, 24 frames at 256x256, assumed 12 fps. Kubric is the middle step between our
+synthetic renders and real footage. Converted once in a throwaway environment (TensorFlow lives
+only in `data/.kubric_env`, gitignored under `data/`; the loader never imports it):
+
+```
+uv venv --python 3.12 data/.kubric_env
+uv pip install --python data/.kubric_env/bin/python tensorflow tensorflow-datasets gcsfs
+data/.kubric_env/bin/python scripts/convert_kubric.py --n 10      # --max-gb 1.5 caps the bytes fetched
+```
+
+Access worked: `gs://kubric-public/tfds/movi_e` is readable anonymously. The 256x256 validation split is
+64 shards of about 110 MB (6.98 GB, 250 videos, 3 to 4 per shard); the 128x128 one is 16 shards (2.1 GB).
+The converter fetches shards in order until it has 10 scenes; that took 9 shards (979 MB).
+
+- **Selection.** One dynamic instance with at least 5% of frame 0, at least 3% on average, and at least
+  1 m of world travel (the camera also moves). Only 10 of the 35 videos scanned have one.
+- **K** is `fx = fy = focal_length / sensor_width * W` (35 / 32 * 256 = 280 px), principal point at
+  `((W-1)/2, (H-1)/2)`, `source="dataset"`.
+- **Depth** in Kubric is the distance to the camera centre, not Z. The converter divides by
+  `sqrt(1 + x^2 + y^2)` (checked: the floor reconstructs to world z = 0 only with this). Cameras are
+  Blender-convention and are flipped to OpenCV axes; quaternions are (w, x, y, z).
+- **Dense ground truth** has no mesh, so it is built from depth and the true poses with Task 8's rule
+  (see `wrap3d/data/kubric.py`): each visible pixel's depth point goes to the object frame and back
+  through the frame-0 pose; `uv_ref` is the frame-0 projection through `Placement.from_mask(mask 0)`,
+  kept only if the point passes the 1% depth test against the frame-0 depth inside the frame-0
+  mask, NaN otherwise. `object_coordinates.npz` is converted and kept but not used.
+- **Landmarks** `landmarks["kubric"]` (strength `exact`): 30 frame-0 surface points carried by the
+  true pose; `visible` is the 1% depth test against the scene depth. Objects tumble, so some
+  scenes lose most landmarks to self-occlusion or leaving the frame (last-frame visible fraction
+  0.07 for 4970, 5397 and 5980; 0.93 to 1.0 for 2343 and 9862).
+- **Check.** Over every converted scene, the dense `uv_ref` at a landmark's pixel agrees with the
+  landmark's frame-0 uv to a median 0.3 to 0.5 px (the rounding of the sampled pixel).
+
+Converted scenes (`KUBRIC_SCENES`): `movi_e_2343 movi_e_2786 movi_e_2840 movi_e_4778 movi_e_4970
+movi_e_5397 movi_e_5980 movi_e_7097 movi_e_7550 movi_e_9862`.
 
 ## Running
 
