@@ -27,11 +27,18 @@ class HomographyMethod:
     Valid where the mapped point lies in the frame-0 mask (nearest pixel) and the
     pixel is in the current mask.
 
-    Lost: fewer than 4 tracks, a failed/degenerate homography, or an empty mask gives
-    ``lost=True`` and an all-invalid output. State after a lost frame: H_{0->t} stays
-    at the last good value and the tracks are cleared; the next frame re-detects in
-    the current mask (frame-0 positions via the stale H), so tracking can resume if
-    the object reappears near where the stale H predicts, otherwise it drifts.
+    Lost handling (a lost frame is never terminal):
+    - RANSAC returns None or H is degenerate: that frame is lost (invalid output); the
+      surviving tracks are kept at their new positions and H_{0->t} is left unchanged.
+    - Fewer than 4 tracks, or an empty mask: that frame is lost and the tracks are
+      cleared. On the next frame with a non-empty mask, features are re-detected in
+      the current mask and given frame-0 positions through the last good H^-1, and
+      tracking resumes (that frame is output with the last good H). Caveat: this
+      assumes the object has not moved much since the last good frame; otherwise the
+      re-anchored features, and so the uv, carry that unmodelled motion as drift.
+
+    Diagnostics: ``n_tracks`` is the number of LK tracks that survived the check (or the
+    count in use on frame 0 / re-detection); ``n_inliers`` those kept by RANSAC.
     """
 
     name = "homography"
@@ -54,42 +61,47 @@ class HomographyMethod:
         self._first = True
 
     def _lost(self, h, w, n_tracks, n_inliers, t0) -> WrapOutput:
-        self._pts = np.zeros((0, 2), np.float32)
-        self._pts0 = np.zeros((0, 2), np.float32)
         return WrapOutput.invalid(h, w, {
             "n_tracks": int(n_tracks), "n_inliers": int(n_inliers),
             "timings_ms": {"update": (time.perf_counter() - t0) * 1e3}}, lost=True)
+
+    def _drop_tracks(self) -> None:
+        self._pts = np.zeros((0, 2), np.float32)
+        self._pts0 = np.zeros((0, 2), np.float32)
 
     def update(self, frame: np.ndarray, mask: np.ndarray, timestamp: float) -> WrapOutput:
         t0 = time.perf_counter()
         mask = np.asarray(mask, bool)
         h, w = mask.shape
         gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
+        prev_gray, self._prev_gray = self._prev_gray, gray
         if self._first:
             # Frame 0 repeats the initialization frame: H_{0->0} = I.
             self._first = False
-            n_in = len(self._pts)
+            n_tracks = n_in = len(self._pts)
+        elif not mask.any():
+            self._drop_tracks()
+            return self._lost(h, w, 0, 0, t0)
+        elif len(self._pts) == 0:
+            # Recovering after a lost frame: re-detect below, no tracking this frame.
+            n_tracks = n_in = 0
         else:
-            if len(self._pts) < 4:
-                return self._lost(h, w, len(self._pts), 0, t0)
-            new, ok = self.tracker.track(self._prev_gray, gray, self._pts, mask)
+            new, ok = self.tracker.track(prev_gray, gray, self._pts, mask)
             pts_prev, pts_new, pts0 = self._pts[ok], new[ok], self._pts0[ok]
             n_tracks = len(pts_new)
             if n_tracks < 4:
+                self._drop_tracks()
                 return self._lost(h, w, n_tracks, 0, t0)
             Hstep, inl = cv2.findHomography(pts_prev, pts_new, cv2.RANSAC, self.ransac_px)
-            if Hstep is None or inl is None:
-                return self._lost(h, w, n_tracks, 0, t0)
-            inl = inl.ravel().astype(bool)
-            n_in = int(inl.sum())
-            H = Hstep @ self._H
-            if (n_in < 4 or not np.isfinite(H).all() or abs(H[2, 2]) < 1e-12
+            H = None if Hstep is None or inl is None else Hstep @ self._H
+            n_in = 0 if inl is None else int(inl.sum())
+            if (H is None or n_in < 4 or not np.isfinite(H).all() or abs(H[2, 2]) < 1e-12
                     or abs(np.linalg.det(H)) < 1e-12):
+                self._pts, self._pts0 = pts_new, pts0     # keep tracks, H unchanged
                 return self._lost(h, w, n_tracks, n_in, t0)
+            inl = inl.ravel().astype(bool)
             self._H = H / H[2, 2]
             self._pts, self._pts0 = pts_new[inl], pts0[inl]
-        self._prev_gray = gray
-        n_tracks = len(self._pts)
 
         if len(self._pts) < self.redetect_frac * self._n_init:
             fresh = self.tracker.detect(gray, mask, existing=self._pts)

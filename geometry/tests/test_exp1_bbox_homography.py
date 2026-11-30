@@ -59,3 +59,54 @@ def test_homography_too_few_tracks_lost(tiny_scene):
     assert np.isnan(out.uv).all()
     assert out.diagnostics["n_tracks"] < 4
     validate_output(out, empty)
+
+
+def _masks(clip):
+    return [np.asarray(m, bool) for m in clip.masks["gt"]]
+
+
+def test_homography_lost_then_recovers(tiny_scene):
+    clip = tiny_scene("plane", "translate")
+    method = HomographyMethod()
+    init = build_init(clip, method, _cfg())
+    method.initialize(init)
+    masks = _masks(clip)
+    lost, errs = [], {}
+    for t in range(clip.n_frames):
+        m = np.zeros_like(masks[t]) if t == 3 else masks[t]
+        out = method.update(clip.frame(t), m, float(t))
+        validate_output(out, m)
+        lost.append(out.lost)
+        if t >= 5:
+            assert out.valid.any()
+            gt = clip.dense_gt.frame(t)
+            sel = out.valid & np.isfinite(gt.uv_ref).all(-1)
+            err = np.linalg.norm(out.uv[sel] - gt.uv_ref[sel], axis=-1)
+            errs[t] = np.median(err)
+    assert lost[3] and not any(lost[:3]) and not any(lost[4:])
+    # Re-anchoring uses the last good H, so the motion during the lost frames is an
+    # unmodelled offset (documented drift caveat); what matters is that it does not grow
+    # once tracking has resumed.
+    assert max(errs.values()) - min(errs.values()) < 0.02
+
+
+def test_homography_redetect_path_keeps_slip_low(tiny_scene, tmp_path):
+    clip = tiny_scene("plane", "translate")
+    method = HomographyMethod(tracker=None, redetect_frac=1.01)   # re-detect every frame
+    assert _slip_median(clip, method, tmp_path) < 0.02
+
+
+def test_homography_valid_within_mask0(tiny_scene):
+    clip = tiny_scene("plane", "tilt")
+    method = HomographyMethod()
+    init = build_init(clip, method, _cfg())
+    method.initialize(init)
+    masks = _masks(clip)
+    for t in range(clip.n_frames):
+        out = method.update(clip.frame(t), masks[t], float(t))
+        assert out.valid.any()
+        validate_output(out, masks[t])
+        # every valid pixel's source point (uv -> frame-0 pixel) lies in the frame-0 mask
+        src = np.rint(out.uv[out.valid] * init.placement.tile_px
+                      + np.asarray(init.placement.anchor)).astype(int)
+        assert init.mask[src[:, 1], src[:, 0]].all()
