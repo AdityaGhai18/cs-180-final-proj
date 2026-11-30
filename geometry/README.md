@@ -61,8 +61,24 @@ missing checkpoint raises. After the user approves a download, fetch it once wit
 | TMT corner ground truth, one text file per clip (same script; `data/tmt/gt/`) | https://sites.ualberta.ca/~vis/trackDB/dl_tdata/dl_bookI_s1.txt (and `dl_mugIII_s1.txt`, `dl_bookIII_s1.txt`) | 92,267 / 74,375 / 102,704 B | not stated on the download pages | 2026-11-29 |
 | POT-280 `annotation.zip` (all objects; only V06 is used) (`python scripts/download_tmt_pot.py pot` into `data/pot280/`) | https://liangp.github.io/data/pot280/annotation.zip | 4.07 MB (4,070,406 B) | not stated on the benchmark page | 2026-11-29 |
 | POT-280 Poster-1 pack `V06.zip` (7 AVIs of 501 frames, 1280x720, 30 fps, MPEG-1); the publisher's Drive link, fetched from the direct URL with `confirm=t` | https://drive.google.com/file/d/1f2cue3bkqElYo3M6-frgq2-jG_u7fg5U/view (direct: https://drive.usercontent.google.com/download?id=1f2cue3bkqElYo3M6-frgq2-jG_u7fg5U&export=download&confirm=t) | 178.0 MB (178,008,019 B) | not stated on the benchmark page | 2026-11-30 |
+| SAM 3 (`facebook/sam3`), model, gated (access request and HF token); layer 1's detector, used by `scripts/cache_masks.py` | https://huggingface.co/facebook/sam3 | 3.44 GB | gated model terms on the HF card (not checked here) | 2026-11-30 |
+| EdgeTAM (`yonigozlan/EdgeTAM-hf`), model; layer 1's tracker | https://huggingface.co/yonigozlan/EdgeTAM-hf | 55.9 MB | not checked here (see the HF card) | 2026-11-30 |
 
 Models live in the Hugging Face cache (`~/.cache/huggingface/hub`), not under `data/`.
+
+### Cached masks (`edgetam_cached`)
+
+SAM 3 on frame 0, then EdgeTAM over every frame (`scripts/cache_masks.py davis --all`). Mean IoU
+against the DAVIS ground-truth instance mask over all frames:
+
+| clip | mean IoU | note |
+|------|---------:|------|
+| car-roundabout | 0.986 | |
+| car-shadow | 0.976 | |
+| bmx-trees#1 (bicycle) | 0.457 | weak pick (IoU 0.45 at frame 0); thin bike behind branches |
+| bmx-trees#2 (cyclist) | 0.778 | |
+| dance-twirl | 0.883 | |
+| lab-coat | 0.964 | |
 
 ### TMT and POT-280 corner clips
 
@@ -75,7 +91,7 @@ sources `tmt_corners` / `pot_corners`, strength `exact`) are written by
   so `frame{t+1:05d}.jpg`. POT annotation row t is video frame t (checked by overlay on V06_1..7).
 - **Corner order.** TMT: UL, UR, LR, LL. POT: TL, TR, BR, BL (all clockwise from top-left).
   TMT row 0 is a manual initialisation and later rows are tracker output; on the rotating mug
-  the lower corners visibly drift off the object by mid-clip, so treat Mug III corners as loose.
+  the lower-right corner leaves the mug from about frame 340 (back on it by about 900), so treat Mug III corners as loose; the TMT JSON notes say so.
 - **POT annotation density.** Only every second frame is annotated (251 of 501); all-zero rows are
   unannotated and give no landmark entry (NaN corners, empty quad mask).
 - **POT flags (inferred, not documented).** The release has no legend. Overlays confirm

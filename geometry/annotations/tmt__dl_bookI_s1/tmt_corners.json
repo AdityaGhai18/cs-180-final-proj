@@ -131338,6 +131338,6 @@
       ]
     }
   ],
-  "notes": "corners are UL, UR, LR, LL; interior 4x4 grid through the per-frame corner homography; 0 unannotated frame(s) have no entry",
+  "notes": "corners are the TMT dataset ground truth (UL, UR, LR, LL); row 0 is a manual initialisation and later rows are tracker output, so 'exact' means exact to the dataset's labels, not independently verified; corners are UL, UR, LR, LL; interior 4x4 grid through the per-frame corner homography; 0 unannotated frame(s) have no entry",
   "pseudo_label_error_px": null
 }

@@ -70,6 +70,15 @@ def build_all(tv: dict) -> None:
             print(f"{clip.id}: {len(ls.landmarks)} of {n_all} tracks on target{flag} -> {path}")
 
 
+TMT_NOTE = ("corners are the TMT dataset ground truth (UL, UR, LR, LL); row 0 is a manual "
+            "initialisation and later rows are tracker output, so 'exact' means exact to the dataset's "
+            "labels, not independently verified")
+MUG_NOTE = ("CAVEAT: lower-right corner (LR) leaves the mug from frame ~340 (checked by overlay, worst "
+            "around frames 540-600 at roughly 25-30 px below the base, back on the mug by ~900); the "
+            "lower-left (LL) sits at the handle side. Treat Mug III corners as loose; supplement with "
+            "CoTracker3 pseudo-labels (Task 19). Values are unedited")
+
+
 def build_corners() -> None:
     from wrap3d.data.clip import frames_sha256
 
@@ -81,7 +90,8 @@ def build_corners() -> None:
                  "resolution": [w, h]}
         planar = bool(clip.meta["planar"])
         ls = corners_to_landmarks(clip.id, clip.meta["corners"], planar, flags=clip.meta.get("flags"),
-                                  source=f"{kind}_corners", clip_identity=ident)
+                                  source=f"{kind}_corners", clip_identity=ident,
+                                  notes=((TMT_NOTE + ("; " + MUG_NOTE if not planar else "")) if kind == "tmt" else ""))
         path = save_landmarks(ls)
         print(f"{clip.id}: {len(ls.landmarks)} landmarks, planar={planar}, "
               f"{len(ls.landmarks[0].track)} annotated frames of {clip.n_frames} -> {path}")

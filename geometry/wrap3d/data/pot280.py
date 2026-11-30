@@ -6,9 +6,9 @@ Layout::
     <root>/annotation/V06_<k>_{gt_points,flag}.txt
 
 Clip id ``pot/V06_<k>``. Row t of the annotation is video frame t (0-based); the row count
-must equal the AVI's frame count. Frames are decoded lazily from the AVI (sequential reads
-are cheap; going backwards rewinds to frame 0 because seeking is inexact in these MPEG-1
-files, going forwards decodes the skipped frames).
+must equal the AVI's frame count. Frames are decoded lazily from the AVI (see ``AviFrames``: frame 0 and
+the last 8 frames are cached; other backward access rewinds to 0 because seeking is
+inexact in these MPEG-1 files).
 Only every second frame is annotated: the other corner rows are NaN, and their
 ``quad_from_corners`` mask is empty. ``meta["corners"]`` is (T,4,2) in TL, TR, BR, BL order,
 ``meta["flags"]`` is (T,) from the flag file (0 clean; 1 and 2 read as occluded and
@@ -19,6 +19,7 @@ labelled control mask, not a visible-surface mask. The suffix-to-condition mappi
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -36,43 +37,67 @@ POT_VARIANTS = ("V06_2", "V06_5")
 
 
 class AviFrames(Sequence):
-    """Lazy RGB frames from a video file; keeps one open capture and its position."""
+    """Lazy RGB frames from a video file.
 
-    def __init__(self, path: Path):
+    Frame 0 is cached permanently and the last ``cache_size`` decoded frames are kept (LRU),
+    so reading t then t-1, or frame 0 on every step, does not re-decode. A miss behind the
+    decoder position rewinds to 0 and decodes forward, because CAP_PROP_POS_FRAMES seeking is
+    inexact in these MPEG-1 files. After a failed read the position is unknown (``_next`` is
+    None) and the next miss rewinds cleanly.
+    """
+
+    def __init__(self, path: Path, cache_size: int = 8):
         self.path = Path(path)
         cap = cv2.VideoCapture(str(self.path))
         if not cap.isOpened():
             raise FileNotFoundError(f"cannot open video {self.path}")
         self._n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         self.fps = float(cap.get(cv2.CAP_PROP_FPS))
-        self._cap, self._next = cap, 0
-        self._last: tuple[int, np.ndarray] | None = None
+        self._cap = cap
+        self._next: int | None = 0          # index the next read() returns; None = unknown
+        self._cache_size = cache_size
+        self._lru: OrderedDict[int, np.ndarray] = OrderedDict()
+        self._frame0: np.ndarray | None = None
 
     def __len__(self) -> int:
         return self._n
+
+    def _remember(self, t: int, rgb: np.ndarray) -> None:
+        if t == 0:
+            self._frame0 = rgb
+            return
+        self._lru[t] = rgb
+        self._lru.move_to_end(t)
+        while len(self._lru) > self._cache_size:
+            self._lru.popitem(last=False)
 
     def __getitem__(self, t):
         if isinstance(t, slice):
             return [self[i] for i in range(*t.indices(self._n))]
         t = range(self._n)[t]
-        if self._last is not None and self._last[0] == t:
-            return self._last[1].copy()
-        # Seeking is inexact in these MPEG-1 files (CAP_PROP_POS_FRAMES lands on a nearby
-        # keyframe), so go backwards by rewinding to 0 and forwards by decoding.
-        if t < self._next:
-            self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            self._next = 0
-        while self._next < t:
-            if not self._cap.grab():
-                raise ValueError(f"{self.path}: cannot decode frame {self._next}")
-            self._next += 1
-        ok, bgr = self._cap.read()
-        if not ok:
-            self._next = -1
-            raise ValueError(f"{self.path}: cannot decode frame {t}")
+        if t == 0 and self._frame0 is not None:
+            return self._frame0.copy()
+        if t in self._lru:
+            self._lru.move_to_end(t)
+            return self._lru[t].copy()
+        try:
+            if self._next is None or t < self._next:
+                self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                self._next = 0
+            while self._next < t:
+                if not self._cap.grab():
+                    raise ValueError(f"{self.path}: cannot decode frame {self._next}")
+                self._next += 1
+            ok, bgr = self._cap.read()
+            if not ok:
+                raise ValueError(f"{self.path}: cannot decode frame {t}")
+        except BaseException:
+            self._next = None
+            raise
         self._next = t + 1
-        self._last = (t, cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-        return self._last[1].copy()
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        self._remember(t, rgb)
+        return rgb.copy()
 
 
 def load_pot(seq: str, root: Path = DATA / "pot280", annotations: Path = ANNOTATIONS_DIR) -> Clip:

@@ -156,3 +156,67 @@ def test_load_pot_fixture(tmp_path):
     (tmp_path / "annotation" / "V06_5_flag.txt").write_text("0\n" * 5)
     with pytest.raises(ValueError, match="rows"):
         load_pot("V06_5", root=tmp_path)
+
+
+def _write_avi(path, n=20, size=(32, 48)):
+    vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 30.0, (size[1], size[0]))
+    for t in range(n):
+        vw.write(np.full((*size, 3), 10 * t, np.uint8))
+    vw.release()
+
+
+def test_avi_frames_cache_and_backward_access(tmp_path):
+    from wrap3d.data.pot280 import AviFrames
+
+    _write_avi(tmp_path / "a.avi")
+    fr = AviFrames(tmp_path / "a.avi", cache_size=3)
+    seq = [fr[t].copy() for t in range(20)]                  # reference, sequential
+    fresh = AviFrames(tmp_path / "a.avi", cache_size=3)
+    real = fresh._cap
+    count = {"n": 0}
+
+    class Counting:
+        def read(self):
+            count["n"] += 1
+            return real.read()
+
+        def grab(self):
+            count["n"] += 1
+            return real.grab()
+
+        def set(self, *a):
+            return real.set(*a)
+
+    fresh._cap = Counting()
+    for t in range(10):
+        fresh[t]
+    n_after_forward = count["n"]
+    for t in range(9, 6, -1):                                # backward, within the LRU
+        np.testing.assert_array_equal(fresh[t], seq[t])
+    assert count["n"] == n_after_forward                     # no re-decoding
+    for _ in range(5):                                       # frame 0 re-read every step
+        np.testing.assert_array_equal(fresh[0], seq[0])
+    assert count["n"] == n_after_forward
+    np.testing.assert_array_equal(fresh[2], seq[2])          # evicted: rewind, still exact
+    np.testing.assert_array_equal(fresh[19], seq[19])
+    np.testing.assert_array_equal(fresh[-1], seq[19])
+    out = fresh[3]
+    out[:] = 0                                               # returned arrays are copies
+    np.testing.assert_array_equal(fresh[3], seq[3])
+    assert len(fresh._lru) <= 3
+
+
+def test_avi_frames_recovers_after_failed_read(tmp_path):
+    from wrap3d.data.pot280 import AviFrames
+
+    _write_avi(tmp_path / "a.avi", n=5)
+    fr = AviFrames(tmp_path / "a.avi")
+    ref = [fr[t].copy() for t in range(5)]
+    fr2 = AviFrames(tmp_path / "a.avi")
+    fr2._n = 9                                               # claims more frames than exist
+    with pytest.raises(ValueError, match="cannot decode"):
+        fr2[8]
+    assert fr2._next is None
+    np.testing.assert_array_equal(fr2[3], ref[3])            # clean rewind afterwards
+    with pytest.raises(IndexError):
+        fr2[9]
