@@ -52,24 +52,26 @@ REPLAY_FPS = 30.0
 N_LANDMARKS = 30
 LANDMARK_FILE = "ycbv_render.json"
 
-# Chosen with rotation_table() over the 12 test scenes (python scripts/download_ycbv.py --meta).
-# The objects are static and the camera moves, so every object in a scene shares max_rot_deg:
-# the largest rotation of R_t R_0^T (object relative to the camera) from the first frame.
-# visib_fract is scene_gt_info's visible fraction, over all frames of the scene.
+# Chosen with rotation_table() over the 12 test scenes (python scripts/download_ycbv.py --meta),
+# then windowed with best_window(): each clip is a window [a, b) of about 300 frames in which
+# the object rotates at least 30 deg relative to the camera, measured from the window's first
+# frame (max angle of R_t R_a^T), preferring the highest minimum visib_fract. The objects are
+# static and the camera moves, so objects in one scene share their rotation.
 YCBV_SELECTION: list[dict] = [
-    {"scene": 49, "obj": 3, "name": "004_sugar_box", "role": "textured", "frame_range": None,
-     "n_frames": 2401, "max_rot_deg": 76.6, "visib_fract": "min 0.98",
-     "reason": "printed box with distinct faces, fully visible in every frame, 77 deg of "
-               "rotation; the largest fully visible textured object among the 12 scenes"},
+    {"scene": 49, "obj": 3, "name": "004_sugar_box", "role": "textured",
+     "frame_range": (159, 559), "max_rot_deg": 30.7, "min_visib_fract": 1.00,
+     "reason": "printed box with distinct faces, fully visible throughout. Scene 49's camera "
+               "moves slowly: no 300-frame window reaches 30 deg (best 27.3), so this window "
+               "is 400 frames, the shortest that does"},
     {"scene": 53, "obj": 13, "name": "024_bowl", "role": "symmetric, low texture",
-     "frame_range": None, "n_frames": 836, "max_rot_deg": 61.5,
-     "visib_fract": "min 0.61, > 0.9 in 78% of frames",
-     "reason": "plain red bowl with a continuous rotational symmetry (models_info); "
-               "the contrast case for feature tracking and pose"},
+     "frame_range": (128, 428), "max_rot_deg": 34.1, "min_visib_fract": 0.99,
+     "reason": "plain red bowl with a continuous rotational symmetry (models_info); the "
+               "contrast case for feature tracking and pose. The window avoids the frames "
+               "where it is partly hidden (scene minimum visib_fract 0.61)"},
     {"scene": 53, "obj": 4, "name": "005_tomato_soup_can", "role": "textured, symmetric shape",
-     "frame_range": None, "n_frames": 836, "max_rot_deg": 61.5, "visib_fract": "min 0.98",
-     "reason": "optional third pair at no extra download (same scene as the bowl): a "
-               "rotationally symmetric shape carrying an asymmetric printed label"},
+     "frame_range": (128, 428), "max_rot_deg": 34.1, "min_visib_fract": 0.99,
+     "reason": "optional third pair at no extra download (same scene and window as the bowl): "
+               "a rotationally symmetric shape carrying an asymmetric printed label"},
 ]
 
 
@@ -309,3 +311,54 @@ def rotation_table(root, scenes: list[int]) -> list[dict]:
                 "path_deg": sum(rotation_angle_deg(b @ a.T) for a, b in zip(Rs, Rs[1:])),
             })
     return rows
+
+
+def _object_track(root, scene: int, obj: int) -> tuple[np.ndarray, np.ndarray]:
+    """``(R (N,3,3), visib_fract (N,))`` of ``obj`` over the scene's images in order.
+
+    visib_fract is NaN where ``scene_gt_info.json`` is missing.
+    """
+    sdir = Path(root) / "test" / f"{scene:06d}"
+    gts = _scene_json(sdir, "scene_gt.json")
+    info_path = sdir / "scene_gt_info.json"
+    info = json.loads(info_path.read_text()) if info_path.exists() else {}
+    Rs, vis = [], []
+    for im in sorted(gts, key=int):
+        ks = [k for k, a in enumerate(gts[im]) if a["obj_id"] == obj]
+        if len(ks) != 1:
+            raise ValueError(f"ycbv scene {scene} image {im}: object {obj} annotated {len(ks)} times")
+        Rs.append(np.reshape(gts[im][ks[0]]["cam_R_m2c"], (3, 3)))
+        vis.append(info.get(im, [{}] * (ks[0] + 1))[ks[0]].get("visib_fract", np.nan))
+    return np.asarray(Rs, float), np.asarray(vis, float)
+
+
+def best_window(root, scene: int, obj: int, length: int = 300,
+                min_rot_deg: float = 30.0) -> dict:
+    """The ``length``-frame window [a, a + length) to use as a clip.
+
+    A window qualifies if the object rotates at least ``min_rot_deg`` relative to the camera
+    within it, measured from its first frame: max over t of the angle of ``R_t R_a^T``. Among
+    qualifying windows the one with the highest minimum visib_fract wins (compared to 0.01),
+    then the one with the most rotation, then the earliest. Raises ``ValueError`` if none
+    qualifies.
+    """
+    Rs, vis = _object_track(root, scene, obj)
+    n = len(Rs)
+    if n < length:
+        raise ValueError(f"ycbv scene {scene} has {n} frames, fewer than {length}")
+    best, best_key, best_rot = None, None, 0.0
+    for a in range(n - length + 1):
+        tr = np.einsum("tij,ij->t", Rs[a:a + length], Rs[a])     # trace(R_t R_a^T)
+        rot = float(np.degrees(np.arccos(np.clip((tr.min() - 1) / 2, -1.0, 1.0))))  # largest angle
+        best_rot = max(best_rot, rot)
+        if rot < min_rot_deg:
+            continue
+        v = float(np.nanmin(vis[a:a + length])) if np.isfinite(vis[a:a + length]).any() else 0.0
+        key = (round(v, 2), rot, -a)
+        if best_key is None or key > best_key:
+            best_key, best = key, {"frame_range": (a, a + length), "max_rot_deg": rot,
+                                   "min_visib_fract": v}
+    if best is None:
+        raise ValueError(f"ycbv scene {scene} obj {obj}: no {length}-frame window rotates "
+                         f"{min_rot_deg:g} deg (best {best_rot:.1f})")
+    return best

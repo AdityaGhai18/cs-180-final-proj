@@ -78,6 +78,10 @@ def download(name: str, size: int, dest: Path) -> None:
     print(f"downloading {URL.format(name=name)} ({size:,} bytes) -> {dest}")
     with requests.get(URL.format(name=name), headers=_headers(), stream=True, timeout=60) as r:
         r.raise_for_status()
+        length = r.headers.get("Content-Length")
+        if length is not None and int(length) != size:
+            raise SystemExit(f"{name}: server reports {int(length):,} bytes, expected {size:,}; "
+                             f"aborted without reading the body")
         with open(tmp, "wb") as f:
             shutil.copyfileobj(r.raw, f, 1 << 20)
     if tmp.stat().st_size != size:
@@ -174,6 +178,24 @@ def _member_bytes(blob: bytes, base: int, info: zipfile.ZipInfo) -> bytes:
     return out
 
 
+def fetch_range(url: str, lo: int, hi: int) -> bytes:
+    """Bytes [lo, hi) of ``url``. The response must be 206 with exactly that Content-Range,
+    checked before any of the body is read, so a server that ignores Range (200, the whole
+    15 GB zip) is aborted instead of downloaded."""
+    headers = {**_headers(), "Range": f"bytes={lo}-{hi - 1}"}
+    with requests.get(url, headers=headers, stream=True, timeout=300) as r:
+        r.raise_for_status()
+        cr = r.headers.get("Content-Range", "")
+        if r.status_code != 206 or not cr.startswith(f"bytes {lo}-{hi - 1}/"):
+            raise SystemExit(f"range {lo}-{hi - 1}: expected 206 with Content-Range "
+                             f"'bytes {lo}-{hi - 1}/...', got {r.status_code} {cr!r}; aborted "
+                             f"without reading the body")
+        blob = b"".join(r.iter_content(1 << 20))
+    if len(blob) != hi - lo:
+        raise SystemExit(f"range {lo}-{hi - 1}: got {len(blob)} of {hi - lo} bytes")
+    return blob
+
+
 def fetch_members(members: list[Member], root: Path = ROOT) -> int:
     """Extract ``members`` of the test zip under ``root``; return how many were fetched."""
     todo = sorted((m for m in members if not _done(_safe_target(root, m.info.filename), m.info)),
@@ -191,17 +213,12 @@ def fetch_members(members: list[Member], root: Path = ROOT) -> int:
     url, done = URL.format(name=TEST_ZIP), 0
     for k, g in enumerate(groups):
         lo, hi = g[0].start, g[-1].end
-        headers = {**_headers(), "Range": f"bytes={lo}-{hi - 1}"}
-        r = requests.get(url, headers=headers, timeout=300)
-        r.raise_for_status()
-        if r.status_code != 206 or len(r.content) != hi - lo:
-            raise SystemExit(f"range {lo}-{hi - 1}: status {r.status_code}, "
-                             f"{len(r.content)} of {hi - lo} bytes")
+        blob = fetch_range(url, lo, hi)
         for m in g:
             target = _safe_target(root, m.info.filename)
             target.parent.mkdir(parents=True, exist_ok=True)
             tmp = target.with_name(target.name + ".part")
-            tmp.write_bytes(_member_bytes(r.content, lo, m.info))
+            tmp.write_bytes(_member_bytes(blob, lo, m.info))
             tmp.replace(target)
         done += hi - lo
         print(f"  range {k + 1}/{len(groups)}: {len(g)} members, {done / 1e9:.2f} of "

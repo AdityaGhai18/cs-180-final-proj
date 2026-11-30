@@ -63,6 +63,7 @@ missing checkpoint raises. After the user approves a download, fetch it once wit
 | POT-280 Poster-1 pack `V06.zip` (7 AVIs of 501 frames, 1280x720, 30 fps, MPEG-1); the publisher's Drive link, fetched from the direct URL with `confirm=t` | https://drive.google.com/file/d/1f2cue3bkqElYo3M6-frgq2-jG_u7fg5U/view (direct: https://drive.usercontent.google.com/download?id=1f2cue3bkqElYo3M6-frgq2-jG_u7fg5U&export=download&confirm=t) | 178.0 MB (178,008,019 B) | not stated on the benchmark page | 2026-11-30 |
 | SAM 3 (`facebook/sam3`), model, gated (access request and HF token); layer 1's detector, used by `scripts/cache_masks.py` | https://huggingface.co/facebook/sam3 | 3.44 GB | gated model terms on the HF card (not checked here) | 2026-11-30 |
 | EdgeTAM (`yonigozlan/EdgeTAM-hf`), model; layer 1's tracker | https://huggingface.co/yonigozlan/EdgeTAM-hf | 55.9 MB | not checked here (see the HF card) | 2026-11-30 |
+| CoTracker3 offline: repository code at commit `82e02e80…` via `torch.hub` (`facebookresearch_co-tracker_<sha>` in the torch hub cache) and checkpoint `scaled_offline.pth` (`checkpoints/` there; sha256 `2670d456…ce7834`); labelling tool only (`wrap3d.groundtruth.cotracker`) | https://github.com/facebookresearch/co-tracker/tree/82e02e8029753ad4ef13cf06be7f4fc5facdda4d and https://huggingface.co/facebook/cotracker3/resolve/main/scaled_offline.pth | code 36 MB on disk; checkpoint 101,890,938 B | CC BY-NC 4.0 (repository LICENSE.md) | 2026-11-30 |
 | YCB-Video (BOP) `ycbv_base.zip` (camera files, dataset notes) (`python scripts/download_ycbv.py --base` into `data/ycbv/`) | https://huggingface.co/datasets/bop-benchmark/ycbv/resolve/main/ycbv_base.zip | 15,805 B | YCB-Video: see the BOP / PoseCNN pages (not checked here) | 2026-11-30 |
 | YCB-Video `ycbv_models.zip` (21 meshes in mm: `models/`, `models_eval/`, `models_fine/`) (same command) | https://huggingface.co/datasets/bop-benchmark/ycbv/resolve/main/ycbv_models.zip | 524,634,729 B | as above | 2026-11-30 |
 | YCB-Video test subset, by HTTP range requests into the 14.97 GB `ycbv_test_all.zip` (never downloaded whole): `scene_{gt,camera,gt_info}.json` of all 12 test scenes (`--meta`), and `rgb/`, `depth/`, `mask_visib/` (chosen objects only) of scenes 49 and 53 (`--scenes 53:13 53:4 49:3`) | https://huggingface.co/datasets/bop-benchmark/ycbv/resolve/main/ycbv_test_all.zip | 2.4 GB on disk (3,237 frames: 6,474 rgb/depth images, 4,073 masks); about 3.1 GB transferred (0.02 GB json, 1.76 GB scene 49, scene 53's 0.68 GB fetched twice before the script grouped objects per scene) | as above | 2026-11-30 |
@@ -143,25 +144,29 @@ from mm to metres. `scene_type` is `indoor`.
 - **Landmarks** `landmarks["ycbv_render"]` (strength `exact`): 30 mesh vertices projected at the true
   pose, visibility by ray cast plus `mask_visib`. Read from the cache when present, otherwise
   computed at load (which renders every frame).
-- **Cache size.** About 0.45 MB per frame; the three selections (4,073 frames) take about 1.8 GB
-  under `data/cache/ycbv/` and about 4 minutes to build.
+- **Cache size.** About 0.45 MB per frame; the three windowed selections (1,000 frames) take about
+  0.45 GB under `data/cache/ycbv/` and about a minute to build.
 - **Pose quality.** The BOP notes say some original test poses are of low quality (BOP 2019 hand-picked
   75 good images per scene). "Exact" here means exact with respect to the dataset's annotation.
 - **Timestamps** assume 30 fps replay.
 
 **Selection** (`YCBV_SELECTION`). In YCB-Video the objects are static and the camera moves, so all
-objects in a scene share one rotation figure: the largest angle of `R_t R_0^T` from the first frame
-(`python scripts/download_ycbv.py --meta` prints the table for every (scene, object) pair; the 12
-scenes range from 47.8 to 128.4 degrees).
+objects in a scene share their rotation. `python scripts/download_ycbv.py --meta` prints, per
+(scene, object), the largest angle of `R_t R_0^T` over the whole scene (47.8 to 128.4 degrees across the
+12 scenes). Each pick is then a window `frame_range=(a, b)` chosen by `best_window`: about 300 frames
+in which the object rotates at least 30 degrees measured from frame a (max angle of `R_t R_a^T`),
+preferring the highest minimum visible fraction, then the most rotation. Clip ids are
+`ycbv/<scene>_<obj>@a-b`.
 
-| scene | obj | object | frames | max rotation | role | reason |
-|---|---|---|---|---|---|---|
-| 49 | 3 | 004_sugar_box | 2401 | 76.6 deg | textured | printed box with distinct faces, visible fraction >= 0.98 in every frame |
-| 53 | 13 | 024_bowl | 836 | 61.5 deg | symmetric, low texture | plain red bowl with continuous rotational symmetry; visible fraction > 0.9 in 78% of frames (min 0.61) |
-| 53 | 4 | 005_tomato_soup_can | 836 | 61.5 deg | textured label on a symmetric shape (optional third) | same scene as the bowl, so no extra download; visible fraction >= 0.98 |
+| scene | obj | object | frame_range | frames | rotation in window | min visible fraction | role | reason |
+|---|---|---|---|---|---|---|---|---|
+| 49 | 3 | 004_sugar_box | (159, 559) | 400 | 30.7 deg | 1.00 | textured | printed box with distinct faces; scene 49's camera moves slowly, so no 300-frame window reaches 30 deg (best 27.3) and this is the shortest window that does |
+| 53 | 13 | 024_bowl | (128, 428) | 300 | 34.1 deg | 0.99 | symmetric, low texture | plain red bowl with continuous rotational symmetry; the window avoids the frames where it is partly hidden (scene minimum 0.61) |
+| 53 | 4 | 005_tomato_soup_can | (128, 428) | 300 | 34.1 deg | 0.99 | textured label on a symmetric shape (optional third) | same scene and window as the bowl, so no extra download |
 
-Scene 59 rotates most (128 deg), but its cracker box is often occluded (mean visible fraction 0.71);
-scene 53 is the smallest scene (0.68 GB) and holds both the bowl and a fully visible can.
+Only scenes 53 (34.1 deg) and 59 (at least 45 deg) have a 300-frame window reaching 30 degrees. Scene 59
+was not downloaded: its cracker box is often occluded (mean visible fraction 0.71), and the download was
+capped at about 4 GB.
 
 ### Kubric MOVi-E
 

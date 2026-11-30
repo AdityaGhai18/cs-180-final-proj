@@ -136,10 +136,71 @@ def test_constant_K_asserted(tmp_path):
 def test_real_pose_reprojects_onto_mask_visib(tmp_path):
     from wrap3d.data.ycbv import YCBV_ROOT, YCBV_SELECTION, load_ycbv_scene, ycbv_mesh
     pick = YCBV_SELECTION[0]
-    clip = load_ycbv_scene(YCBV_ROOT, pick["scene"], pick["obj"], frame_range=(0, 2),
+    a = pick["frame_range"][0]
+    clip = load_ycbv_scene(YCBV_ROOT, pick["scene"], pick["obj"], frame_range=(a, a + 2),
                            cache_root=tmp_path)
     T = clip.dense_gt.frame(0).T_cam_obj
     hit = Open3DRaycastRenderer().render(ycbv_mesh(YCBV_ROOT, pick["obj"]), T, clip.K).hit
     mask = np.asarray(clip.masks["gt"][0], bool)
     iou = (hit & mask).sum() / (hit | mask).sum()
     assert iou > 0.9, f"IoU {iou:.3f}"
+
+
+def test_best_window(tmp_path):
+    from wrap3d.data.ycbv import best_window
+    sdir = tmp_path / "test" / "000002"
+    sdir.mkdir(parents=True)
+    deg = np.concatenate([np.zeros(10), np.arange(0, 50, 2.0)])      # 35 frames: still, then 2 deg/frame
+    vis = np.ones(len(deg)); vis[30:] = 0.5                           # late frames mostly hidden
+    gt = {str(i + 1): [{"cam_R_m2c": _rot_z(d).ravel().tolist(), "cam_t_m2c": [0, 0, 500],
+                        "obj_id": 7}] for i, d in enumerate(deg)}
+    info = {str(i + 1): [{"visib_fract": float(v)}] for i, v in enumerate(vis)}
+    (sdir / "scene_gt.json").write_text(json.dumps(gt))
+    (sdir / "scene_gt_info.json").write_text(json.dumps(info))
+    w = best_window(tmp_path, 2, 7, length=20, min_rot_deg=30)
+    # 30 deg needs a >= 6, full visibility needs a <= 10; a = 10 rotates most (38 deg)
+    assert w["frame_range"] == (10, 30)
+    assert w["max_rot_deg"] == pytest.approx(38.0)
+    assert w["min_visib_fract"] == 1.0
+    with pytest.raises(ValueError, match="30"):
+        best_window(tmp_path, 2, 7, length=5, min_rot_deg=30)
+
+
+def test_range_fetch_refuses_non_206(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+    import zipfile
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[1] / "scripts" / "download_ycbv.py"
+    spec = importlib.util.spec_from_file_location("download_ycbv", path)
+    dl = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, dl)
+    spec.loader.exec_module(dl)
+
+    class Resp:                      # a server that ignores Range and sends the whole zip
+        status_code, headers = 200, {"Content-Length": "14969383039"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def raise_for_status(self):
+            pass
+
+        def iter_content(self, *a, **k):
+            raise AssertionError("body read before the 206 check")
+
+        @property
+        def content(self):
+            raise AssertionError("body read before the 206 check")
+
+    calls = []
+    monkeypatch.setattr(dl, "_headers", lambda: {})
+    monkeypatch.setattr(dl.requests, "get", lambda *a, **k: calls.append(k) or Resp())
+    info = zipfile.ZipInfo("test/000001/rgb/000001.png")
+    info.header_offset, info.file_size, info.CRC = 100, 10, 0
+    with pytest.raises(SystemExit, match="206"):
+        dl.fetch_members([dl.Member(info, 200)], tmp_path)
+    assert calls and calls[0].get("stream") is True
