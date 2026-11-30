@@ -2,6 +2,7 @@
 
     python scripts/build_landmarks.py tapvid --check car-shadow   # scale-convention evidence
     python scripts/build_landmarks.py tapvid --all                # every DAVIS_TARGETS entry
+    python scripts/build_landmarks.py corners                     # TMT (3 clips) + POT V06_2, V06_5
 
 ``--check`` writes overlays for both scale modes on frames 0 and 20 to
 annotations/evidence/tapvid_scale/ and prints how closely TAP-Vid's frames match
@@ -16,6 +17,9 @@ import numpy as np
 
 from wrap3d.data.davis import DAVIS_ROOT, load_davis
 from wrap3d.data.davis_targets import DAVIS_TARGETS
+from wrap3d.data.pot280 import POT_VARIANTS, load_pot
+from wrap3d.data.tmt import TMT_CLIPS, load_tmt
+from wrap3d.groundtruth.corners import corners_to_landmarks
 from wrap3d.groundtruth.schema import ANNOTATIONS_DIR, save_landmarks
 from wrap3d.groundtruth.tapvid import SCALE_MODES, load_tapvid, tapvid_overlay, tapvid_to_landmarks
 
@@ -66,14 +70,35 @@ def build_all(tv: dict) -> None:
             print(f"{clip.id}: {len(ls.landmarks)} of {n_all} tracks on target{flag} -> {path}")
 
 
+def build_corners() -> None:
+    from wrap3d.data.clip import frames_sha256
+
+    todo = [("tmt", n) for n in TMT_CLIPS] + [("pot", n) for n in POT_VARIANTS]
+    for kind, name in todo:
+        clip = load_tmt(name) if kind == "tmt" else load_pot(name)
+        h, w = clip.frame(0).shape[:2]
+        ident = {"frames_sha256": frames_sha256(clip.frames), "frame_count": clip.n_frames,
+                 "resolution": [w, h]}
+        planar = bool(clip.meta["planar"])
+        ls = corners_to_landmarks(clip.id, clip.meta["corners"], planar, flags=clip.meta.get("flags"),
+                                  source=f"{kind}_corners", clip_identity=ident)
+        path = save_landmarks(ls)
+        print(f"{clip.id}: {len(ls.landmarks)} landmarks, planar={planar}, "
+              f"{len(ls.landmarks[0].track)} annotated frames of {clip.n_frames} -> {path}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("source", choices=["tapvid"])
-    g = ap.add_mutually_exclusive_group(required=True)
+    ap.add_argument("source", choices=["tapvid", "corners"])
+    g = ap.add_mutually_exclusive_group()
     g.add_argument("--check", metavar="CLIP")
     g.add_argument("--all", action="store_true")
     ap.add_argument("--pkl", type=Path, default=TAPVID_PKL)
     args = ap.parse_args()
+    if args.source == "corners":
+        return build_corners()
+    if not (args.check or args.all):
+        ap.error("tapvid needs --check CLIP or --all")
     tv = load_tapvid(args.pkl)
     if args.check:
         check(args.check, tv)

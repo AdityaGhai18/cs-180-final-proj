@@ -103,12 +103,13 @@ def _iou(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def cache_edgetam_masks(clip: Clip, prompt: str, *, device=None, detector=None, tracker=None,
-                        root: Path = MASK_CACHE) -> list[np.ndarray]:
+                        root: Path = MASK_CACHE, iou_ref: str = "gt") -> list[np.ndarray]:
     """SAM 3 on frame 0, then EdgeTAM ``start``/``step`` over every frame, offline.
 
-    Among SAM 3's instances, the one with the highest IoU to ``masks["gt"][0]``
-    is used when the clip has a ground-truth mask (so the cache follows the
-    confirmed DAVIS instance); otherwise the highest-scoring one. A best IoU
+    Among SAM 3's instances, the one with the highest IoU to ``masks[iou_ref][0]``
+    is used when the clip has that mask (default ``"gt"``, so the cache follows the
+    confirmed DAVIS instance; TMT and POT pass ``"quad_from_corners"``, the filled corner
+    quad on frame 0); otherwise the highest-scoring one. A best IoU
     below 0.5 is logged and recorded as ``weak_pick``; an IoU of 0 raises. The
     choice is written to ``<clip>/edgetam_meta.json``. Overlays go to
     ``<clip>/edgetam_overlay/{t:06d}.png``. ``detector``/``tracker`` default to
@@ -121,19 +122,19 @@ def cache_edgetam_masks(clip: Clip, prompt: str, *, device=None, detector=None, 
     inst, scores, sam_s = detector.detect(frame0, prompt)
     if len(inst) == 0:
         raise RuntimeError(f"{clip.id}: SAM 3 found no instance for prompt {prompt!r}")
-    gt0 = np.asarray(clip.masks["gt"][0], bool) if "gt" in clip.masks else None
+    gt0 = np.asarray(clip.masks[iou_ref][0], bool) if iou_ref in clip.masks else None
     if gt0 is not None:
         ious = [_iou(m, gt0) for m in inst]
         pick = int(np.argmax(ious))
-        rule = "max IoU to gt frame 0"
+        rule = f"max IoU to {iou_ref} frame 0"
         pick_iou = ious[pick]
         if pick_iou == 0:
-            raise RuntimeError(f"{clip.id}: no SAM 3 instance overlaps the gt mask on frame 0 "
+            raise RuntimeError(f"{clip.id}: no SAM 3 instance overlaps the {iou_ref} mask on frame 0 "
                                f"(prompt {prompt!r}, {len(inst)} instances)")
         weak = pick_iou < WEAK_PICK_IOU
         if weak:
-            log.warning("%s: weak SAM 3 pick for prompt %r: best IoU to gt frame 0 is %.3f (< %.1f)",
-                        clip.id, prompt, pick_iou, WEAK_PICK_IOU)
+            log.warning("%s: weak SAM 3 pick for prompt %r: best IoU to %s frame 0 is %.3f (< %.1f)",
+                        clip.id, prompt, iou_ref, pick_iou, WEAK_PICK_IOU)
     else:
         ious, pick, rule = None, int(np.argmax(scores)), "max score"
         pick_iou, weak = None, None

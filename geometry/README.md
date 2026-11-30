@@ -55,8 +55,53 @@ missing checkpoint raises. After the user approves a download, fetch it once wit
 | Depth Anything V2 Small (`depth-anything/Depth-Anything-V2-Small-hf`, rev 5426e4f0), model | https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf | 99 MB | apache-2.0 | 2026-11-29 |
 | DA-V2 Metric Indoor Small (`depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf`, rev 8078d68a), model | https://huggingface.co/depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf | 99 MB | not stated on the HF card (check upstream before redistribution) | 2026-11-29 |
 | DA-V2 Metric Outdoor Small (`depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf`, rev fd2c2202), model | https://huggingface.co/depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf | 99 MB | not stated on the HF card (check upstream before redistribution) | 2026-11-29 |
+| TMT (Tracking Manipulation Tasks) raw frames, 3 clips (`python scripts/download_tmt_pot.py tmt` into `data/tmt/`): Book I `dl_bookI_s1` (1299 frames) | https://sites.ualberta.ca/~vis/trackDB/dl_images/dl_bookI_s1.zip | 114,722,210 B | not stated on the download pages | 2026-11-29 |
+| TMT Mug III `dl_mugIII_s1` (1047 frames) | https://sites.ualberta.ca/~vis/trackDB/dl_images/dl_mugIII_s1.zip | 82,604,270 B | not stated on the download pages | 2026-11-29 |
+| TMT Book III `dl_bookIII_s1` (1446 frames) | https://sites.ualberta.ca/~vis/trackDB/dl_images/dl_bookIII_s1.zip | 119,513,651 B | not stated on the download pages | 2026-11-29 |
+| TMT corner ground truth, one text file per clip (same script; `data/tmt/gt/`) | https://sites.ualberta.ca/~vis/trackDB/dl_tdata/dl_bookI_s1.txt (and `dl_mugIII_s1.txt`, `dl_bookIII_s1.txt`) | 92,267 / 74,375 / 102,704 B | not stated on the download pages | 2026-11-29 |
+| POT-280 `annotation.zip` (all objects; only V06 is used) (`python scripts/download_tmt_pot.py pot` into `data/pot280/`) | https://liangp.github.io/data/pot280/annotation.zip | 4.07 MB (4,070,406 B) | not stated on the benchmark page | 2026-11-29 |
+| POT-280 Poster-1 pack `V06.zip` (7 AVIs of 501 frames, 1280x720, 30 fps, MPEG-1); the publisher's Drive link, fetched from the direct URL with `confirm=t` | https://drive.google.com/file/d/1f2cue3bkqElYo3M6-frgq2-jG_u7fg5U/view (direct: https://drive.usercontent.google.com/download?id=1f2cue3bkqElYo3M6-frgq2-jG_u7fg5U&export=download&confirm=t) | 178.0 MB (178,008,019 B) | not stated on the benchmark page | 2026-11-30 |
 
 Models live in the Hugging Face cache (`~/.cache/huggingface/hub`), not under `data/`.
+
+### TMT and POT-280 corner clips
+
+Readers: `wrap3d.data.tmt.load_tmt` (`tmt/dl_bookI_s1`, `tmt/dl_mugIII_s1`, `tmt/dl_bookIII_s1`) and
+`wrap3d.data.pot280.load_pot` (`pot/V06_k`). Corner landmarks (`geometry/annotations/{tmt,pot}__*`,
+sources `tmt_corners` / `pot_corners`, strength `exact`) are written by
+`python scripts/build_landmarks.py corners`. `scene_type` is `indoor` for both.
+
+- **Frame indexing.** Frame indices are 0-based. TMT names are 1-indexed: `frame00001.jpg` is t=0,
+  so `frame{t+1:05d}.jpg`. POT annotation row t is video frame t (checked by overlay on V06_1..7).
+- **Corner order.** TMT: UL, UR, LR, LL. POT: TL, TR, BR, BL (all clockwise from top-left).
+  TMT row 0 is a manual initialisation and later rows are tracker output; on the rotating mug
+  the lower corners visibly drift off the object by mid-clip, so treat Mug III corners as loose.
+- **POT annotation density.** Only every second frame is annotated (251 of 501); all-zero rows are
+  unannotated and give no landmark entry (NaN corners, empty quad mask).
+- **POT flags (inferred, not documented).** The release has no legend. Overlays confirm
+  0 = visible, 1 = occluded (V06_5: paper held over the poster) and 2 = partly out of view
+  (V06_6: poster at the frame edge; V06_4 has two such frames). Landmarks mark any non-zero flag
+  `occluded`, positions still reported.
+- **POT suffix mapping (inferred).** `_1` scale, `_2` rotation, `_3` perspective, `_4` motion blur,
+  `_5` occlusion, `_6` out of view, `_7` unconstrained. This comes from the paper's challenge order and
+  the flag pattern. The frames agree: the poster scales in _1, rotates in _2, has perspective in _3, is
+  occluded in _5, leaves the frame in _6, and a paper table listing the challenges in this order is
+  visible in _5.
+- **Planar grid.** Books and posters get 4 corner landmarks plus a 4x4 interior grid
+  (`(i+1)/5` of the unit square, mapped through each frame's corner homography; ids 4..19).
+  Mug III is `planar=False`: 4 corner landmarks only.
+- **Quad mask.** `masks["quad_from_corners"]` is the filled corner quad. It is a labelled control,
+  not a visible-surface mask: it covers whatever occludes the target.
+- **POT-280 variants.** Used: `V06_2` (rotation) and `V06_5` (occlusion). V06_2 is the clean in-plane
+  rotation case (the poster is upside down by t=375, no flags), which tests texture placement under large
+  rotation. V06_5 is the only variant with real occlusion flags (20 occluded frames), which tests
+  occluded-frame handling and the quad-is-not-a-mask caveat. The other five were previewed (frames
+  t=1, 125, 251, 375, 499 with the corner overlay) and not chosen: _1, _3 and _4 show the poster mostly
+  upright with moderate scale or viewpoint change, _6 spends long stretches partly out of frame, and _7
+  mixes conditions. Two variants keep the batch small; the rest can be added by editing `POT_VARIANTS`.
+- **Mask caching** (`edgetam_cached`) uses prompts `"a book"`, `"a mug"`, `"a poster"` via
+  `python scripts/cache_masks.py {tmt,pot} --all`; SAM 3's pick is the instance with the highest IoU to
+  the quad on frame 0. Not run in this task (the layer-1 model download is the controller's).
 
 ## Running
 
