@@ -75,3 +75,21 @@ def test_expected_but_unrun_shows_empty_row(tmp_path):
     line = next(l for l in md.splitlines() if l.startswith("| b | pnp"))
     assert line == "| b | pnp |  |  |  |"
     assert collect_runs("exp9", tmp_path, expected=[("a", "pnp", "")])[0]["run_dir"] == ""
+
+
+def test_quad_from_corners_runs_are_controls(tmp_path):
+    # Final review item 2: the corner quadrilateral mask is a labelled control (plan §100),
+    # including runs logged before run_exp1 set mask_control.
+    c = "pot/V06_2"
+    quad = dict(_run(c, "homography", label="quad_from_corners / pot_corners"),
+                mask_source="quad_from_corners", control=False)
+    _write(tmp_path, "exp1", c, "homography", "20260101-000000-aaaaaa", quad, {"slip": {"median": 1.0}})
+    gt = dict(_run(c, "homography", label="gt / pot_corners"), mask_source="gt", control=False)
+    _write(tmp_path, "exp1", c, "homography", "20260101-000000-bbbbbb", gt, {"slip": {"median": 1.0}})
+    _write(tmp_path, "exp1", c, "bbox", "20260101-000000-cccccc", None, None,
+           {"config": {"label": "quad_from_corners / pot_corners"}, "mask_source": "quad_from_corners",
+            "control": False, "fps": 30.0})
+    by = {(r["method"], r["label"]): r for r in collect_runs("exp1", tmp_path)}
+    assert by[("homography", "quad_from_corners / pot_corners")]["controls"] == "control"
+    assert by[("homography", "gt / pot_corners")]["controls"] == ""
+    assert by[("bbox", "quad_from_corners / pot_corners")]["controls"] == "control"

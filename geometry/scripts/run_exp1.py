@@ -36,6 +36,7 @@ from wrap3d.runner.runlog import RUNS_DIR, write_json
 RESULTS_DIR = Path(__file__).resolve().parents[1] / "results"
 METHODS = ["bbox", "homography", "mesh2d", "flow", "flow_farneback"]
 LK_METHODS = {"homography", "mesh2d"}
+QUAD_MASK = "quad_from_corners"   # corner quadrilateral: a labelled control (plan §100)
 VIDEO_CLIPS = {"synthetic/cylinder_turntable_seed1", "kubric/movi_e_2343",
                "ycbv/000049_000003@159-559", "tmt/dl_mugIII_s1", "pot/V06_2",
                "davis/car-roundabout"}
@@ -122,7 +123,8 @@ def run(args) -> None:
                                                    and spec.landmark_source != "cotracker3_pseudo")
                 cfg = RunConfig(experiment=args.exp, mask_source=mask,
                                 landmark_source=spec.landmark_source, seed=0,
-                                write_videos=videos and not args.replay, label=label)
+                                write_videos=videos and not args.replay, label=label,
+                                mask_control=mask == QUAD_MASK)
                 t0 = time.perf_counter()
                 try:
                     method = make_method(name, lk)

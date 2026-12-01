@@ -8,8 +8,9 @@ The object frame is the initialization camera frame (``O = C_0``), so the pose i
 - Depth: ``init.depth`` (the RAW model ``DepthResult``, ruling R13) rescaled to
   ``init.K`` with ``rescale_depth_to_focal``; a model with no focal length
   (DA-V2 metric) is used unrescaled, and the init info says so. Or the controls
-  ``controls["gt_depth"]`` (an H x W Z map in ``C_0``) or ``controls["gt_mesh"]``
-  (a ``Mesh`` in ``C_0``).
+  ``controls["gt_depth"]`` (an H x W Z map in ``C_0``; ``controls["gt_depth_kind"]``
+  says "rendered" or "sensor", e.g. YCB-V's Kinect depth, and the init info repeats it) or
+  ``controls["gt_mesh"]`` (a ``Mesh`` in ``C_0``).
 - Model: ``mesh_from_depth`` (or the control mesh as is).
 - Features: ``LKTracker.detect`` in the eroded mask, aiming for ``n_features =
   (min, max)``. If the tracker's spacing gives fewer than ``min``, the spacing is
@@ -159,7 +160,11 @@ class PnPMethod:
             if "gt_depth" not in init.controls:
                 raise ValueError("depth_source 'gt_depth' needs controls['gt_depth'] (H x W Z in C_0)")
             depth = np.asarray(init.controls["gt_depth"], np.float64)
-            info["depth_note"] = "control: ground-truth depth in C_0"
+            kind = init.controls.get("gt_depth_kind")
+            info["depth_note"] = ("control: Kinect sensor depth in C_0 (dataset 'gt_depth', not rendered)"
+                                  if kind == "sensor" else
+                                  f"control: {kind + ' ' if kind else ''}ground-truth depth in C_0")
+            info["depth_kind"] = kind
         else:
             res = init.depth
             if res is None:

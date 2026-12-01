@@ -36,6 +36,16 @@ def _load(path: Path):
     return json.loads(path.read_text()) if path.is_file() else None
 
 
+# Mask sources that make a run a control whatever its run.json says: Exp 1 runs before the
+# final-review fix logged quad_from_corners runs with control=false.
+CONTROL_MASKS = {"quad_from_corners"}
+
+
+def _is_control(doc: dict) -> bool:
+    """A run.json / replay.json is a control if it says so, used controls, or used a control mask."""
+    return bool(doc.get("control") or doc.get("controls_used") or doc.get("mask_source") in CONTROL_MASKS)
+
+
 def collect_runs(exp: str, root: Path = RUNS_DIR,
                  expected: list[tuple[str, str, str]] | None = None,
                  *, replay_repeats: int | None = None) -> list[dict]:
@@ -58,7 +68,7 @@ def collect_runs(exp: str, root: Path = RUNS_DIR,
             key = (clip, method, (run.get("config") or {}).get("label") or "")
             row = {"clip": clip, "method": method, "label": key[2],
                    "landmark_strength": run.get("landmark_strength"),
-                   "controls": "control" if run.get("control") or run.get("controls_used") else "",
+                   "controls": "control" if _is_control(run) else "",
                    "run_dir": str(run_dir), **_flatten(metrics, "")}
             if key not in offline or run_dir.name > offline[key][0]:
                 offline[key] = (run_dir.name, row)
@@ -70,8 +80,7 @@ def collect_runs(exp: str, root: Path = RUNS_DIR,
                     continue
             key = (clip, method, (replay.get("config") or {}).get("label") or "")
             if key not in replays or run_dir.name > replays[key][0]:
-                control = replay.get("control") or replay.get("controls_used")
-                replays[key] = (run_dir.name, {"controls": "control" if control else "",
+                replays[key] = (run_dir.name, {"controls": "control" if _is_control(replay) else "",
                                                "run_dir": str(run_dir),
                                                **_flatten({k: v for k, v in replay.items()
                                                            if k not in ("per_repeat", "config", "controls_used")},

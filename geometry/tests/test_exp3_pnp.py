@@ -308,3 +308,14 @@ def test_pnp_nan_normals_not_valid(tiny_scene):
     assert out.diagnostics["n_nan_normals"] == int(block.sum())
     assert not (out.valid & block).any()
     assert np.isfinite(out.normals_obj[out.valid]).all()
+
+
+def test_pnp_gt_depth_note_says_sensor(tiny_scene):
+    # Final review item 8: YCB-V's gt_depth control is Kinect sensor depth.
+    clip = tiny_scene("cylinder", "turntable")
+    method = PnPMethod(depth_source="gt_depth")
+    method.initialize(build_init(clip, method, _cfg({**_gt_depth(clip), "gt_depth_kind": "sensor"})))
+    assert "sensor" in method.init_info["depth_note"]
+    method = PnPMethod(depth_source="gt_depth")
+    method.initialize(build_init(clip, method, _cfg({**_gt_depth(clip), "gt_depth_kind": "rendered"})))
+    assert "rendered" in method.init_info["depth_note"]

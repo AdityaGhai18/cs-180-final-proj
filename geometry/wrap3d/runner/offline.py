@@ -41,6 +41,7 @@ import numpy as np
 
 from ..camera import Intrinsics, transform
 from ..data.clip import Clip
+from ..data.masks import EDGETAM_SOURCE, load_mask_meta
 from ..depth import DepthResult, cached_depth, resolve_depth_model
 from ..groundtruth.schema import LandmarkSet
 from ..intrinsics import resolve_intrinsics
@@ -73,9 +74,11 @@ class RunConfig:
     mask_control: bool = False
 
     def to_log(self) -> dict:
-        """All fields; ``controls`` is logged as its sorted keys only."""
+        """All fields; ``controls`` is logged as its sorted keys only, plus ``control_values``:
+        the string-valued controls (labels such as ``gt_depth_kind``) by value."""
         d = {f.name: getattr(self, f.name) for f in fields(self) if f.name != "controls"}
         d["controls"] = sorted(self.controls)
+        d["control_values"] = {k: v for k, v in sorted(self.controls.items()) if isinstance(v, str)}
         return d
 
 
@@ -216,6 +219,17 @@ def loggable_meta(meta: dict) -> dict:
     return {k: one(v) for k, v in meta.items()}
 
 
+def input_provenance(clip: Clip, cfg: RunConfig) -> dict:
+    """Landmark notes / pseudo-label error / exclusions, and the EdgeTAM pick for cached masks."""
+    lms = clip.landmarks.get(cfg.landmark_source) if cfg.landmark_source is not None else None
+    return {
+        "landmark_notes": lms.notes if lms is not None else None,
+        "landmark_error_px": lms.pseudo_label_error_px if lms is not None else None,
+        "landmark_exclusions": lms.exclusions if lms is not None else None,
+        "mask_meta": load_mask_meta(clip.id) if cfg.mask_source == EDGETAM_SOURCE else None,
+    }
+
+
 # --- runner -----------------------------------------------------------------------
 
 def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path = RUNS_DIR) -> Path:
@@ -265,6 +279,7 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
         "depth_model": depth.model_id if depth is not None else None,
         "depth": depth.meta() if depth is not None else None,
         "clip_meta": loggable_meta(clip.meta),
+        **input_provenance(clip, cfg),
     }
     write_json(run_dir / "run.json", run)
 

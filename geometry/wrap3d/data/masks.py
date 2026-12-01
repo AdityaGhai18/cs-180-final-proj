@@ -58,6 +58,19 @@ def load_masks(clip_id: str, source: str, root: Path = MASK_CACHE) -> list[np.nd
     return [stack[i] for i in range(t)]
 
 
+MASK_META_KEYS = ("prompt", "device", "sam3_instances", "pick_rule", "picked", "pick_iou",
+                  "weak_pick", "iou_to_gt_frame0")
+
+
+def load_mask_meta(clip_id: str, root: Path | None = None) -> dict | None:
+    """The EdgeTAM cache's pick record (``edgetam_meta.json``, without per-frame timings), or None."""
+    path = _clip_dir(clip_id, MASK_CACHE if root is None else root) / "edgetam_meta.json"
+    if not path.is_file():
+        return None
+    meta = json.loads(path.read_text())
+    return {k: meta.get(k) for k in MASK_META_KEYS}
+
+
 def mask_overlay(frame: np.ndarray, mask: np.ndarray) -> np.ndarray:
     """RGB frame with the mask tinted red and outlined in yellow."""
     out = frame.copy()

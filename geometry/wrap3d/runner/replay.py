@@ -24,7 +24,7 @@ import numpy as np
 
 from ..data.clip import Clip
 from ..methods.base import WrapMethod
-from .offline import RunConfig, build_init, resolve_K
+from .offline import RunConfig, build_init, loggable_meta, resolve_depth, resolve_K
 from .runlog import RUNS_DIR, git_info, make_run_dir, package_versions, write_json
 
 FPS = 30.0
@@ -118,6 +118,7 @@ def run_replay(clip: Clip, method: WrapMethod, cfg: RunConfig, repeats: int = 3,
     if cfg.mask_source not in clip.masks:
         raise ValueError(f"{clip.id}: no mask source {cfg.mask_source!r}; have {sorted(clip.masks)}")
     K = resolve_K(clip, cfg, method.needs_K)
+    depth = resolve_depth(clip, cfg)      # cached; logged only (each repeat's build_init reloads it)
     landmarks = clip.landmarks.get(cfg.landmark_source)
     per_repeat = [_one_repeat(clip, method, cfg) for _ in range(repeats)]
     med = {k: float(statistics.median(r[k] for r in per_repeat))
@@ -136,5 +137,8 @@ def run_replay(clip: Clip, method: WrapMethod, cfg: RunConfig, repeats: int = 3,
         "landmark_strength": landmarks.strength if landmarks is not None else None,
         "config": cfg.to_log(), "controls_used": sorted(cfg.controls),
         "control": bool(cfg.controls) or cfg.mask_control,
+        "depth_model": depth.model_id if depth is not None else None,
+        "depth": depth.meta() if depth is not None else None,
+        "clip_meta": loggable_meta(clip.meta),
         **git_info(), "versions": package_versions()})
     return run_dir

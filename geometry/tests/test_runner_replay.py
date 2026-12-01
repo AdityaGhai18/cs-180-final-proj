@@ -77,3 +77,35 @@ def test_reported_precision_device_logged_and_disagreement_flagged(tiny_scene, t
     assert r["precision"] == "fp16"
     assert r["device"] == "differs across repeats"
     assert [p["device"] for p in r["per_repeat"]] == ["dev1", "dev0"]
+
+
+def test_replay_json_logs_depth_and_clip_meta(tiny_scene, tmp_path, monkeypatch):
+    # Final review item 7: replay.json carries the depth meta and clip meta like run.json.
+    import dataclasses
+
+    import numpy as np
+
+    import wrap3d.depth as depth_mod
+    import wrap3d.intrinsics as intr_mod
+    from wrap3d.depth import DepthResult, cached_depth
+
+    class _FakeDepthPro:
+        name = "depthpro"
+
+        def predict(self, rgb):
+            h, w = rgb.shape[:2]
+            return DepthResult(depth=np.full((h, w), 2.0, np.float32), kind="metric_Z",
+                               model_id="fake/depthpro", focal_px=100.0, device="cpu", ms=1.0)
+
+    monkeypatch.setattr(depth_mod, "DEPTH_CACHE", tmp_path / "depth")
+    monkeypatch.setattr(intr_mod, "INTRINSICS_CACHE", tmp_path / "intr")
+    clip = dataclasses.replace(tiny_scene("cylinder", "turntable"), K=None)
+    cached_depth(clip, "depthpro", model=_FakeDepthPro())
+    cfg = RunConfig(experiment="replay_test", mask_source="gt", landmark_source=None,
+                    controls={"gt_uv_frames": lambda t: clip.dense_gt.frame(t).uv_ref},
+                    write_videos=False, intrinsics_mode="guess", depth_source="depthpro")
+    r = json.loads((run_replay(clip, OracleMethod(), cfg, repeats=1, out_root=tmp_path)
+                    / "replay.json").read_text())
+    assert r["depth_model"] == "fake/depthpro"
+    assert r["depth"]["kind"] == "metric_Z" and r["depth"]["focal_px"] == 100.0
+    assert r["clip_meta"]["scene_type"] == "indoor"

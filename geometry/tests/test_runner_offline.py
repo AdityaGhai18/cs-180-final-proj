@@ -326,3 +326,33 @@ def test_lazy_meta_sequence_logged_as_description(tiny_scene, tmp_path):
     run = json.loads((run_dir / "run.json").read_text())
     assert run["status"] == "complete"
     assert run["clip_meta"]["sensor_depth"] == "<Lazy: 12 frames, not logged>"
+
+
+def test_run_json_logs_landmark_and_mask_provenance(tiny_scene, tmp_path, monkeypatch):
+    # Final review item 7: landmark notes / pseudo-label error and the EdgeTAM pick are logged.
+    import wrap3d.data.masks as masks_mod
+
+    clip = tiny_scene("cylinder", "turntable")
+    lms = dataclasses.replace(clip.landmarks["synthetic"], notes="hello notes",
+                              pseudo_label_error_px={"median_px": 2.0, "p95_px": float("nan")})
+    clip = dataclasses.replace(clip, landmarks={"synthetic": lms},
+                               masks={**clip.masks, "edgetam_cached": clip.masks["gt"]})
+    monkeypatch.setattr(masks_mod, "MASK_CACHE", tmp_path / "masks")
+    meta_dir = tmp_path / "masks" / clip.id.replace("/", "__")
+    meta_dir.mkdir(parents=True)
+    (meta_dir / "edgetam_meta.json").write_text(json.dumps(
+        {"clip_id": clip.id, "prompt": "a cup", "picked": 0, "pick_rule": "max IoU to gt frame 0",
+         "pick_iou": 0.42, "weak_pick": True, "edgetam_ms": [1.0, 2.0]}))
+    run_dir = run_offline(clip, OracleMethod(), _cfg(controls=_gt_controls(clip),
+                                                     mask_source="edgetam_cached"),
+                          out_root=tmp_path / "runs")
+    run, _, _ = _load(run_dir)
+    assert run["landmark_notes"] == "hello notes"
+    assert run["landmark_error_px"] == {"median_px": 2.0, "p95_px": None}
+    assert run["mask_meta"]["weak_pick"] is True and run["mask_meta"]["pick_iou"] == 0.42
+    assert run["mask_meta"]["prompt"] == "a cup" and "edgetam_ms" not in run["mask_meta"]
+    # Other mask sources log no mask meta.
+    run_dir = run_offline(clip, OracleMethod(), _cfg(controls=_gt_controls(clip)),
+                          out_root=tmp_path / "runs")
+    run, _, _ = _load(run_dir)
+    assert run["mask_meta"] is None

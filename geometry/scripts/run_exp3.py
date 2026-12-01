@@ -73,9 +73,11 @@ def conditions(spec: ClipSpec, mask: str, has_dataset_K: bool):
 def geometry_control(clip: Clip, source: DepthSource) -> dict:
     """Attach privileged data only for the requested control, in the frame-0 camera."""
     if source == "gt_depth":
+        # YCB-V has no rendered depth: its "gt_depth" is the Kinect sensor depth (holes, noise).
         sensor = clip.meta.get("sensor_depth")
-        depth = sensor[0] if sensor is not None else clip.dense_gt.frame(0).depth
-        return {"gt_depth": depth}
+        if sensor is not None:
+            return {"gt_depth": sensor[0], "gt_depth_kind": "sensor"}
+        return {"gt_depth": clip.dense_gt.frame(0).depth, "gt_depth_kind": "rendered"}
     if source == "gt_mesh":
         mesh = true_object_mesh(clip)
         return {"gt_mesh": Mesh(transform(true_pose(clip, 0), mesh.vertices), mesh.faces)}
