@@ -67,7 +67,25 @@ def test_replacement_target_zero_for_gt(cyl, gt_mesh):
     for mapping in MAPPINGS:
         r = evaluate_view(gt_mesh, cyl, cyl.K, LAST, mapping, scale_aligned=True)
         assert r["n_scored"] > 100, mapping
-        assert r["replacement_l1"] < 1e-6, mapping
+        assert r["replacement_l1_covered"] < 1e-6, mapping
+        assert r["replacement_l1_full"] < 1e-6, mapping
+
+
+def test_replacement_full_counts_uncovered_pixels(cyl, gt_mesh):
+    """A geometry covering half the object is exact where it exists, but the composite
+    shows the original frame on the other half: only the full-coverage error sees that."""
+    from wrap3d.exp2.harness import MAPPINGS, evaluate_view
+
+    cx = gt_mesh.vertices[gt_mesh.faces].mean(axis=1)[:, 0]
+    half = Mesh(gt_mesh.vertices, gt_mesh.faces[cx < np.median(cx)])
+    for mapping in MAPPINGS:
+        r = evaluate_view(half, cyl, cyl.K, 3, mapping, scale_aligned=False)
+        assert 0.2 < r["coverage_gt"] < 0.8, mapping
+        if mapping == "projection":  # triplanar's frame comes from the half cloud, so not exact
+            assert r["replacement_l1_covered"] < 1e-4
+        assert r["replacement_l1_full"] > r["replacement_l1_covered"] + 0.01, mapping
+        assert r["replacement_psnr_full"] < r["replacement_psnr_covered"], mapping
+        assert r["n_full"] > r["n_scored"], mapping
 
 
 def _fake_depth(clip):

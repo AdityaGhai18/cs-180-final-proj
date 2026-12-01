@@ -25,8 +25,11 @@ true relative pose ``ΔT_k = T_k · T_0⁻¹`` of each evaluation frame ``k``.
   others are excluded and counted): coordinate error in tiles (``|uv - uv_true|``; for
   triplanar ``|q - q_true|``), distortion (projection only; triplanar has no single 2D
   map), coverage restricted to pixels with a true coordinate, and the replacement-image
-  L1 / PSNR against ``shade(lookup(tex, true coordinates))`` (``triplanar`` for that
-  mapping), with the same ``shade`` call on the same original frame.
+  L1 / MSE / PSNR against ``shade(lookup(tex, true coordinates))`` (``triplanar`` for that
+  mapping), with the same ``shade`` call on the same original frame. The replacement
+  error is reported twice: ``*_covered`` over pixels both the method and the truth
+  cover, and ``*_full`` (the headline) over every pixel with a true coordinate, where a
+  pixel the method leaves invalid shows the original frame, as the composite would.
 
 Controls: ``dav2_rel_oracle_mesh`` (DA-V2 relative inverse depth converted to Z by an
 oracle affine-inverse fit to the true depth, ``controls_used = ["gt_depth"]``) and
@@ -307,6 +310,15 @@ def _true_triplanar(clip, k: int, renderer) -> tuple[np.ndarray, np.ndarray, np.
     return q, n, defined, lam
 
 
+def _image_error(img: np.ndarray, ref: np.ndarray, region: np.ndarray):
+    """Mean L1, MSE and PSNR (dB, MSE floored at 1e-10) of ``img`` vs ``ref`` on ``region``."""
+    if not region.any():
+        return float("nan"), float("nan"), float("nan")
+    diff = img[region].astype(float) - ref[region].astype(float)
+    mse = float((diff ** 2).mean())
+    return float(np.abs(diff).mean()), mse, 10 * math.log10(1.0 / max(mse, 1e-10))
+
+
 def evaluate_view(mesh: Mesh, clip, K: Intrinsics, k: int, mapping: str, scale_aligned: bool,
                   *, mask_source: str = "gt", texture: np.ndarray | None = None,
                   renderer=None) -> dict:
@@ -369,11 +381,12 @@ def evaluate_view(mesh: Mesh, clip, K: Intrinsics, k: int, mapping: str, scale_a
     shade_mask = _mask(clip, k, mask_source)
     img_m = shade(_layer(tex, mapping, coord, normals, valid), frame, shade_mask)
     img_t = shade(_layer(tex, mapping, true, true_normals, true_def), frame, shade_mask)
-    diff = img_m[scored].astype(float) - img_t[scored].astype(float)
     n = int(scored.sum())
-    l1 = float(np.abs(diff).mean()) if n else float("nan")
-    mse = float((diff ** 2).mean()) if n else float("nan")
-    psnr = 10 * math.log10(1.0 / max(mse, 1e-10)) if n else float("nan")
+    l1, mse, psnr = _image_error(img_m, img_t, scored)
+    # what the composite shows: the method's replacement where valid, else the frame
+    shown = np.where(valid[..., None], img_m, frame.astype(np.float32) / 255.0)
+    n_full = int(true_def.sum())
+    l1_full, mse_full, psnr_full = _image_error(shown, img_t, true_def)
 
     return {
         "frame": int(k), "mapping": mapping, "scale_aligned": bool(scale_aligned), "scale": s,
@@ -385,7 +398,10 @@ def evaluate_view(mesh: Mesh, clip, K: Intrinsics, k: int, mapping: str, scale_a
         "distortion": dist,
         "coverage": cov, "coverage_gt": cov_gt,
         "excluded_px": int((vis_k & ~true_def).sum()),
-        "replacement_l1": l1, "replacement_mse": mse, "replacement_psnr": psnr,
+        "replacement_l1_covered": l1, "replacement_mse_covered": mse,
+        "replacement_psnr_covered": psnr,
+        "n_full": n_full, "replacement_l1_full": l1_full, "replacement_mse_full": mse_full,
+        "replacement_psnr_full": psnr_full,
         "tile_m": lam if mapping == "triplanar" else None,
         "render_ms": render_ms,
         "maps": {"valid": valid, "coord": coord, "normals": normals, "true": true,
@@ -465,15 +481,22 @@ def run_intrinsics(clip):
     return resolve_intrinsics(clip, mode), mode
 
 
+def _pooled(results: list[dict], which: str, count: str) -> dict:
+    """Pixel-weighted pooled replacement L1 / MSE / PSNR over frames."""
+    tot = sum(r[count] for r in results)
+    if not tot:
+        return {f"{m}_{which}": float("nan") for m in ("l1", "mse", "psnr")}
+    l1 = sum(r[f"replacement_l1_{which}"] * r[count] for r in results if r[count]) / tot
+    mse = sum(r[f"replacement_mse_{which}"] * r[count] for r in results if r[count]) / tot
+    return {f"l1_{which}": float(l1), f"mse_{which}": float(mse),
+            f"psnr_{which}": 10 * math.log10(1.0 / max(mse, 1e-10))}
+
+
 def _summarize(results: list[dict]) -> dict:
     n = np.array([r["n_scored"] for r in results], float)
     errs = [r["maps"]["uv_err"] for r in results if r["maps"]["uv_err"].size]
     err = np.concatenate(errs) if errs else np.zeros(0)
     tot = n.sum()
-    l1 = float(sum(r["replacement_l1"] * r["n_scored"] for r in results if r["n_scored"]) / tot) \
-        if tot else float("nan")
-    mse = float(sum(r["replacement_mse"] * r["n_scored"] for r in results if r["n_scored"]) / tot) \
-        if tot else float("nan")
     dist_raw = [r["maps"]["distortion_raw"] for r in results if r["maps"]["distortion_raw"]]
     cov_gt = [r["coverage_gt"] for r in results if r["coverage_gt"] is not None]
     return {
@@ -482,8 +505,8 @@ def _summarize(results: list[dict]) -> dict:
         "distortion": distortion_summary(dist_raw) if dist_raw else None,
         "coverage": {"mean": float(np.mean([r["coverage"] for r in results]))},
         "coverage_gt": {"mean": float(np.mean(cov_gt)) if cov_gt else float("nan")},
-        "replacement": {"l1": l1,
-                        "psnr": 10 * math.log10(1.0 / max(mse, 1e-10)) if tot else float("nan")},
+        "replacement": {**_pooled(results, "covered", "n_scored"),
+                        **_pooled(results, "full", "n_full")},
         "excluded_px": int(sum(r["excluded_px"] for r in results)),
         "n_scored": int(tot),
         "scale": results[0]["scale"] if results else float("nan"),
