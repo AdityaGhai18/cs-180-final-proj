@@ -207,6 +207,26 @@ The converter fetches shards in order until it has 10 scenes; that took 9 shards
 Converted scenes (`KUBRIC_SCENES`): `movi_e_2343 movi_e_2786 movi_e_2840 movi_e_4778 movi_e_4970
 movi_e_5397 movi_e_5980 movi_e_7097 movi_e_7550 movi_e_9862`.
 
+### CoTracker3 pseudo-labels
+
+Labelling tool only, never a component of a method (`wrap3d.groundtruth.cotracker`,
+`cotracker3_offline` at commit `82e02e80`, MPS, float32, frames resized to the model's 384x512).
+
+- **Validation** (`python scripts/build_landmarks.py cotracker --validate`,
+  `annotations/cotracker3_validation.json`): on-target TAP-Vid tracks of the five DAVIS clips
+  (55 points, 2,389 visible observations), each queried at its first visible frame: median
+  3.40 px, p95 21.6 px at 854x480 (dance-twirl worst, median 6.1 px). The same with anchored
+  windows of 20 frames: median 3.60 px, p95 64.4 px.
+- **Long clips.** One call over the 1047-frame mug thrashes memory, and chaining 60-frame windows
+  drifts about 0.7 px per link (round trip kept 0 of 25 seeds), so long clips run *anchored*
+  windows: the seed frame followed by the next 59 frames, always queried at the seeds.
+- **Mug III** (`--clip tmt/dl_mugIII_s1`, `annotations/tmt__dl_mugIII_s1/cotracker3_pseudo.json`,
+  strength `pseudo`): 30 `goodFeaturesToTrack` seeds requested in the `edgetam_cached` mask eroded
+  by 5 px; 25 found, all 25 return within 2 px (median 0.67 px). Contact sheets are in
+  `annotations/evidence/cotracker3/`; the review flags (visibility flicker at window starts,
+  rim and handle-side tracks) are in the JSON `notes` (`--review` appends them; tracks are not edited).
+- **Hand labels**: `python scripts/click_landmarks.py <clip> --annotator <name> [--prefill <json>]`.
+
 ## Running
 
 Run everything from `geometry/` with the repo-root venv (`../.venv/bin/python`). Run directories
