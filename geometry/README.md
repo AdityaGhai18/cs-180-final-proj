@@ -227,7 +227,10 @@ Labelling tool only, never a component of a method (`wrap3d.groundtruth.cotracke
 - **Mug III** (`--clip tmt/dl_mugIII_s1`, `annotations/tmt__dl_mugIII_s1/cotracker3_pseudo.json`,
   strength `pseudo`): 25 seeds in the `edgetam_cached` mask, all within the 2 px round trip. The seam
   checks keep frames ~0-350 and ~770-1046 for most tracks; mid-clip only the rim tracks remain,
-  and the review notes call that stretch unlabelled. Visible step at seams: median 0.47, p95 1.43,
+  and the review notes call that stretch unlabelled. `--review` therefore removes frames 360-760
+  (every track) and 664-765 (#19, #23) from the saved tracks (`exclusions` in the JSON, with the
+  reviewed and resulting track hashes): 1,365 of 15,283 scored observations, all mid-clip, are no
+  longer scored. Visible step at seams: median 0.47, p95 1.43,
   max 2.17 px (within windows 0.10 / 0.24 px). Contact sheets (JPEG) are in
   `annotations/evidence/cotracker3/`; `--review` appends the review notes only while the saved
   tracks match the reviewed hash.
