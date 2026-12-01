@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 
 from .camera import Intrinsics, unproject
+from .texture import Placement, triplanar_placement
 
 
 @dataclass
@@ -29,6 +30,13 @@ class Mesh:
     def uid(self) -> str:
         """Unique id assigned at creation (renderer cache key). Read-only."""
         return self._uid
+
+    def with_vertices(self, new_vertices: np.ndarray) -> Mesh:
+        """Replace positions in vertex order while retaining topology and attributes."""
+        vertices = np.asarray(new_vertices, dtype=np.float64).reshape(-1, 3)
+        if len(vertices) != len(self.vertices):
+            raise ValueError("replacement vertices must preserve the vertex count")
+        return Mesh(vertices, self.faces, self.attributes.copy())
 
     @staticmethod
     def merged(meshes: list["Mesh"]) -> "Mesh":
@@ -48,6 +56,23 @@ class Mesh:
             ]
             attrs[name] = np.concatenate(parts, axis=0)
         return Mesh(vertices, faces, attrs)
+
+
+def attach_uv_ref(mesh: Mesh, placement: Placement, K: Intrinsics) -> Mesh:
+    """Store frame-0 projection UV for newly created vertices in C_0."""
+    if "uv_ref" in mesh.attributes:
+        return mesh
+    vertices = mesh.vertices
+    projectable = np.isfinite(vertices).all(axis=1) & (vertices[:, 2] > 0)
+    uv_ref = np.full((len(vertices), 2), np.nan)
+    uv_ref[projectable] = placement.uv_from_points(K, vertices[projectable])
+    return Mesh(vertices, mesh.faces, {**mesh.attributes, "uv_ref": uv_ref})
+
+
+def reference_diagonal(mesh: Mesh) -> float:
+    """Return the reference mesh's axis-aligned bounding-box diagonal."""
+    _, diagonal = triplanar_placement(mesh.vertices, repeats=1)
+    return diagonal
 
 
 def mesh_from_depth(

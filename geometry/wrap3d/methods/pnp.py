@@ -11,7 +11,7 @@ The object frame is the initialization camera frame (``O = C_0``), so the pose i
   ``controls["gt_depth"]`` (an H x W Z map in ``C_0``; ``controls["gt_depth_kind"]``
   says "rendered" or "sensor", e.g. YCB-V's Kinect depth, and the init info repeats it) or
   ``controls["gt_mesh"]`` (a ``Mesh`` in ``C_0``).
-- Model: ``mesh_from_depth`` (or the control mesh as is).
+- Model: ``mesh_from_depth`` (or the control mesh), with persistent frame-0 UV.
 - Features: ``LKTracker.detect`` in the eroded mask, aiming for ``n_features =
   (min, max)``. If the tracker's spacing gives fewer than ``min``, the spacing is
   halved (down to 2 px) until it does (ruling R22); ``spacing_used`` and
@@ -46,8 +46,9 @@ The object frame is the initialization camera frame (``O = C_0``), so the pose i
    at the current pose (finite, positive-depth hits only, all 4 bilinear taps).
 6. Output: render the model at the pose. A pixel is valid where it is a hit with
    a finite normal (degenerate faces give NaN normals; counted as
-   ``n_nan_normals``), in the current mask, and its object point passes the 1% depth test against the
-   frame-0 render; ``uv = placement.uv_from_points(K, obj_xyz)``.
+   ``n_nan_normals``) in the current mask. Projection also applies the 1% depth
+   test against the frame-0 render and projects valid points into frame 0 for UV.
+   Triplanar mode outputs object points and normals with frame-0 tile placement.
 
 Permanent loss (ruling R23, an Experiment 3 finding): when every track dies (e.g.
 an empty mask), nothing re-detects them, since re-detection is accepted only on
@@ -78,8 +79,9 @@ from ..camera import make_pose, project, transform, unproject
 from ..depth import MODEL_IDS, rescale_depth_to_focal
 from ..features import LKTracker
 from ..groundtruth.mesh_projection import REL_TOL, depth_test
-from ..mesh import Mesh, mesh_from_depth
-from ..render import Open3DRaycastRenderer
+from ..mesh import Mesh, attach_uv_ref, mesh_from_depth
+from ..render import Open3DRaycastRenderer, RenderOutput
+from ..texture import triplanar_placement
 from .base import InitData, WrapOutput
 
 DepthSource = Literal["depthpro", "dav2_metric", "gt_depth", "gt_mesh"]
@@ -127,6 +129,55 @@ def _median(x: np.ndarray) -> float:
     return float(np.median(x)) if len(x) else float("nan")
 
 
+def _reference_depth(init: InitData, source: DepthSource) -> tuple[np.ndarray, dict]:
+    """Prepare a depth map at the run's focal length and describe its provenance."""
+    K = init.K
+    if K is None:
+        raise ValueError("PnPMethod needs K")
+    info: dict = {"depth_source": source}
+    if source == "gt_depth":
+        if "gt_depth" not in init.controls:
+            raise ValueError("depth_source 'gt_depth' needs controls['gt_depth'] (H x W Z in C_0)")
+        depth = np.asarray(init.controls["gt_depth"], np.float64)
+        kind = init.controls.get("gt_depth_kind")
+        info["depth_note"] = ("control: Kinect sensor depth in C_0 (dataset 'gt_depth', not rendered)"
+                              if kind == "sensor" else
+                              f"control: {kind + ' ' if kind else ''}ground-truth depth in C_0")
+        info["depth_kind"] = kind
+    else:
+        res = init.depth
+        if res is None:
+            raise ValueError(f"depth_source {source!r} needs init.depth (set RunConfig.depth_source)")
+        if res.kind != "metric_Z":
+            raise ValueError(f"init.depth is {res.kind!r}; PnP needs metric_Z depth")
+        expected = EXPECTED_MODEL_IDS[source]
+        if res.model_id not in expected:
+            raise ValueError(f"depth_source {source!r} expects init.depth from "
+                             f"{expected}, got {res.model_id!r} (check RunConfig.depth_source)")
+        info["depth_model_id"] = res.model_id
+        depth = np.asarray(res.depth, np.float64)
+        if res.focal_px is None:
+            info["depth_note"] = (f"not rescaled: {res.model_id} gives no focal length; "
+                                  "depth used as predicted")
+        else:
+            depth = rescale_depth_to_focal(depth, float(res.focal_px), float(K.fx))
+            info["depth_note"] = (f"rescaled ×f_run/f_model = {K.fx:g}/{res.focal_px:g} "
+                                  f"(K source {K.source})")
+    if depth.shape != np.shape(init.mask):
+        raise ValueError(f"depth {depth.shape} does not match the mask {np.shape(init.mask)}")
+    return _positive(depth), info
+
+
+def build_fixed_surface(init: InitData, *, depth: np.ndarray | None = None) -> Mesh:
+    """Build the C_0 mesh from raw Depth Pro or an already prepared metric Z map."""
+    if init.K is None:
+        raise ValueError("PnPMethod needs K")
+    if depth is None:
+        depth, _ = _reference_depth(init, "depthpro")
+    mesh = mesh_from_depth(depth, np.asarray(init.mask, bool), init.K)
+    return attach_uv_ref(mesh, init.placement, init.K)
+
+
 class PnPMethod:
     name = "pnp"
     needs_K = True
@@ -134,9 +185,15 @@ class PnPMethod:
 
     def __init__(self, depth_source: DepthSource = "depthpro", n_features=(100, 300),
                  holdout: float = 0.2, seed: int = 0, tracker: LKTracker | None = None,
-                 renderer: Open3DRaycastRenderer | None = None, redetect_frac: float = 0.5):
+                 renderer: Open3DRaycastRenderer | None = None, redetect_frac: float = 0.5,
+                 mapping: Literal["projection", "triplanar"] = "projection"):
         if depth_source not in DEPTH_SOURCES:
             raise ValueError(f"depth_source {depth_source!r} not in {DEPTH_SOURCES}")
+        if mapping not in ("projection", "triplanar"):
+            raise ValueError(f"unknown PnP mapping {mapping!r}")
+        self.mapping = mapping
+        if mapping == "triplanar":
+            self.name = f"{self.name}_tri"
         self.depth_source = depth_source
         self.n_features = (int(n_features[0]), int(n_features[1]))
         self.holdout = holdout
@@ -149,47 +206,13 @@ class PnPMethod:
 
     def _model(self, init: InitData) -> tuple[Mesh, np.ndarray | None, dict]:
         """(model mesh in C_0, frame-0 depth map or None for gt_mesh, info)."""
-        K, mask = init.K, np.asarray(init.mask, bool)
-        info: dict = {"depth_source": self.depth_source}
         if self.depth_source == "gt_mesh":
             if "gt_mesh" not in init.controls:
                 raise ValueError("depth_source 'gt_mesh' needs controls['gt_mesh'] (a Mesh in C_0)")
-            info["depth_note"] = "control: ground-truth mesh in C_0"
+            info = {"depth_source": self.depth_source, "depth_note": "control: ground-truth mesh in C_0"}
             return init.controls["gt_mesh"], None, info
-        if self.depth_source == "gt_depth":
-            if "gt_depth" not in init.controls:
-                raise ValueError("depth_source 'gt_depth' needs controls['gt_depth'] (H x W Z in C_0)")
-            depth = np.asarray(init.controls["gt_depth"], np.float64)
-            kind = init.controls.get("gt_depth_kind")
-            info["depth_note"] = ("control: Kinect sensor depth in C_0 (dataset 'gt_depth', not rendered)"
-                                  if kind == "sensor" else
-                                  f"control: {kind + ' ' if kind else ''}ground-truth depth in C_0")
-            info["depth_kind"] = kind
-        else:
-            res = init.depth
-            if res is None:
-                raise ValueError(f"depth_source {self.depth_source!r} needs init.depth "
-                                 "(set RunConfig.depth_source)")
-            if res.kind != "metric_Z":
-                raise ValueError(f"init.depth is {res.kind!r}; PnP needs metric_Z depth")
-            expected = EXPECTED_MODEL_IDS[self.depth_source]
-            if res.model_id not in expected:
-                raise ValueError(f"depth_source {self.depth_source!r} expects init.depth from "
-                                 f"{expected}, got {res.model_id!r} (check RunConfig.depth_source)")
-            info["depth_model_id"] = res.model_id
-            if res.focal_px is None:
-                depth = np.asarray(res.depth, np.float64)
-                info["depth_note"] = (f"not rescaled: {res.model_id} gives no focal length; "
-                                      "depth used as predicted")
-            else:
-                depth = rescale_depth_to_focal(np.asarray(res.depth, np.float64),
-                                               float(res.focal_px), float(K.fx))
-                info["depth_note"] = (f"rescaled ×f_run/f_model = {K.fx:g}/{res.focal_px:g} "
-                                      f"(K source {K.source})")
-        if depth.shape != mask.shape:
-            raise ValueError(f"depth {depth.shape} does not match the mask {mask.shape}")
-        depth = _positive(depth)
-        return mesh_from_depth(depth, mask, K), depth, info
+        depth, info = _reference_depth(init, self.depth_source)
+        return build_fixed_surface(init, depth=depth), depth, info
 
     def _detect(self, gray: np.ndarray, mask: np.ndarray, existing: np.ndarray | None
                 ) -> tuple[np.ndarray, int]:
@@ -227,7 +250,16 @@ class PnPMethod:
         self._K, self._Kmat = init.K, init.K.matrix()
         self._placement = init.placement
         mask0 = np.asarray(init.mask, bool)
-        self._mesh, depth, info = self._model(init)
+        mesh, depth, info = self._model(init)
+        self._mesh = attach_uv_ref(mesh, self._placement, self._K)
+        if self.mapping == "triplanar":
+            origin, tile = triplanar_placement(self._mesh.vertices, self._placement.repeats)
+            self._tile_placement_valid = np.isfinite(origin).all() and np.isfinite(tile) and tile > 0
+            if not self._tile_placement_valid:
+                # Keep object-mode metadata valid on lost frames without a usable reference.
+                origin, tile = np.zeros(3), 1.0
+                info = {**info, "triplanar_placement_fallback": True}
+            self._tile_origin, self._tile_world = origin, tile
         r0 = self.renderer.render(self._mesh, np.eye(4), self._K)
         # frame-0 visibility rule: depth test against the model's own frame-0 render
         self._depth0 = np.where(r0.hit & mask0, r0.depth, np.nan)
@@ -299,9 +331,24 @@ class PnPMethod:
         """Hook for variants: refine a good non-initial frame's pose (identity here)."""
         return T
 
+    def _with_object_placement(self, out: WrapOutput) -> WrapOutput:
+        if self.mapping == "triplanar":
+            out.coord_kind = "obj"
+            out.tile_world = self._tile_world
+            out.tile_origin = self._tile_origin.copy()
+        return out
+
+    def _on_lost(self, frame: np.ndarray, mask: np.ndarray, timestamp: float,
+                 diagnostics: dict) -> WrapOutput:
+        """Hook for variants to attempt recovery before emitting a lost frame."""
+        out = WrapOutput.invalid(*mask.shape, diagnostics=diagnostics, lost=True)
+        if self.mapping == "triplanar":
+            out.obj_xyz = np.full((*mask.shape, 3), np.nan)
+            out.normals_obj = np.full_like(out.obj_xyz, np.nan)
+        return self._with_object_placement(out)
+
     def update(self, frame: np.ndarray, mask: np.ndarray, timestamp: float) -> WrapOutput:
         mask = np.asarray(mask, bool)
-        h, w = mask.shape
         timings = {"track": 0.0, "pnp": 0.0, "refine": 0.0, "render": 0.0}
         gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
         prev_gray, self._prev_gray = self._prev_gray, gray
@@ -321,6 +368,10 @@ class PnPMethod:
                 "n_nan_normals": 0, "n_redetected": 0, "timings_ms": timings}
         if first:
             diag["init"] = self.init_info
+        if self.mapping == "triplanar" and not self._tile_placement_valid:
+            diag["triplanar_placement_fallback"] = True
+            T, inl = None, np.zeros(0, int)
+        elif first:
             T, inl = np.eye(4), np.arange(len(obj))        # frame 0: the identity, no PnP
         elif len(obj) < 4:
             T, inl = None, np.zeros(0, int)                # never hand OpenCV < 4 points
@@ -337,7 +388,7 @@ class PnPMethod:
                     or not diag["reproj_median_px"] <= MAX_REPROJ_PX)
         if lost:
             self.inlier_ids = np.zeros(0, np.int64)
-            return WrapOutput.invalid(h, w, diag, lost=True)
+            return self._on_lost(frame, mask, timestamp, diag)
 
         if not first:
             T = self._refine(T, gray, diag)
@@ -364,14 +415,20 @@ class PnPMethod:
             diag["redetect_spacing_used"] = spacing
             timings["track"] += (time.perf_counter() - t) * 1e3
 
+        return self._render_output(r, mask, T, diag)
+
+    def _render_output(self, r: RenderOutput, mask: np.ndarray, T: np.ndarray,
+                       diag: dict) -> WrapOutput:
         nan_normal = r.hit & mask & ~np.isfinite(r.normal_obj).all(-1)   # degenerate faces
         diag["n_nan_normals"] = int(nan_normal.sum())
         valid = r.hit & mask & ~nan_normal
-        _, _, vis0 = depth_test(self._K, r.obj_xyz[valid], self._depth0, REL_TOL)
-        valid[valid] = vis0
-        uv = np.full((h, w, 2), np.nan, np.float32)
-        uv[valid] = self._placement.uv_from_points(self._K, r.obj_xyz[valid]).astype(np.float32)
+        uv = np.full((*mask.shape, 2), np.nan, np.float32)
+        if self.mapping == "projection":
+            _, _, vis0 = depth_test(self._K, r.obj_xyz[valid], self._depth0, REL_TOL)
+            valid[valid] = vis0
+            uv[valid] = self._placement.uv_from_points(self._K, r.obj_xyz[valid]).astype(np.float32)
         obj_xyz = np.where(valid[..., None], r.obj_xyz, np.nan)
         normals = np.where(valid[..., None], r.normal_obj, np.nan)
-        return WrapOutput(uv=uv, valid=valid, obj_xyz=obj_xyz, normals_obj=normals,
-                          pose=T.copy(), lost=False, diagnostics=diag)
+        out = WrapOutput(uv=uv, valid=valid, obj_xyz=obj_xyz, normals_obj=normals,
+                         pose=T.copy(), diagnostics=diag)
+        return self._with_object_placement(out)
