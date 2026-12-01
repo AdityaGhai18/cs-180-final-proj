@@ -266,3 +266,36 @@ python scripts/run_exp1.py --dev --lk-win 15 --lk-levels 2   # LK tuning grid po
   (`VIDEO_CLIPS` in the script; `--videos all|none` overrides). Every run writes `failures/`.
 - The LK window and pyramid levels are frozen in `wrap3d/features.py` from the dev-only grid.
   The write-up is `results/exp1.md`.
+
+### Experiment 3 (fixed geometry and PnP)
+
+Run the commands below from `geometry/` with the repo-root virtual environment.
+
+```bash
+python scripts/run_exp3.py --dev
+python scripts/run_exp3.py --all --skip-done
+python scripts/run_exp3.py --replay --all --skip-done
+python scripts/report.py --exp exp3
+```
+
+- `--dev` uses the development split and starts with the R20 control on the first 30 frames of
+  `synthetic/cylinder_turntable_seed0`. Add `--gate-only` to run that control by itself. The
+  frozen PnP loss thresholds are 15 inliers, a 0.3 inlier ratio, and a 4 px median inlier
+  reprojection error. RANSAC uses 3 px.
+- The full matrix uses Depth Pro and metric Depth Anything V2, plus the explicit `gt_depth` and
+  `gt_mesh` controls on synthetic and YCB-Video clips. Ground-truth depth on YCB-Video is the
+  sensor depth. Ground-truth meshes are transformed into the frame-0 camera coordinates.
+- The focal sweep uses the primary mask and Depth Pro on `cylinder_turntable_seed1`, the YCB-Video
+  sugar box, and `car-roundabout`. The nominal focal comes from the dataset on the first two clips
+  and the first-frame estimate on `car-roundabout`. Photometric refinement is paired with plain
+  PnP on `car-shadow`, `cylinder_lighting_seed1`, and `cylinder_turntable_seed1`.
+- `--clips` accepts clip ID substrings. Missing inputs and condition errors appear in
+  `runs/exp3/manifest_*.json`. Replay uses three repeats over cached masks. Run it on an idle
+  machine.
+- The comparison table uses matched frames of `plane_translate_seed1` and the 15–30° interval
+  of `cylinder_turntable_seed1`. Refresh just those Exp 1 offline rows to add per-frame slip to
+  older baselines.
+
+```bash
+python scripts/run_exp1.py --all --clips synthetic/plane_translate_seed1 synthetic/cylinder_turntable_seed1 --videos none
+```
