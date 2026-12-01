@@ -94,3 +94,11 @@ def test_numbered_grid_shape():
     c = checkerboard(64, 8)
     assert c.shape == (64, 64, 3) and c.dtype == np.uint8
     assert c[0, 0, 0] != c[0, 8, 0]
+
+
+def test_placement_from_one_pixel_mask_raises():
+    # Final review item 9: a one-pixel mask has zero extent, so tile_px would be 0.
+    mask = np.zeros((10, 10), bool)
+    mask[4, 6] = True
+    with pytest.raises(ValueError, match="tile_px"):
+        Placement.from_mask(mask)

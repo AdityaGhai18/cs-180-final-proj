@@ -81,3 +81,25 @@ def test_refine_no_worse_when_exact(problem):
                                       p["T_true"])
     assert _rot_err(T, p["T_true"]) < 0.1
     assert np.isfinite(info["residual_before"]) and np.isfinite(info["residual_after"])
+
+
+def test_photometric_tiny_scene_smoke(tiny_scene, tmp_path):
+    # Final review item 5: runs without the gitignored catalog clip. The tiny scene cannot
+    # resolve rotation (R20), so this only checks that the method runs end to end and
+    # reports its photometric diagnostics on every frame.
+    import json
+
+    from wrap3d.runner import run_offline
+
+    clip = tiny_scene("cylinder", "turntable")
+    cfg = RunConfig(experiment="test", mask_source="gt", landmark_source="synthetic",
+                    write_videos=False, controls={"gt_depth": clip.dense_gt.frame(0).depth})
+    run_dir = run_offline(clip, PnPPhotometricMethod(depth_source="gt_depth"), cfg, out_root=tmp_path)
+    rows = [json.loads(line) for line in (run_dir / "per_frame.jsonl").read_text().splitlines()]
+    assert len(rows) == clip.n_frames
+    keys = {"photometric_accepted", "photometric_residual_before", "photometric_residual_after",
+            "photometric_iters", "photometric_delta_deg"}
+    for r in rows:
+        assert keys <= set(r["diagnostics"]), r["t"]
+        assert "photometric" in r["diagnostics"]["timings_ms"]
+    assert any(r["diagnostics"]["photometric_accepted"] is not None for r in rows[1:])

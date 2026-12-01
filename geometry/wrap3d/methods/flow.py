@@ -69,7 +69,7 @@ class FlowMethod:
             self._prev_gray = gray
             self._uv_prev = np.full((h, w, 2), np.nan, np.float32)
             self._valid_prev = np.zeros((h, w), bool)
-            return WrapOutput.invalid(h, w, {"coverage": 0.0})
+            return WrapOutput.invalid(h, w, {"coverage": 0.0}, lost=True)
 
         flow_back = self._flow(gray, self._prev_gray)        # t -> t-1
         flow_fwd = self._flow(self._prev_gray, gray)         # t-1 -> t

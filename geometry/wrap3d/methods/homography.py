@@ -33,7 +33,9 @@ class HomographyMethod:
     - Fewer than 4 tracks, or an empty mask: that frame is lost and the tracks are
       cleared. On the next frame with a non-empty mask, features are re-detected in
       the current mask and given frame-0 positions through the last good H^-1, and
-      tracking resumes (that frame is output with the last good H). Caveat: this
+      tracking resumes (that frame is output with the last good H). If re-detection
+      leaves fewer than 4 tracks, the frame is lost too and re-detection is retried on
+      the next frame (the stale H is never output as valid). Caveat: this
       assumes the object has not moved much since the last good frame; otherwise the
       re-anchored features, and so the uv, carry that unmodelled motion as drift.
 
@@ -75,7 +77,8 @@ class HomographyMethod:
         h, w = mask.shape
         gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
         prev_gray, self._prev_gray = self._prev_gray, gray
-        if self._first:
+        first = self._first
+        if first:
             # Frame 0 repeats the initialization frame: H_{0->0} = I.
             self._first = False
             n_tracks = n_in = len(self._pts)
@@ -109,6 +112,12 @@ class HomographyMethod:
                 Hinv = np.linalg.inv(self._H)
                 self._pts = np.concatenate([self._pts, fresh]).astype(np.float32)
                 self._pts0 = np.concatenate([self._pts0, _apply(Hinv, fresh)]).astype(np.float32)
+        if not first and len(self._pts) < 4:
+            # Recovery frame whose re-detection found too few features: H_{0->t} is stale,
+            # so this frame is lost (not the last good H reported as valid).
+            n_left = len(self._pts)
+            self._drop_tracks()
+            return self._lost(h, w, n_left, 0, t0)
 
         Hinv = np.linalg.inv(self._H)
         ys, xs = np.nonzero(mask)

@@ -29,6 +29,9 @@ class Placement:
         if xs.size == 0:
             raise ValueError("Placement.from_mask: mask is empty, cannot place texture")
         diag = float(np.hypot(xs.max() - xs.min(), ys.max() - ys.min()))
+        if diag == 0:
+            raise ValueError("Placement.from_mask: mask is a single pixel, so tile_px would be 0; "
+                             "cannot place texture")
         return cls(anchor=(float(xs.mean()), float(ys.mean())),
                    tile_px=diag / repeats, repeats=repeats)
 

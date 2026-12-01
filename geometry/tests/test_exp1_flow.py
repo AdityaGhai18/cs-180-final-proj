@@ -79,3 +79,20 @@ def test_no_rgb_rewarp(tiny_scene):
             assert v.ndim == 2 or name in ("uv_prev", "_uv_prev"), f"{name} {v.shape}"
             assert not (v.ndim == 3 and v.shape[-1] == 3 and v.dtype == np.uint8), name
     assert m._prev_gray.ndim == 2
+
+
+@pytest.mark.parametrize("algo", ["dis", "farneback"])
+def test_empty_mask_frame_is_lost(tiny_scene, algo):
+    # Final review item 6: an empty-mask frame is lost, as in every other method.
+    clip = tiny_scene("plane", "translate")
+    m = FlowMethod(algo)
+    _init(clip, m)
+    for t in range(3):
+        mask = clip.masks["gt"][t]
+        out = m.update(clip.frame(t), mask, float(clip.timestamps[t]))
+        assert not out.lost
+    empty = np.zeros_like(np.asarray(clip.masks["gt"][3], bool))
+    out = m.update(clip.frame(3), empty, float(clip.timestamps[3]))
+    validate_output(out, empty)
+    assert out.lost
+    assert not out.valid.any()

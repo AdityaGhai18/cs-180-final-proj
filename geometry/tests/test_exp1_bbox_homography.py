@@ -4,6 +4,7 @@ import numpy as np
 
 from wrap3d.methods.base import validate_output
 from wrap3d.methods.bbox import BBoxMethod
+from wrap3d.features import LKTracker
 from wrap3d.methods.homography import HomographyMethod
 from wrap3d.runner import RunConfig, run_offline
 from wrap3d.runner.offline import build_init
@@ -110,3 +111,38 @@ def test_homography_valid_within_mask0(tiny_scene):
         src = np.rint(out.uv[out.valid] * init.placement.tile_px
                       + np.asarray(init.placement.anchor)).astype(int)
         assert init.mask[src[:, 1], src[:, 0]].all()
+
+
+class _BlindAfterInitTracker(LKTracker):
+    """Real LK tracking, but every re-detection after initialization finds nothing."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def detect(self, gray, mask, existing=None):
+        self.calls += 1
+        if self.calls == 1:
+            return super().detect(gray, mask, existing)
+        return np.zeros((0, 2), np.float32)
+
+
+def test_homography_redetect_finds_nothing_is_lost(tiny_scene):
+    # Final review item 1: a recovery frame whose re-detection returns nothing must not
+    # output the stale H as valid; it stays lost until tracks come back.
+    clip = tiny_scene("plane", "translate")
+    method = HomographyMethod(tracker=_BlindAfterInitTracker())
+    init = build_init(clip, method, _cfg())
+    method.initialize(init)
+    masks = _masks(clip)
+    for t in range(clip.n_frames):
+        m = np.zeros_like(masks[t]) if t == 3 else masks[t]
+        out = method.update(clip.frame(t), m, float(t))
+        validate_output(out, m)
+        if t < 3:
+            assert not out.lost
+        else:
+            assert out.lost, t
+            assert not out.valid.any()
+            assert np.isnan(out.uv).all()
+            assert out.diagnostics["n_tracks"] < 4
