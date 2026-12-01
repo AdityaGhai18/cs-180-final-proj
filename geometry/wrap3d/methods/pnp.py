@@ -37,7 +37,9 @@ The object frame is the initialization camera frame (``O = C_0``), so the pose i
 4. Lost if inliers < 15, inlier ratio < 0.3 or the median inlier reprojection
    error > 4 px (also applied on frame 0). A lost frame returns an all-invalid
    output; the last good pose stays as the next guess and the LK survivors are
-   kept. On a good frame, RANSAC outliers are dropped.
+   kept. On a good frame, RANSAC outliers are dropped. A good non-initial frame's
+   pose then passes through the ``_refine`` hook (identity here; ``pnp_photometric``
+   overrides it).
 5. On a good frame with live tracks < 50% of the initial count, features are
    re-detected in the current mask; their 3D points are ray-cast from the model
    at the current pose (finite, positive-depth hits only, all 4 bilinear taps).
@@ -287,6 +289,10 @@ class PnPMethod:
             return None, np.zeros(0, int)
         return make_pose(cv2.Rodrigues(rvec)[0], tvec), inl
 
+    def _refine(self, T: np.ndarray, gray: np.ndarray, diag: dict) -> np.ndarray:
+        """Hook for variants: refine a good non-initial frame's pose (identity here)."""
+        return T
+
     def update(self, frame: np.ndarray, mask: np.ndarray, timestamp: float) -> WrapOutput:
         mask = np.asarray(mask, bool)
         h, w = mask.shape
@@ -327,6 +333,8 @@ class PnPMethod:
             self.inlier_ids = np.zeros(0, np.int64)
             return WrapOutput.invalid(h, w, diag, lost=True)
 
+        if not first:
+            T = self._refine(T, gray, diag)
         self.pose = T
         keep = self.heldout.copy()
         keep[np.flatnonzero(train)[inl]] = True              # drop RANSAC outliers
