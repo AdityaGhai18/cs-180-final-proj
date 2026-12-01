@@ -123,7 +123,7 @@ def resolve_depth(clip: Clip, cfg: RunConfig) -> DepthResult | None:
 
 def build_init(clip: Clip, method: WrapMethod, cfg: RunConfig) -> InitData:
     """Frame-0 ``InitData`` for ``method``; shared by the offline and replay runners."""
-    mask0 = clip.masks[cfg.mask_source][0]
+    mask0 = clip.input_masks(cfg.mask_source)[0]
     if mask0 is None:
         raise ValueError(f"{clip.id}: frame 0 needs a mask for initialization")
     mask0 = np.asarray(mask0, bool)
@@ -261,9 +261,7 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
     ``grid.mp4`` (diagnostic) and ``material.mp4`` (presentation).
     """
     clip.validate()
-    if cfg.mask_source not in clip.masks:
-        raise ValueError(f"{clip.id}: no mask source {cfg.mask_source!r}; have {sorted(clip.masks)}")
-    masks = clip.masks[cfg.mask_source]
+    masks = clip.input_masks(cfg.mask_source)
     landmarks = None
     if cfg.landmark_source is not None:
         if cfg.landmark_source not in clip.landmarks:

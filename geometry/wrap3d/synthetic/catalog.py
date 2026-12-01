@@ -15,6 +15,8 @@ _TEXTURED = (
        ("asymmetric", "cam_rot_center")]
 )
 _LOWTEX = [("cylinder", "turntable"), ("plane", "translate")]
+_LONG = [("asymmetric", "turn_away_return"), ("asymmetric", "occlude_return"),
+         ("cylinder", "turntable")]
 
 
 def _build() -> dict[str, SceneConfig]:
@@ -26,6 +28,12 @@ def _build() -> dict[str, SceneConfig]:
             name = f"{shape}_{traj}{tag}_seed{seed}"
             out[name] = SceneConfig(name=name, shape=shape, trajectory=traj, material=material,
                                     seed=seed)
+        for shape, traj in _LONG:
+            name = f"{shape}_{traj}_long_seed{seed}"
+            out[name] = SceneConfig(name, shape, traj, "textured", seed=seed, n_frames=300)
+        for traj in ("bend", "fold"):
+            name = f"sheet_{traj}_seed{seed}"
+            out[name] = SceneConfig(name, "sheet", traj, "textured", seed=seed)
     return out
 
 

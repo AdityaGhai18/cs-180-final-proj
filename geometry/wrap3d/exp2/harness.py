@@ -158,7 +158,7 @@ def true_object_mesh(clip) -> Mesh:
 
 
 def _mask(clip, t: int, mask_source: str) -> np.ndarray:
-    return np.asarray(clip.masks[mask_source][t], bool)
+    return np.asarray(clip.input_masks(mask_source)[t], bool)
 
 
 def _placement(clip, mask_source: str) -> Placement:

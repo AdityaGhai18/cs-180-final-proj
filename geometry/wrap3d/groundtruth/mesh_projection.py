@@ -1,11 +1,12 @@
 """Ground truth from a known mesh and pose: dense maps and landmarks.
 
-3D texture coordinates follow plan §Texture placement: a surface point gets
-the uv of its projection through the frame-0 camera, and only if it is visible
-in frame 0. Visibility is a depth test with 1% relative tolerance against a
-rendered depth map (NaN where the object is not visible).
+3D texture coordinates follow plan §Texture placement. Rigid surfaces use the
+frame-0 projection of each visible point. Deforming surfaces interpolate
+coordinates stored on the mesh vertices at frame 0.
 """
 from __future__ import annotations
+
+from collections.abc import Sequence
 
 import cv2
 import numpy as np
@@ -82,27 +83,34 @@ def dense_gt_frame(
     frame0_mask: np.ndarray | None = None,
     renderer: Open3DRaycastRenderer | None = None,
 ) -> DenseGTFrame:
-    """Dense ground truth for frame t of a rigid mesh.
+    """Dense ground truth for frame t, rendering the current mesh geometry.
 
     ``uv_ref = placement.uv_from_points(K, transform(T_0, obj_xyz))`` where the
     surface point passes the depth test against ``frame0_render`` restricted to
-    ``frame0_mask`` (default: its hits), NaN elsewhere. ``visible`` is
+    ``frame0_mask`` (default: its hits), NaN elsewhere. A mesh with fixed
+    per-vertex ``uv_ref`` uses the barycentrically interpolated render attribute
+    instead. ``visible`` is
     ``mask_t`` (default: hits of ``render_t``, rendered here if not given);
     ``obj_xyz`` and ``depth`` are NaN outside it.
     """
+    fixed_uv = "uv_ref" in mesh.attributes
     if render_t is None:
-        render_t = (renderer or Open3DRaycastRenderer()).render(mesh, T_t, K)
+        render_t = (renderer or Open3DRaycastRenderer()).render(
+            mesh, T_t, K, attributes=["uv_ref"] if fixed_uv else None)
     vis = np.asarray(render_t.hit if mask_t is None else mask_t, bool)
-    m0 = np.asarray(frame0_render.hit if frame0_mask is None else frame0_mask, bool)
-    depth0 = np.where(m0, frame0_render.depth, np.nan)
 
     obj_xyz = np.where(vis[..., None], render_t.obj_xyz, np.nan)
-    P0 = transform(T_0, obj_xyz[vis])
-    _, _, ok = depth_test(K, P0, depth0)
-    uv_vis = np.full((len(P0), 2), np.nan)
-    uv_vis[ok] = placement.uv_from_points(K, P0[ok])
-    uv_ref = np.full(vis.shape + (2,), np.nan)
-    uv_ref[vis] = uv_vis
+    if fixed_uv:
+        uv_ref = np.where(vis[..., None], render_t.attrs["uv_ref"], np.nan)
+    else:
+        m0 = np.asarray(frame0_render.hit if frame0_mask is None else frame0_mask, bool)
+        depth0 = np.where(m0, frame0_render.depth, np.nan)
+        P0 = transform(T_0, obj_xyz[vis])
+        _, _, ok = depth_test(K, P0, depth0)
+        uv_vis = np.full((len(P0), 2), np.nan)
+        uv_vis[ok] = placement.uv_from_points(K, P0[ok])
+        uv_ref = np.full(vis.shape + (2,), np.nan)
+        uv_ref[vis] = uv_vis
     return DenseGTFrame(
         uv_ref=uv_ref.astype(np.float32),
         obj_xyz=obj_xyz.astype(np.float32),
@@ -121,29 +129,39 @@ def _farthest_points(X: np.ndarray, n: int, rng: np.random.Generator) -> np.ndar
     return np.array(chosen)
 
 
+def _ray_hit(scene, origin: np.ndarray, points: np.ndarray) -> np.ndarray:
+    rays = np.concatenate([np.broadcast_to(origin, points.shape), points - origin], axis=1)
+    return scene.cast_rays(o3d.core.Tensor(rays.astype(np.float32)))["t_hit"].numpy()
+
+
 def _vertex_visibility(scene, K: Intrinsics, T_cam_obj: np.ndarray, V: np.ndarray,
-                       depth: np.ndarray, rel_tol: float = REL_TOL):
+                       visible_pixels: np.ndarray, rel_tol: float = REL_TOL, *,
+                       occluder: tuple[o3d.t.geometry.RaycastingScene, np.ndarray] | None = None):
     """``(uv, in_frame, visible)`` for mesh vertices ``V`` (object frame).
 
     ``visible``: in frame; the ray from the camera centre to the vertex hits the
     mesh no earlier than ``(1 - rel_tol)`` of the way (no self-occlusion, the
     1% depth test along the ray); and some pixel of the 3x3 neighbourhood of the
-    vertex's pixel has finite ``depth`` (the object is visible there, so nothing
-    else covers it). Ray casting avoids depth-map sampling at grazing angles.
+    vertex's pixel is in ``visible_pixels`` (the object is visible there, so nothing
+    else covers it). When foreground geometry is supplied, rays must also
+    miss it on their way to the vertex. Ray casting avoids depth-map sampling
+    at grazing angles and within a pixel of the foreground silhouette.
     """
     o = invert_pose(T_cam_obj)[:3, 3]
-    rays = np.concatenate([np.broadcast_to(o, V.shape), V - o], axis=1).astype(np.float32)
-    t_hit = scene.cast_rays(o3d.core.Tensor(rays))["t_hit"].numpy()
-    unoccluded = ~(t_hit < 1.0 - rel_tol)
-
+    unoccluded = ~(_ray_hit(scene, o, V) < 1.0 - rel_tol)
     P = transform(T_cam_obj, V)
-    H, W = depth.shape
+    if occluder is not None:
+        card_scene, T_cam_card = occluder
+        T_card_cam = invert_pose(T_cam_card)
+        unoccluded &= ~(_ray_hit(card_scene, T_card_cam[:3, 3], transform(T_card_cam, P)) < 1.0)
+
+    H, W = visible_pixels.shape
     with np.errstate(divide="ignore", invalid="ignore"):
         uv = project(K, P)
     in_frame = ((P[:, 2] > 0) & np.isfinite(uv).all(axis=1)
                 & (uv[:, 0] >= -0.5) & (uv[:, 0] < W - 0.5)
                 & (uv[:, 1] >= -0.5) & (uv[:, 1] < H - 0.5))
-    near_mask = cv2.dilate(np.isfinite(depth).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    near_mask = cv2.dilate(visible_pixels.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     on_mask = np.zeros(len(V), bool)
     px = np.rint(uv[in_frame]).astype(int)
     on_mask[in_frame] = near_mask[np.clip(px[:, 1], 0, H - 1), np.clip(px[:, 0], 0, W - 1)]
@@ -162,6 +180,8 @@ def landmarks_from_mesh(
     *,
     clip_id: str = "synthetic/unnamed",
     clip_identity: dict | None = None,
+    frame_vertices: Sequence[np.ndarray] | None = None,
+    occluder: tuple[Mesh, Sequence[np.ndarray]] | None = None,
 ) -> LandmarkSet:
     """Landmarks at mesh vertices, chosen by farthest-point sampling (object
     frame) among well-observed frame-0 vertices: visible, projecting at least ``EDGE_MARGIN_PX`` inside the frame-0 mask (finite
@@ -173,23 +193,43 @@ def landmarks_from_mesh(
     (or is behind the camera), ``visible`` if it passes ``_vertex_visibility``
     against the mesh and ``depth_frames[t]`` (NaN where the object is not
     visible), else ``occluded``. Every frame gets an entry, with the projected
-    position.
+    position. ``frame_vertices``, if supplied, preserves the initial topology and
+    vertex ids and supplies the deformed positions for projection and ray casting.
+    Boolean mask sequences are also accepted in ``depth_frames``. The optional
+    ``occluder`` specifies a rigid foreground mesh and its camera-frame poses.
     """
-    V = mesh.vertices
-    scene = o3d.t.geometry.RaycastingScene()
-    scene.add_triangles(o3d.core.Tensor(V.astype(np.float32)),
-                        o3d.core.Tensor(mesh.faces.astype(np.uint32)))
-    depth0 = np.asarray(depth_frames[0])
+    faces = o3d.core.Tensor(mesh.faces.astype(np.uint32))
+
+    def raycast_scene(vertices, triangles):
+        scene = o3d.t.geometry.RaycastingScene()
+        scene.add_triangles(o3d.core.Tensor(vertices.astype(np.float32)), triangles)
+        return scene
+
+    def visible_pixels(t):
+        depth = np.asarray(depth_frames[t])
+        return depth if depth.dtype == np.bool_ else np.isfinite(depth)
+
+    if occluder is not None:
+        card, card_poses = occluder
+        card_scene = raycast_scene(card.vertices, o3d.core.Tensor(card.faces.astype(np.uint32)))
+
+    def foreground(t):
+        return None if occluder is None else (card_scene, card_poses[t])
+
+    V = mesh.vertices if frame_vertices is None else frame_vertices[0]
+    scene = raycast_scene(V, faces)
+    mask0 = visible_pixels(0)
     P0 = transform(poses[0], V)
-    uv0, _, vis0 = _vertex_visibility(scene, K, poses[0], V, depth0)
+    uv0, _, vis0 = _vertex_visibility(scene, K, poses[0], V, mask0, occluder=foreground(0))
     k = 2 * EDGE_MARGIN_PX + 1
-    inner = cv2.erode(np.isfinite(depth0).astype(np.uint8), np.ones((k, k), np.uint8)) > 0
-    H, W = depth0.shape
+    inner = cv2.erode(mask0.astype(np.uint8), np.ones((k, k), np.uint8)) > 0
+    H, W = mask0.shape
     px = np.rint(np.nan_to_num(uv0, nan=-1.0)).astype(int)
     inb = (px[:, 0] >= 0) & (px[:, 0] < W) & (px[:, 1] >= 0) & (px[:, 1] < H)
     inside = np.zeros(len(V), bool)
     inside[inb] = inner[px[inb, 1], px[inb, 0]]
-    n_cam = vertex_normals(mesh) @ poses[0][:3, :3].T
+    rest_mesh = mesh if frame_vertices is None else mesh.with_vertices(V)
+    n_cam = vertex_normals(rest_mesh) @ poses[0][:3, :3].T
     facing = np.abs(np.sum(n_cam * P0, axis=1)) / np.linalg.norm(P0, axis=1)
     cand = np.nonzero(vis0 & inside & (facing > MIN_FACING))[0]
     if cand.size == 0:
@@ -198,7 +238,11 @@ def landmarks_from_mesh(
 
     tracks: list[dict[int, tuple[float, float, str]]] = [{} for _ in pick]
     for t, T in enumerate(poses):
-        uv, in_frame, vis = _vertex_visibility(scene, K, T, V[pick], np.asarray(depth_frames[t]))
+        if frame_vertices is not None and t > 0:
+            V = frame_vertices[t]
+            scene = raycast_scene(V, faces)
+        uv, in_frame, vis = _vertex_visibility(
+            scene, K, T, V[pick], visible_pixels(t), occluder=foreground(t))
         for i in range(len(pick)):
             state = "visible" if vis[i] else ("occluded" if in_frame[i] else "out_of_frame")
             tracks[i][t] = (float(uv[i, 0]), float(uv[i, 1]), state)
@@ -214,5 +258,6 @@ def landmarks_from_mesh(
         landmarks=[Landmark(i, 0, tr) for i, tr in enumerate(tracks)],
         notes=(f"mesh vertices {pick.tolist()}; candidates >= {EDGE_MARGIN_PX} px inside the "
                f"frame-0 mask with facing > {MIN_FACING}; visibility by ray cast to the "
-               f"vertex ({REL_TOL:.0%} tolerance) and the gt mask"),
+               f"vertex ({REL_TOL:.0%} tolerance) and the gt mask"
+               + ("; foreground ray test" if occluder is not None else "")),
     )

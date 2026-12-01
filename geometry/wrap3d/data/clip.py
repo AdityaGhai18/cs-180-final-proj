@@ -10,6 +10,8 @@ import numpy as np
 from ..camera import Intrinsics
 from ..groundtruth.schema import DenseGT, LandmarkSet
 
+SCORING_ONLY_MASKS = frozenset({"silhouette_gt", "occluder_gt"})
+
 
 def frames_sha256(frames: Sequence[np.ndarray]) -> str:
     """sha256 over each frame's shape, dtype and bytes, in order."""
@@ -38,6 +40,14 @@ class Clip:
 
     def frame(self, t: int) -> np.ndarray:
         return self.frames[t]
+
+    def input_masks(self, source: str) -> Sequence[np.ndarray | None]:
+        """Return a run's masks, excluding ground truth reserved for scoring."""
+        if source in SCORING_ONLY_MASKS:
+            raise ValueError(f"{self.id}: mask source {source!r} is reserved for scoring")
+        if source not in self.masks:
+            raise ValueError(f"{self.id}: no mask source {source!r}; have {sorted(self.masks)}")
+        return self.masks[source]
 
     def validate(self) -> None:
         """Raise ValueError on inconsistent sizes or missing scene_type."""

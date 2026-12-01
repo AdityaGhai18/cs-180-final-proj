@@ -71,7 +71,7 @@ def replay_schedule(step_seconds: Callable[[int], float], n_frames: int,
 
 
 def _one_repeat(clip: Clip, method: WrapMethod, cfg: RunConfig) -> dict:
-    masks = clip.masks[cfg.mask_source]
+    masks = clip.input_masks(cfg.mask_source)
     init = build_init(clip, method, cfg)
     t0 = time.perf_counter()
     method.initialize(init)
@@ -115,8 +115,7 @@ def run_replay(clip: Clip, method: WrapMethod, cfg: RunConfig, repeats: int = 3,
                out_root: Path = RUNS_DIR) -> Path:
     """Replay ``clip`` through ``method`` ``repeats`` times; write ``replay.json``; return the run dir."""
     clip.validate()
-    if cfg.mask_source not in clip.masks:
-        raise ValueError(f"{clip.id}: no mask source {cfg.mask_source!r}; have {sorted(clip.masks)}")
+    clip.input_masks(cfg.mask_source)
     K = resolve_K(clip, cfg, method.needs_K)
     depth = resolve_depth(clip, cfg)      # cached; logged only (each repeat's build_init reloads it)
     landmarks = clip.landmarks.get(cfg.landmark_source)

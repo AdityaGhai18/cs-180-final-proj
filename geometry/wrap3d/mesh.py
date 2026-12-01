@@ -148,11 +148,17 @@ def make_plane(width: float, height: float, n: int = 64) -> Mesh:
 
     ``uv_mesh`` = (x, y) / width.
     """
-    x = np.linspace(-width / 2, width / 2, n + 1)
-    y = np.linspace(-height / 2, height / 2, n + 1)
+    return make_sheet(width, height, (n, n))
+
+
+def make_sheet(width: float = 0.3, height: float = 0.2, n: tuple[int, int] = (60, 40)) -> Mesh:
+    """Flat xy sheet with n subdivisions along x and y, and (x, y) / width UVs."""
+    nx, ny = n
+    x = np.linspace(-width / 2, width / 2, nx + 1)
+    y = np.linspace(-height / 2, height / 2, ny + 1)
     X, Y = np.meshgrid(x, y)  # rows indexed by y
     v = np.stack([X.ravel(), Y.ravel(), np.zeros(X.size)], axis=1)
-    faces = _grid_faces(n + 1, n + 1)  # (a,b,c): +x then +y -> +z normal
+    faces = _grid_faces(ny + 1, nx + 1)  # (a,b,c): +x then +y -> +z normal
     return Mesh(v, faces, {"uv_mesh": v[:, :2] / width})
 
 

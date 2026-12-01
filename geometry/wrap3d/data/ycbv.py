@@ -90,12 +90,17 @@ def _read_mesh(path: str) -> Mesh:
     return Mesh(np.asarray(m.vertices) / 1000.0, np.asarray(m.triangles))
 
 
-def model_diameter_m(root: Path, obj_id: int, mesh: Mesh) -> float:
-    """``models_info.json`` diameter in metres; the vertex-set diameter if it is not listed."""
+def _model_info(root: Path, obj_id: int) -> dict:
     info_path = Path(root) / "models" / "models_info.json"
     info = json.loads(info_path.read_text()) if info_path.exists() else {}
-    if str(obj_id) in info:
-        return float(info[str(obj_id)]["diameter"]) / 1000.0
+    return info.get(str(obj_id), {})
+
+
+def model_diameter_m(root: Path, obj_id: int, mesh: Mesh) -> float:
+    """``models_info.json`` diameter in metres; the vertex-set diameter if it is not listed."""
+    diameter = _model_info(root, obj_id).get("diameter")
+    if diameter is not None:
+        return float(diameter) / 1000.0
     V = mesh.vertices
     return float(max(np.linalg.norm(V - v, axis=1).max() for v in V))
 
@@ -236,6 +241,9 @@ def load_ycbv_scene(root, scene_id: int, obj_id: int, frame_range: tuple[int, in
                   [cams[str(im)]["depth_scale"] for im in im_ids]),
               "sensor_depth_units": "m", "mask_source": "gt", "landmark_source": "ycbv_render"},
     )
+    symmetries = _model_info(root, obj_id).get("symmetries_continuous", [])
+    if symmetries:
+        clip.meta["symmetry_axis_obj"] = list(symmetries[0]["axis"])
     clip.landmarks["ycbv_render"] = _landmarks(clip, identity)
     return clip
 

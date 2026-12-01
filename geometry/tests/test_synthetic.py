@@ -142,7 +142,7 @@ def test_methods_never_see_gt_paths(tiny_scene):
 
 def test_catalog_names_unique_and_dev_eval_split():
     names = list(CATALOG)
-    assert len(names) == len(set(names)) == 30
+    assert len(names) == len(set(names)) == 40
     for name, cfg in CATALOG.items():
         assert cfg.name == name
         assert name.endswith("_seed0") or name.endswith("_seed1")
@@ -150,6 +150,6 @@ def test_catalog_names_unique_and_dev_eval_split():
         assert ("_lowtex_" in name) == (cfg.material == "lowtexture")
     dev = {n[: -len("_seed0")] for n in names if n.endswith("_seed0")}
     ev = {n[: -len("_seed1")] for n in names if n.endswith("_seed1")}
-    assert dev == ev and len(dev) == 15
+    assert dev == ev and len(dev) == 20
     assert "plane_tilt" in dev and "asymmetric_cam_rot_center" in dev
     assert {"cylinder_turntable_lowtex", "plane_translate_lowtex"} <= dev

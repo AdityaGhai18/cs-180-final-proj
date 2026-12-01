@@ -11,6 +11,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from ..texture import checkerboard
+
 log = logging.getLogger(__name__)
 
 TEXTURES_DIR = Path(__file__).parents[3] / "data" / "textures"
@@ -74,7 +76,10 @@ def _lowtexture(rng: np.random.Generator, size: int) -> np.ndarray:
 
 def make_material(kind: str, seed: int, size: int = 1024) -> np.ndarray:
     """``textured``: seeded coloured ellipses, line strokes and corners.
-    ``lowtexture``: a smooth two-colour gradient plus faint noise."""
+    ``lowtexture``: a smooth two-colour gradient plus faint noise.
+    ``checkerboard``: a seed-independent periodic black and white pattern."""
+    if kind == "checkerboard":
+        return checkerboard(size=size)
     rng = np.random.default_rng([int(seed), 101])
     if kind == "textured":
         return _textured(rng, size)
