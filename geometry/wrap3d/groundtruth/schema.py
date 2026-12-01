@@ -52,6 +52,8 @@ class LandmarkSet:
     landmarks: list[Landmark]
     notes: str = ""
     pseudo_label_error_px: dict | None = None
+    # Spans removed from the tracks after review (``cotracker.exclude_spans``), or None.
+    exclusions: dict | None = None
 
     def __post_init__(self):
         if self.source not in SOURCES:
@@ -86,6 +88,8 @@ def save_landmarks(ls: LandmarkSet, root: Path = ANNOTATIONS_DIR) -> Path:
         "notes": ls.notes,
         "pseudo_label_error_px": ls.pseudo_label_error_px,
     }
+    if ls.exclusions is not None:
+        doc["exclusions"] = ls.exclusions
     path.write_text(json.dumps(doc, indent=2))
     return path
 
@@ -110,6 +114,7 @@ def load_landmarks(path: Path) -> LandmarkSet:
         landmarks=landmarks,
         notes=doc.get("notes", ""),
         pseudo_label_error_px=doc.get("pseudo_label_error_px"),
+        exclusions=doc.get("exclusions"),
     )
 
 

@@ -15,7 +15,9 @@ our DAVIS frames. ``--all`` refuses to run until ``TAPVID_SCALE_MODE`` is set.
 needs it (pseudo-labels always carry that error), writes annotations/<clip>/cotracker3_pseudo.json
 and contact sheets to annotations/evidence/cotracker3/<clip>/. Review notes from the sheets
 live in ``COTRACKER_REVIEW``, keyed to a hash of the reviewed tracks; ``cotracker --review`` appends
-them to the JSON notes and refuses if the tracks changed. Tracks are never edited by hand.
+them to the JSON notes and refuses if the tracks changed, then removes the stretches the review
+disowns (``COTRACKER_EXCLUDE``; recorded under ``exclusions`` in the JSON). Tracks are never edited
+by hand.
 """
 from __future__ import annotations
 
@@ -127,6 +129,17 @@ COTRACKER_REVIEW: dict[str, tuple[str, str]] = {
         "its frame-0 patch. No track was edited"),
 }
 
+# Stretches the review above disowns, removed from the saved tracks by ``cotracker --review`` so
+# they are unlabelled (not scored): span frames are inclusive, ids None means every track.
+COTRACKER_EXCLUDE: dict[str, list[dict]] = {
+    "tmt/dl_mugIII_s1": [
+        {"frames": [360, 760], "ids": None,
+         "reason": "review: mid-clip only rim tracks remain, slip along the plain rim not checkable"},
+        {"frames": [664, 765], "ids": [19, 23],
+         "reason": "review FLAG: dark low-contrast patches by the handle, visibility flickers"},
+    ],
+}
+
 
 def _load_any(clip_id: str):
     from wrap3d.data.masks import EDGETAM_SOURCE, load_masks
@@ -207,22 +220,35 @@ def cotracker_clip(clip_id: str) -> None:
 
 
 def cotracker_review(clip_id: str) -> None:
-    """Append ``COTRACKER_REVIEW[clip_id]`` to the saved notes if its track hash still matches."""
-    from wrap3d.groundtruth.cotracker import tracks_sha256
+    """Append ``COTRACKER_REVIEW[clip_id]`` to the saved notes if its track hash still matches,
+    then remove the ``COTRACKER_EXCLUDE[clip_id]`` spans. Idempotent: a second run changes nothing.
+
+    The review hash is of the tracks as reviewed; once spans are excluded, that hash is the
+    ``exclusions.source_tracks_sha256`` recorded in the JSON (checked against the saved tracks).
+    """
+    from wrap3d.groundtruth.cotracker import exclude_spans, tracks_sha256
     from wrap3d.groundtruth.schema import load_landmarks
 
     path = ANNOTATIONS_DIR / clip_id.replace("/", "__") / "cotracker3_pseudo.json"
     ls = load_landmarks(path)
     digest = tracks_sha256(ls)
+    if ls.exclusions is not None:
+        if ls.exclusions["tracks_sha256"] != digest:
+            raise SystemExit(f"{clip_id}: the saved tracks hash {digest[:12]}, not the "
+                             f"{ls.exclusions['tracks_sha256'][:12]} recorded after the exclusions")
+        digest = ls.exclusions["source_tracks_sha256"]
     if clip_id not in COTRACKER_REVIEW:
         raise SystemExit(f"no COTRACKER_REVIEW entry for {clip_id}; tracks sha256 is {digest}")
     want, text = COTRACKER_REVIEW[clip_id]
     if want != digest:
         raise SystemExit(f"{clip_id}: the review is for tracks {want[:12]}, but the saved tracks hash "
                          f"{digest[:12]}; re-review the new contact sheets and update COTRACKER_REVIEW")
-    if "; REVIEW: " not in ls.notes:
-        ls.notes += f"; REVIEW (tracks sha256 {digest[:12]}): " + text
-    print(f"{clip_id}: review notes -> {save_landmarks(ls)}")
+    marker = f"; REVIEW (tracks sha256 {digest[:12]}): "
+    if marker not in ls.notes:
+        ls.notes += marker + text
+    if COTRACKER_EXCLUDE.get(clip_id):
+        ls = exclude_spans(ls, COTRACKER_EXCLUDE[clip_id])
+    print(f"{clip_id}: review notes -> {save_landmarks(ls, root=path.parents[1])}")
 
 
 def main() -> None:

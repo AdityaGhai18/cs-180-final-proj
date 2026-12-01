@@ -296,6 +296,48 @@ def tracks_sha256(ls: LandmarkSet) -> str:
     return hashlib.sha256(json.dumps(doc).encode()).hexdigest()
 
 
+def exclude_spans(ls: LandmarkSet, spans: Sequence[dict]) -> LandmarkSet:
+    """Copy of ``ls`` with the entries in ``spans`` removed, so they are unlabelled (not scored).
+
+    Each span is ``{"frames": [first, last]`` (inclusive)``, "ids": [...] or None`` (every
+    landmark)``, "reason": str}``. Used for stretches a review disowns; tracks are otherwise
+    unchanged. The result records ``exclusions``: the spans with the entries each removed
+    (``n_removed``, ``n_visible_removed``), the hash of the tracks they were applied to
+    (``source_tracks_sha256``, the reviewed tracks) and of the result (``tracks_sha256``).
+    Applying the same spans again returns ``ls`` unchanged; other spans are refused.
+    """
+    import dataclasses
+
+    spans = [{"frames": [int(s["frames"][0]), int(s["frames"][1])],
+              "ids": None if s.get("ids") is None else sorted(int(i) for i in s["ids"]),
+              "reason": str(s["reason"])} for s in spans]
+    if ls.exclusions is not None:
+        if [{k: s[k] for k in ("frames", "ids", "reason")} for s in ls.exclusions["spans"]] == spans:
+            return ls
+        raise ValueError(f"{ls.clip_id}: exclusions already applied with different spans")
+    tracks = {lm.id: dict(lm.track) for lm in ls.landmarks}
+    recorded = []
+    for s in spans:
+        a, b = s["frames"]
+        n = n_vis = 0
+        for lm_id, track in tracks.items():
+            if s["ids"] is not None and lm_id not in s["ids"]:
+                continue
+            for t in [t for t in track if a <= t <= b]:
+                n_vis += track.pop(t)[2] == "visible"
+                n += 1
+        recorded.append({**s, "n_removed": n, "n_visible_removed": n_vis})
+    out = dataclasses.replace(ls, landmarks=[
+        Landmark(id=lm.id, first_frame=lm.first_frame, track=tracks[lm.id]) for lm in ls.landmarks])
+    out.notes = ls.notes + "; EXCLUDED (unlabelled, not scored): " + "; ".join(
+        f"frames {s['frames'][0]}-{s['frames'][1]} "
+        f"{'all tracks' if s['ids'] is None else 'ids ' + ', '.join(f'#{i}' for i in s['ids'])} "
+        f"({s['reason']}; {s['n_removed']} entries, {s['n_visible_removed']} visible)" for s in recorded)
+    out.exclusions = {"source_tracks_sha256": tracks_sha256(ls), "tracks_sha256": tracks_sha256(out),
+                      "spans": recorded}
+    return out
+
+
 def _load_davis_id(clip_id: str) -> Clip:
     from ..data.davis import load_davis
     from ..data.davis_targets import DAVIS_TARGETS

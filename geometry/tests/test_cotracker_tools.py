@@ -216,3 +216,92 @@ def test_cotracker_runs_on_car_shadow():
     assert res["n_points"] > 0
     assert np.isfinite(res["median_px"]) and res["median_px"] < 4.0
     assert res["p95_px"] >= res["median_px"]
+
+
+def _still_labels(n=12):
+    from wrap3d.groundtruth.cotracker import pseudo_label
+
+    return pseudo_label(_StillModel(), _clip(n), "m", n=6, error={"median_px": 1.0, "p95_px": 3.0},
+                        window=None)
+
+
+def test_exclude_spans_unlabels_disowned_frames(tmp_path):
+    # Final review item 3: frames the review disowns are not scored (no entry = unlabelled),
+    # and the exclusion is recorded in the JSON with the hash of the tracks it was applied to.
+    from wrap3d.groundtruth.cotracker import exclude_spans, tracks_sha256
+    from wrap3d.groundtruth.schema import load_landmarks, save_landmarks
+
+    ls = _still_labels()
+    raw = tracks_sha256(ls)
+    ids = [lm.id for lm in ls.landmarks]
+    spans = [{"frames": [3, 5], "ids": None, "reason": "mid-clip unlabelled"},
+             {"frames": [8, 9], "ids": [ids[0]], "reason": "weak track"}]
+    out = exclude_spans(ls, spans)
+    for lm in out.landmarks:
+        assert not any(t in lm.track for t in (3, 4, 5))
+        assert all(t in lm.track for t in (0, 1, 2, 6, 7, 10, 11))
+        assert (8 in lm.track) == (lm.id != ids[0]) and (9 in lm.track) == (lm.id != ids[0])
+    assert all(len(lm.track) == 12 for lm in ls.landmarks)      # input untouched
+    ex = out.exclusions
+    assert ex["source_tracks_sha256"] == raw and ex["tracks_sha256"] == tracks_sha256(out)
+    assert ex["spans"][0]["frames"] == [3, 5] and ex["spans"][0]["n_removed"] == 3 * len(ids)
+    assert ex["spans"][1]["n_removed"] == 2
+    assert "EXCLUDED" in out.notes
+    back = load_landmarks(save_landmarks(out, root=tmp_path))
+    assert back.exclusions == ex
+    assert tracks_sha256(back) == ex["tracks_sha256"]
+    # Re-applying the same spans is a no-op; different spans are refused.
+    assert exclude_spans(out, spans) is out
+    with pytest.raises(ValueError, match="already"):
+        exclude_spans(out, spans[:1])
+
+
+def _build_landmarks_script():
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "build_landmarks.py"
+    spec = importlib.util.spec_from_file_location("build_landmarks_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_cotracker_review_is_idempotent_and_applies_exclusions(tmp_path, monkeypatch):
+    # Final review items 3 and 4: --review appends the notes once and applies the exclusions
+    # once; a second run neither duplicates the notes nor refuses the (now excluded) tracks.
+    from wrap3d.groundtruth.cotracker import tracks_sha256
+    from wrap3d.groundtruth.schema import load_landmarks, save_landmarks
+
+    bl = _build_landmarks_script()
+    ls = _still_labels()
+    path = save_landmarks(ls, root=tmp_path)
+    raw = tracks_sha256(ls)
+    monkeypatch.setattr(bl, "ANNOTATIONS_DIR", tmp_path)
+    monkeypatch.setattr(bl, "COTRACKER_REVIEW", {ls.clip_id: (raw, "looked fine")})
+    monkeypatch.setattr(bl, "COTRACKER_EXCLUDE", {ls.clip_id: [
+        {"frames": [3, 5], "ids": None, "reason": "unlabelled"}]})
+    bl.cotracker_review(ls.clip_id)
+    bl.cotracker_review(ls.clip_id)
+    out = load_landmarks(path)
+    assert out.notes.count("REVIEW (tracks sha256") == 1
+    assert out.notes.count("EXCLUDED") == 1
+    assert out.exclusions["source_tracks_sha256"] == raw
+    assert all(4 not in lm.track for lm in out.landmarks)
+
+
+def test_cotracker_review_notes_appended_once(tmp_path, monkeypatch):
+    # Final review item 4: the idempotency guard matched a string the review never wrote.
+    from wrap3d.groundtruth.cotracker import tracks_sha256
+    from wrap3d.groundtruth.schema import load_landmarks, save_landmarks
+
+    bl = _build_landmarks_script()
+    ls = _still_labels()
+    path = save_landmarks(ls, root=tmp_path)
+    monkeypatch.setattr(bl, "ANNOTATIONS_DIR", tmp_path)
+    monkeypatch.setattr(bl, "COTRACKER_REVIEW", {ls.clip_id: (tracks_sha256(ls), "looked fine")})
+    bl.cotracker_review(ls.clip_id)
+    bl.cotracker_review(ls.clip_id)
+    assert load_landmarks(path).notes.count("looked fine") == 1
