@@ -8,8 +8,9 @@ import pytest
 
 from wrap3d.camera import invert_pose, rotation_angle_deg, transform
 from wrap3d.data.synthetic import PngSequence, load_synthetic
-from wrap3d.depth import DepthResult
+from wrap3d.depth import MODEL_IDS, DepthResult
 from wrap3d.mesh import Mesh
+from wrap3d.render import Open3DRaycastRenderer
 from wrap3d.methods.base import validate_output
 from wrap3d.methods.pnp import PnPMethod
 from wrap3d.runner import RunConfig, run_offline
@@ -17,6 +18,8 @@ from wrap3d.runner.offline import build_init
 from wrap3d.synthetic.generate import object_mesh
 
 CATALOG = Path(__file__).parents[1] / "data" / "synthetic"
+DEPTHPRO_ID = MODEL_IDS["depthpro"]
+DAV2_ID = MODEL_IDS["dav2_metric_indoor_small"]
 
 
 def _cfg(controls=None):
@@ -190,7 +193,7 @@ def test_pnp_nonfinite_depth_features_skipped(tiny_scene):
         rows = slice(y0 + (2 * k + 1) * band, y0 + (2 * k + 2) * band)
         raw[rows] = value
         bad[rows] = True
-    init.depth = DepthResult(depth=raw.astype(np.float32), kind="metric_Z", model_id="fake",
+    init.depth = DepthResult(depth=raw.astype(np.float32), kind="metric_Z", model_id=DEPTHPRO_ID,
                              focal_px=2.0 * init.K.fx, device="cpu", ms=0.0)
     method.initialize(init)
 
@@ -217,7 +220,7 @@ def test_pnp_nonfinite_depth_features_skipped(tiny_scene):
 
     # DA-V2 metric gives no focal: depth is used as is, and the note says so.
     m2 = PnPMethod(depth_source="dav2_metric")
-    init.depth = DepthResult(depth=true_Z.astype(np.float32), kind="metric_Z", model_id="fake",
+    init.depth = DepthResult(depth=true_Z.astype(np.float32), kind="metric_Z", model_id=DAV2_ID,
                              focal_px=None, device="cpu", ms=0.0)
     m2.initialize(init)
     assert "not rescaled" in m2.init_info["depth_note"]
@@ -257,3 +260,51 @@ def test_heldout_not_used_in_pnp(tiny_scene, monkeypatch):
     for obj in seen:
         d = np.abs(obj[:, None, :] - held_P[None]).max(axis=2)
         assert (d > 0).all()
+
+
+def test_pnp_depth_source_must_match_depth_model(tiny_scene):
+    clip = tiny_scene("cylinder", "turntable")
+    Z = clip.dense_gt.frame(0).depth
+    for source, model_id in (("depthpro", DAV2_ID), ("dav2_metric", DEPTHPRO_ID)):
+        method = PnPMethod(depth_source=source)
+        init = build_init(clip, method, _cfg())
+        init.depth = DepthResult(depth=Z, kind="metric_Z", model_id=model_id,
+                                 focal_px=init.K.fx, device="cpu", ms=0.0)
+        with pytest.raises(ValueError, match="expects init.depth"):
+            method.initialize(init)
+    method = PnPMethod(depth_source="dav2_metric")
+    init.depth = DepthResult(depth=Z, kind="metric_Z", model_id=MODEL_IDS["dav2_metric_outdoor_small"],
+                             focal_px=None, device="cpu", ms=0.0)
+    method.initialize(init)
+    assert method.init_info["depth_model_id"] == MODEL_IDS["dav2_metric_outdoor_small"]
+
+
+class _NaNNormalRenderer(Open3DRaycastRenderer):
+    """Renders normally, then gives a block of hit pixels NaN normals (degenerate faces)."""
+
+    def __init__(self, block):
+        super().__init__()
+        self.block = block
+
+    def render(self, mesh, T_cam_obj, K, attributes=None):
+        r = super().render(mesh, T_cam_obj, K, attributes)
+        r.normal_obj[self.block] = np.nan
+        return r
+
+
+def test_pnp_nan_normals_not_valid(tiny_scene):
+    clip = tiny_scene("cylinder", "turntable")
+    mask0 = _masks(clip)[0]
+    ys, xs = np.nonzero(mask0)
+    cy, cx = int(np.median(ys)), int(np.median(xs))
+    block = np.zeros_like(mask0)
+    block[cy - 3:cy + 3, cx - 3:cx + 3] = True
+    method = PnPMethod(depth_source="gt_depth", renderer=_NaNNormalRenderer(block))
+    init = build_init(clip, method, _cfg(_gt_depth(clip)))
+    method.initialize(init)
+    out = method.update(clip.frame(0), mask0, 0.0)
+    validate_output(out, mask0)
+    assert not out.lost and out.valid.any()
+    assert out.diagnostics["n_nan_normals"] == int(block.sum())
+    assert not (out.valid & block).any()
+    assert np.isfinite(out.normals_obj[out.valid]).all()

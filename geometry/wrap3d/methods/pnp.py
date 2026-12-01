@@ -27,8 +27,11 @@ The object frame is the initialization camera frame (``O = C_0``), so the pose i
 ``update`` (the first call is frame 0, at the identity pose, without tracking):
 
 1. LK-track all live features from the previous frame.
-2. ``solvePnPRansac`` (SQPnP, 3 px, previous good pose as the guess) on the
-   non-held-out features; fewer than 4 of them is lost without calling OpenCV,
+2. ``solvePnPRansac`` (SQPnP, 3 px, ``useExtrinsicGuess=True`` with the previous
+   good pose, as the brief mandates) on the non-held-out features. Note: SQPnP
+   (and the EPnP minimal solver RANSAC uses) ignores the extrinsic guess (verified
+   on OpenCV 5.1.0), so there is no temporal prior: each frame's pose is solved
+   from scratch and only ``solvePnPRefineLM`` starts from the RANSAC pose; fewer than 4 of them is lost without calling OpenCV,
    and an OpenCV error is lost too.
 3. ``solvePnPRefineLM`` on the RANSAC inliers.
 4. Lost if inliers < 15, inlier ratio < 0.3 or the median inlier reprojection
@@ -38,16 +41,19 @@ The object frame is the initialization camera frame (``O = C_0``), so the pose i
 5. On a good frame with live tracks < 50% of the initial count, features are
    re-detected in the current mask; their 3D points are ray-cast from the model
    at the current pose (finite, positive-depth hits only, all 4 bilinear taps).
-6. Output: render the model at the pose. A pixel is valid where it is a hit, in
-   the current mask, and its object point passes the 1% depth test against the
+6. Output: render the model at the pose. A pixel is valid where it is a hit with
+   a finite normal (degenerate faces give NaN normals; counted as
+   ``n_nan_normals``), in the current mask, and its object point passes the 1% depth test against the
    frame-0 render; ``uv = placement.uv_from_points(K, obj_xyz)``.
 
-Limitation: when every track dies (e.g. an empty mask), nothing re-detects them,
-since re-detection is accepted only on good frames, so the clip stays lost.
+Permanent loss (ruling R23, an Experiment 3 finding): when every track dies (e.g.
+an empty mask), nothing re-detects them, since re-detection is accepted only on
+good frames (spec step 5; re-detecting at a stale pose would be self-confirming),
+so the clip stays lost.
 
 Diagnostics per frame: ``n_tracks`` (live tracks after LK), ``n_inliers``,
 ``inlier_ratio``, ``reproj_median_px``, ``heldout_reproj_median_px`` (NaN on lost
-frames), ``n_redetected`` (plus ``redetect_spacing_used`` when it ran),
+frames), ``n_nan_normals``, ``n_redetected`` (plus ``redetect_spacing_used`` when it ran),
 ``timings_ms{track, pnp, refine, render}``; frame 0 also carries ``init``
 (``init_info``: depth note, ``spacing_used``, ``n_features``, ...).
 
@@ -66,7 +72,7 @@ import cv2
 import numpy as np
 
 from ..camera import make_pose, project, transform, unproject
-from ..depth import rescale_depth_to_focal
+from ..depth import MODEL_IDS, rescale_depth_to_focal
 from ..features import LKTracker
 from ..groundtruth.mesh_projection import REL_TOL, depth_test
 from ..mesh import Mesh, mesh_from_depth
@@ -75,6 +81,11 @@ from .base import InitData, WrapOutput
 
 DepthSource = Literal["depthpro", "dav2_metric", "gt_depth", "gt_mesh"]
 DEPTH_SOURCES = ("depthpro", "dav2_metric", "gt_depth", "gt_mesh")
+# model ids init.depth may carry for each model depth source (resolve_depth_model)
+EXPECTED_MODEL_IDS = {
+    "depthpro": (MODEL_IDS["depthpro"],),
+    "dav2_metric": (MODEL_IDS["dav2_metric_indoor_small"], MODEL_IDS["dav2_metric_outdoor_small"]),
+}
 RANSAC_PX = 3.0
 MIN_INLIERS = 15
 MIN_INLIER_RATIO = 0.3
@@ -153,6 +164,10 @@ class PnPMethod:
                                  "(set RunConfig.depth_source)")
             if res.kind != "metric_Z":
                 raise ValueError(f"init.depth is {res.kind!r}; PnP needs metric_Z depth")
+            expected = EXPECTED_MODEL_IDS[self.depth_source]
+            if res.model_id not in expected:
+                raise ValueError(f"depth_source {self.depth_source!r} expects init.depth from "
+                                 f"{expected}, got {res.model_id!r} (check RunConfig.depth_source)")
             info["depth_model_id"] = res.model_id
             if res.focal_px is None:
                 depth = np.asarray(res.depth, np.float64)
@@ -291,7 +306,7 @@ class PnPMethod:
         img = self.pts[train].astype(np.float64)
         diag = {"n_tracks": len(self.ids), "n_inliers": 0, "inlier_ratio": 0.0,
                 "reproj_median_px": float("nan"), "heldout_reproj_median_px": float("nan"),
-                "n_redetected": 0, "timings_ms": timings}
+                "n_nan_normals": 0, "n_redetected": 0, "timings_ms": timings}
         if first:
             diag["init"] = self.init_info
             T, inl = np.eye(4), np.arange(len(obj))        # frame 0: the identity, no PnP
@@ -335,7 +350,9 @@ class PnPMethod:
             diag["redetect_spacing_used"] = spacing
             timings["track"] += (time.perf_counter() - t) * 1e3
 
-        valid = r.hit & mask
+        nan_normal = r.hit & mask & ~np.isfinite(r.normal_obj).all(-1)   # degenerate faces
+        diag["n_nan_normals"] = int(nan_normal.sum())
+        valid = r.hit & mask & ~nan_normal
         _, _, vis0 = depth_test(self._K, r.obj_xyz[valid], self._depth0, REL_TOL)
         valid[valid] = vis0
         uv = np.full((h, w, 2), np.nan, np.float32)
