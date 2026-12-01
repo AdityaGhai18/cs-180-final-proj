@@ -53,7 +53,7 @@ def test_pseudo_label_metadata():
 
     clip = _clip()
     err = {"median_px": 1.1, "p95_px": 4.2}
-    ls = pseudo_label(_StillModel(), clip, "m", n=10, error=err, window=5)   # anchored windows
+    ls = pseudo_label(_StillModel(), clip, "m", n=10, error=err, window=6, overlap=2)   # anchored
     assert ls.source == "cotracker3_pseudo" and ls.strength == "pseudo"
     assert ls.annotator == f"cotracker3@{COTRACKER_COMMIT}"
     assert len(COTRACKER_COMMIT) == 40
@@ -67,6 +67,71 @@ def test_pseudo_label_metadata():
         assert lm.first_frame == 0 and len(lm.track) == clip.n_frames
         x, y, state = lm.track[0]
         assert state == "visible" and mask[int(round(y)), int(round(x))]
+
+
+class _BadStretchModel:
+    """Window-dependent fake tracker. Frame t carries t in pixel (0, 0, 0). Every point stays at its
+    query, except in calls whose non-anchor frames include frames 16-18: there every estimate is
+    off by 5 px in x (a wrong match that is consistent inside its own window)."""
+
+    def __init__(self, occluded=()):
+        self.occluded = set(occluded)
+
+    def __call__(self, video, queries):
+        import torch
+
+        b, t = video.shape[:2]
+        n = queries.shape[1]
+        ids = video[0, 1:, 0, 0, 0].round().long().tolist()
+        tracks = queries[:, None, :, 1:].expand(b, t, n, 2).clone()
+        if any(16 <= i <= 18 for i in ids):
+            tracks[:, 1:, :, 0] += 5.0
+        vis = torch.ones(b, t, n, dtype=torch.bool)
+        for j, i in enumerate(ids, start=1):
+            if i in self.occluded:
+                vis[:, j] = False
+        return tracks, vis
+
+
+def test_anchored_seam_check_drops_bad_window():
+    from wrap3d.groundtruth.cotracker import pseudo_label, track_anchored
+
+    clip = _clip(n=40)
+    for t, f in enumerate(clip.frames):
+        f[0, 0, 0] = t
+    q = np.array([[0.0, 30.0, 30.0], [0.0, 40.0, 25.0]])
+    out = track_anchored(_BadStretchModel(), clip.frames, q, window=10, overlap=3)
+    # windows [1,10) [7,16) [13,22) [19,28) [25,34) [31,40); only [13,22) sees frames 16-18
+    assert out.seams == [7, 13, 19, 25, 31]
+    assert np.allclose(out.seam_px[:, 1:3], 5.0) and np.allclose(out.seam_px[:, [0, 3, 4]], 0.0)
+    dropped = np.flatnonzero(~out.keep[0])
+    assert dropped.tolist() == list(range(7, 25))   # owned frames of the three windows at the failed seams
+    assert (out.keep[:, :7].all() and out.keep[:, 25:].all())
+
+    ls = pseudo_label(_BadStretchModel(), clip, "m", n=5, error={"median_px": 1, "p95_px": 2},
+                      window=10, overlap=3)
+    assert ls.landmarks, "the end-to-end round trip itself passes"
+    for lm in ls.landmarks:
+        assert sorted(lm.track) == list(range(7)) + list(range(25, 40))
+    sc = ls.pseudo_label_error_px["seams"]["seam_checks"]
+    assert sc["failed"] == 2 * len(ls.landmarks) and sc["unchecked"] == 0
+    assert "over 2 px" in ls.notes
+
+
+def test_anchored_drops_windows_with_no_checked_seam():
+    from wrap3d.groundtruth.cotracker import track_anchored
+
+    clip = _clip(n=40)
+    for t, f in enumerate(clip.frames):
+        f[0, 0, 0] = t
+    q = np.array([[0.0, 30.0, 30.0]])
+    # Occluded on frames 19-33, so the seams at overlaps 19-21, 25-27 and 31-33 are unchecked;
+    # the seam at 13-15 fails (the biased window), the one at 7-9 passes.
+    out = track_anchored(_BadStretchModel(occluded=range(19, 34)), clip.frames, q, window=10, overlap=3)
+    assert out.seam_px[0, 0] == 0 and out.seam_px[0, 1] == 5 and np.isnan(out.seam_px[0, 2:]).all()
+    # Windows owning 7-12 and 13-18 straddle the failed seam; those owning 19-24, 25-30 and
+    # 31-39 have no checked seam, so nothing confirms them (even the visible frames 34-39).
+    assert out.keep[0].tolist() == [True] * 7 + [False] * 33
 
 
 def test_click_tool_state_machine(tmp_path):
@@ -87,6 +152,43 @@ def test_click_tool_state_machine(tmp_path):
     assert track[0] == [10.0, 20.0, "visible"]
     assert track[5][2] == "occluded"
     assert all(e is None for i, e in enumerate(track) if i not in (0, 5))
+
+
+def test_click_tool_prefill_is_guidance_only(tmp_path):
+    from wrap3d.groundtruth.click_tool import ClickTool
+    from wrap3d.groundtruth.schema import Landmark, LandmarkSet
+
+    clip = _clip()
+    pre = LandmarkSet("test/clip", {}, "cotracker3_pseudo", "pseudo", "cotracker3@x", {},
+                      list(range(clip.n_frames)),
+                      [Landmark(7, 0, {t: (30.0, 30.0, "visible") for t in range(clip.n_frames)})])
+    tool = ClickTool(clip, annotator="tester", prefill=pre, root=tmp_path)
+    tool.on_key("right")
+    tool.on_key("v")
+    tool.on_click(31, 29)
+    doc = json.loads(tool.on_key("s").read_text())
+    assert doc["strength"] == "human" and doc["target"]["prefill_source"] == "cotracker3_pseudo"
+    (lm,) = doc["landmarks"]
+    assert lm["id"] == 7
+    assert [i for i, e in enumerate(lm["track"]) if e is not None] == [5]   # only this session's entry
+
+
+def test_click_tool_disconnects_default_keymap(tmp_path):
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r"'\w+' deprecated - use", category=DeprecationWarning)
+        import matplotlib.pyplot as plt
+    from wrap3d.groundtruth.click_tool import ClickTool
+
+    tool = ClickTool(_clip(), annotator="tester", root=tmp_path)
+    fig = tool.make_figure(plt)
+    try:
+        from matplotlib.backend_bases import key_press_handler
+
+        funcs = [ref() for ref in fig.canvas.callbacks.callbacks["key_press_event"].values()]
+        assert key_press_handler not in funcs   # matplotlib's s/o/p/v/arrow keymap is gone
+        assert any(getattr(f, "__name__", "") == "<lambda>" for f in funcs)   # ours is wired
+    finally:
+        plt.close(fig)
 
 
 def test_contact_sheet_writes_png(tmp_path):

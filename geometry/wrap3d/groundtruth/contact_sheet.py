@@ -20,6 +20,7 @@ from .schema import LandmarkSet
 STATE_RGB = {"visible": (0, 220, 0), "occluded": (255, 220, 0), "out_of_frame": (255, 0, 0)}
 LABEL_W = 40
 HEADER_H = 14
+JPEG_QUALITY = 85   # for a .jpg/.jpeg ``out_png``
 
 
 def _crop(img: np.ndarray, x: float, y: float, crop: int) -> np.ndarray:
@@ -36,7 +37,10 @@ def _text(img: np.ndarray, s: str, org: tuple[int, int]) -> None:
 
 def contact_sheet(clip: Clip, landmarks: LandmarkSet, out_png, crop: int = 48, every: int = 5,
                   frames: Sequence[int] | None = None) -> Path:
-    """Write the sheet for frames ``0, every, 2*every, ...`` (or the given ``frames``)."""
+    """Write the sheet for frames ``0, every, 2*every, ...`` (or the given ``frames``).
+
+    The format follows the suffix: ``.jpg`` is written at quality ``JPEG_QUALITY``.
+    """
     ts = list(frames) if frames is not None else list(range(0, clip.n_frames, every))
     lms = landmarks.landmarks
     sheet = np.zeros((HEADER_H + crop * len(lms), LABEL_W + crop * len(ts), 3), np.uint8)
@@ -63,5 +67,6 @@ def contact_sheet(clip: Clip, landmarks: LandmarkSet, out_png, crop: int = 48, e
             sheet[y0:y0 + crop, x0:x0 + crop] = patch
     out_png = Path(out_png)
     out_png.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(out_png), cv2.cvtColor(sheet, cv2.COLOR_RGB2BGR))
+    params = [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY] if out_png.suffix.lower() in (".jpg", ".jpeg") else []
+    cv2.imwrite(str(out_png), cv2.cvtColor(sheet, cv2.COLOR_RGB2BGR), params)
     return out_png

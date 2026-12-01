@@ -6,7 +6,8 @@
 
 Keys: v then click = visible here; o = occluded; x = out of frame; n / p = next / previous
 landmark (n past the last starts a new one); right / left = +-5 frames; s = save.
-A prefilled set is copied; the saved file is a separate human set (source "human").
+A prefill (e.g. CoTracker3 pseudo-labels) is drawn as guidance only; the saved human set (source
+"human") holds just the entries set in this session.
 """
 from __future__ import annotations
 

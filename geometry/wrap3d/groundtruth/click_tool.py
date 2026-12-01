@@ -4,8 +4,10 @@ Keys: ``v`` arms a visible label (the next click places it), ``o`` marks the cur
 landmark occluded and ``x`` out of frame on the current frame (at its last known position),
 ``n``/``p`` next/previous landmark (``n`` past the last starts a new one), ``right``/``left``
 move ±5 frames, ``s`` saves. ``on_key`` and ``on_click`` only change state, so they are
-testable without a display; ``show`` binds them to a figure. Saves use ``source="human"``,
-``strength="human"``.
+testable without a display; ``show`` binds them to a figure and disconnects matplotlib's
+default key handler (its keymap uses s, o, p, v and the arrows). Saves use ``source="human"``,
+``strength="human"``. A ``prefill`` set (e.g. CoTracker3 pseudo-labels) is display guidance only:
+a save holds just the (landmark, frame) entries set in this session.
 """
 from __future__ import annotations
 
@@ -26,12 +28,14 @@ class ClickTool:
         if prefill is not None and prefill.clip_id != clip.id:
             raise ValueError(f"prefill is for {prefill.clip_id}, not {clip.id}")
         self.clip, self.annotator, self.root = clip, annotator, Path(root)
-        self.tracks: list[dict[int, tuple[float, float, str]]] = []
+        self.tracks: list[dict[int, tuple[float, float, str]]] = []   # this session's entries
+        self.guide: list[dict[int, tuple[float, float, str]]] = []    # prefill, shown only
         self.ids: list[int] = []
         if prefill is not None:
             for lm in prefill.landmarks:
                 self.ids.append(lm.id)
-                self.tracks.append(dict(lm.track))
+                self.tracks.append({})
+                self.guide.append(dict(lm.track))
         self.target = ({} if prefill is None else
                        {"prefill_source": prefill.source, "prefill_annotator": prefill.annotator})
         self.t, self.k, self.armed = 0, 0, False
@@ -42,6 +46,7 @@ class ClickTool:
     def _new_landmark(self) -> None:
         self.ids.append(max(self.ids, default=-1) + 1)
         self.tracks.append({})
+        self.guide.append({})
         self.k = len(self.tracks) - 1
 
     def _last_xy(self) -> tuple[float, float]:
@@ -50,7 +55,10 @@ class ClickTool:
         if earlier:
             return track[max(earlier)][:2]
         later = [t for t in track if t > self.t]
-        return track[min(later)][:2] if later else (float("nan"), float("nan"))
+        if later:
+            return track[min(later)][:2]
+        guide = self.guide[self.k].get(self.t)
+        return guide[:2] if guide is not None else (float("nan"), float("nan"))
 
     def on_key(self, key: str):
         """Apply one key press; returns the saved path for ``s``, else None."""
@@ -103,13 +111,22 @@ class ClickTool:
             warnings.filterwarnings("ignore", message=r"'\w+' deprecated - use",
                                     category=DeprecationWarning)
             import matplotlib.pyplot as plt
+        self.make_figure(plt)
+        plt.show()
+
+    def make_figure(self, plt):
+        """Figure wired to the handlers, with matplotlib's default key handler removed."""
         self.fig, self.ax = plt.subplots(figsize=(10, 7))
+        manager = self.fig.canvas.manager
+        if manager is not None and getattr(manager, "key_press_handler_id", None) is not None:
+            self.fig.canvas.mpl_disconnect(manager.key_press_handler_id)
+            manager.key_press_handler_id = None
         self.fig.canvas.mpl_connect("key_press_event", lambda e: self.on_key(e.key))
         self.fig.canvas.mpl_connect(
             "button_press_event",
             lambda e: self.on_click(e.xdata, e.ydata) if e.inaxes is self.ax else None)
         self._redraw()
-        plt.show()
+        return self.fig
 
     def _redraw(self) -> None:
         if self.ax is None:
@@ -117,6 +134,9 @@ class ClickTool:
         ax = self.ax
         ax.clear()
         ax.imshow(self.clip.frame(self.t))
+        for k, g in enumerate(self.guide):
+            if self.t in g and self.t not in self.tracks[k] and np.isfinite(g[self.t][:2]).all():
+                ax.plot(*g[self.t][:2], "+", ms=6, color="orange")   # prefill guidance
         for k, tr in enumerate(self.tracks):
             if self.t in tr and np.isfinite(tr[self.t][:2]).all():
                 x, y, state = tr[self.t]

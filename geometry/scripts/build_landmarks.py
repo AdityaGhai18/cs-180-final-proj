@@ -14,7 +14,8 @@ our DAVIS frames. ``--all`` refuses to run until ``TAPVID_SCALE_MODE`` is set.
 ``cotracker --validate`` writes annotations/cotracker3_validation.json; ``cotracker --clip``
 needs it (pseudo-labels always carry that error), writes annotations/<clip>/cotracker3_pseudo.json
 and contact sheets to annotations/evidence/cotracker3/<clip>/. Review notes from the sheets
-live in ``COTRACKER_REVIEW`` and are appended to the JSON notes; tracks are never edited.
+live in ``COTRACKER_REVIEW``, keyed to a hash of the reviewed tracks; ``cotracker --review`` appends
+them to the JSON notes and refuses if the tracks changed. Tracks are never edited by hand.
 """
 from __future__ import annotations
 
@@ -110,17 +111,20 @@ COTRACKER_SHEETS = ANNOTATIONS_DIR / "evidence" / "cotracker3"
 SHEET_EVERY, SHEET_COLS = 10, 20
 ANCHOR_CHECK_WINDOW = 20
 # Flags from viewing the contact sheets, appended to the JSON notes. Tracks are not edited.
-COTRACKER_REVIEW: dict[str, str] = {
+# Review flags from viewing the contact sheets: clip id -> (sha256 of the reviewed tracks, text).
+# Only ``cotracker --review`` appends them, and only if the saved tracks still hash the same.
+COTRACKER_REVIEW: dict[str, tuple[str, str]] = {
     "tmt/dl_mugIII_s1": (
-        "reviewed 2026-11-30 by eye from sheet_00..05 (every 10 frames). Frames 0-~420 and ~710-1046: "
-        "every track holds its texture patch. Frames ~420-~700 (the mug turned away): most tracks are "
-        "'occluded' and their positions there are guesses, not labels. FLAG visibility flicker at anchored "
-        "window starts (frames 1+59k): e.g. at 650 the visible fraction jumps from 0.12 to 0.84 and falls "
-        "back by ~660, and 470-475 shows the same for #0, #3, #7, #12; distrust 'visible' within ~10 frames "
-        "after a window start inside an occluded run. FLAG #20, #22, #24: on the plain rim, never "
-        "occluded; slip along the rim cannot be checked by eye. FLAG #17, #19, #21, #23: dark low-contrast "
-        "patches at the left silhouette next to the handle and hand (#17 occluded 699 frames, #21 590); "
-        "weak. FLAG #11, #14: long occluded runs (600, 646 frames). No track was edited"),
+        "4c78727db5d86d0eded8bb5fdbfc2191cb983deceaed131455aa64e40eb96f6f",
+        "reviewed 2026-11-30 by eye from sheet_00..05 (every 10 frames) and seams_00..01 (frames s-1, s "
+        "at every seam). Kept segments hold their texture patch across every seam (largest visible "
+        "step at a seam 2.2 px, at 256). Seam checks removed the 307-459 and 613/664-765/816 stretches "
+        "of the print tracks (the earlier 413-414 and 708-709 jumps); mid-clip (~360-760) the only "
+        "visible labels are the rim tracks #20, #22, #24, whose slip along the plain rim cannot be "
+        "checked by eye (and #20 sits at the right silhouette then): treat mid-clip as unlabelled. "
+        "FLAG #19, #23 at 664-765: dark low-contrast patches by the handle, visibility flickers; weak. "
+        "FLAG #11, #14, #21: long occluded runs before their drops. #6 at 664-765 is consistent with "
+        "its frame-0 patch. No track was edited"),
 }
 
 
@@ -145,63 +149,79 @@ def cotracker_validate() -> None:
     import json
 
     from wrap3d.data.davis import davis_clip_id
-    from wrap3d.groundtruth.cotracker import load_cotracker, validate_on_tapvid
+    from wrap3d.groundtruth.cotracker import WINDOW, load_cotracker, validate_on_tapvid
 
     ids = [davis_clip_id(n, k) for n, targets in DAVIS_TARGETS.items() for k, _ in targets]
     model = load_cotracker()
-    res = validate_on_tapvid(model, ids)
-    # The mug runs anchored windows (1047 frames); score the same windowing on DAVIS with
-    # windows short enough that every clip spans several.
-    chk = validate_on_tapvid(model, ids, window=ANCHOR_CHECK_WINDOW)
-    res["anchored_window_check"] = {k: chk[k] for k in ("median_px", "p95_px", "n_obs", "window")}
+    # Headline: the windowing pseudo_label uses on long clips (anchored, seam-checked, WINDOW frames).
+    res = validate_on_tapvid(model, ids, window=WINDOW)
+    single = validate_on_tapvid(model, ids, window=None)
+    stress = validate_on_tapvid(model, ids, window=ANCHOR_CHECK_WINDOW)
+    pick = ("median_px", "p95_px", "n_obs", "n_dropped", "window")
+    res["single_call"] = {k: single[k] for k in pick}
+    res["anchored_window_20"] = {k: stress[k] for k in pick}
+    res["coverage"] = (f"DAVIS clips have at most {res['longest_clip_frames']} frames, so no validation "
+                       f"covers an anchor gap longer than {res['longest_clip_frames'] - 1} frames "
+                       f"(the mug's reach 1046)")
     COTRACKER_VALIDATION.write_text(json.dumps(res, indent=2))
     for cid, r in res["per_clip"].items():
         print(f"  {cid}: {r['n_points']} points, {r['n_obs']} obs, median {r['median_px']}")
-    print(f"CoTracker3 vs TAP-Vid over {len(ids)} clips ({res['n_points']} points, {res['n_obs']} obs): "
-          f"median {res['median_px']:.2f} px, p95 {res['p95_px']:.2f} px -> {COTRACKER_VALIDATION}")
-    print(f"  anchored windows of {ANCHOR_CHECK_WINDOW}: median {chk['median_px']:.2f} px, "
-          f"p95 {chk['p95_px']:.2f} px")
+    for name, r in (("anchored+seams, window %d" % WINDOW, res), ("single call", single),
+                    ("anchored+seams, window %d" % ANCHOR_CHECK_WINDOW, stress)):
+        print(f"{name}: median {r['median_px']:.2f} px, p95 {r['p95_px']:.2f} px, {r['n_obs']} obs, "
+              f"{r['n_dropped']} dropped")
+    print(f"{res['coverage']} -> {COTRACKER_VALIDATION}")
 
 
 def cotracker_clip(clip_id: str) -> None:
     import json
 
     from wrap3d.groundtruth.contact_sheet import contact_sheet
-    from wrap3d.groundtruth.cotracker import load_cotracker, pseudo_label
+    from wrap3d.groundtruth.cotracker import load_cotracker, pseudo_label, tracks_sha256
 
     if not COTRACKER_VALIDATION.exists():
         raise SystemExit("run `build_landmarks.py cotracker --validate` first: pseudo-labels carry its error")
     v = json.loads(COTRACKER_VALIDATION.read_text())
-    error = {k: v[k] for k in ("median_px", "p95_px", "n_points", "n_obs", "protocol", "model",
-                               "anchored_window_check")}
+    error = {k: v[k] for k in ("median_px", "p95_px", "n_points", "n_obs", "n_dropped", "window",
+                               "overlap", "protocol", "model", "single_call", "anchored_window_20",
+                               "coverage")}
     clip, source = _load_any(clip_id)
     ls = pseudo_label(load_cotracker(), clip, source, n=30, error=error)
     sheet_dir = COTRACKER_SHEETS / clip.id.replace("/", "__")
-    for old in sheet_dir.glob("sheet_*.png"):
+    for old in [*sheet_dir.glob("*.png"), *sheet_dir.glob("*.jpg")]:
         old.unlink()
     ts = list(range(0, clip.n_frames, SHEET_EVERY))
     if ts[-1] != clip.n_frames - 1:
         ts.append(clip.n_frames - 1)
-    sheets = [contact_sheet(clip, ls, sheet_dir / f"sheet_{i // SHEET_COLS:02d}.png", crop=48,
+    sheets = [contact_sheet(clip, ls, sheet_dir / f"sheet_{i // SHEET_COLS:02d}.jpg", crop=48,
                             frames=ts[i:i + SHEET_COLS]) for i in range(0, len(ts), SHEET_COLS)]
-    ls.notes += (f"; seeds in the '{source}' mask; contact sheets every {SHEET_EVERY} frames in "
-                 f"annotations/evidence/cotracker3/{sheet_dir.name}/")
-    if clip.id in COTRACKER_REVIEW:
-        ls.notes += "; REVIEW: " + COTRACKER_REVIEW[clip.id]
+    # Seam sheets: the last frame of each window and the first of the next, side by side.
+    seam_ts = [t for s in ls.pseudo_label_error_px["seams"]["per_seam_frames"] for t in (s - 1, s)]
+    sheets += [contact_sheet(clip, ls, sheet_dir / f"seams_{i // SHEET_COLS:02d}.jpg", crop=48,
+                             frames=seam_ts[i:i + SHEET_COLS]) for i in range(0, len(seam_ts), SHEET_COLS)]
+    ls.notes += (f"; seeds in the '{source}' mask; contact sheets every {SHEET_EVERY} frames (sheet_*) "
+                 f"and at each seam (seams_*: frames s-1, s) in annotations/evidence/cotracker3/{sheet_dir.name}/")
     path = save_landmarks(ls)
-    print(f"{clip.id}: {ls.notes}\n  -> {path}\n  sheets: {[str(p) for p in sheets]}")
+    print(f"{clip.id}: {ls.notes}\n  -> {path}\n  tracks sha256 {tracks_sha256(ls)}\n"
+          f"  sheets: {[p.name for p in sheets]}")
 
 
 def cotracker_review(clip_id: str) -> None:
-    """Append ``COTRACKER_REVIEW[clip_id]`` to the saved JSON's notes; tracks are untouched."""
+    """Append ``COTRACKER_REVIEW[clip_id]`` to the saved notes if its track hash still matches."""
+    from wrap3d.groundtruth.cotracker import tracks_sha256
     from wrap3d.groundtruth.schema import load_landmarks
 
     path = ANNOTATIONS_DIR / clip_id.replace("/", "__") / "cotracker3_pseudo.json"
     ls = load_landmarks(path)
+    digest = tracks_sha256(ls)
     if clip_id not in COTRACKER_REVIEW:
-        raise SystemExit(f"no COTRACKER_REVIEW entry for {clip_id}")
+        raise SystemExit(f"no COTRACKER_REVIEW entry for {clip_id}; tracks sha256 is {digest}")
+    want, text = COTRACKER_REVIEW[clip_id]
+    if want != digest:
+        raise SystemExit(f"{clip_id}: the review is for tracks {want[:12]}, but the saved tracks hash "
+                         f"{digest[:12]}; re-review the new contact sheets and update COTRACKER_REVIEW")
     if "; REVIEW: " not in ls.notes:
-        ls.notes += "; REVIEW: " + COTRACKER_REVIEW[clip_id]
+        ls.notes += f"; REVIEW (tracks sha256 {digest[:12]}): " + text
     print(f"{clip_id}: review notes -> {save_landmarks(ls)}")
 
 

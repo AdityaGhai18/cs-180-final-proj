@@ -212,20 +212,27 @@ movi_e_5397 movi_e_5980 movi_e_7097 movi_e_7550 movi_e_9862`.
 Labelling tool only, never a component of a method (`wrap3d.groundtruth.cotracker`,
 `cotracker3_offline` at commit `82e02e80`, MPS, float32, frames resized to the model's 384x512).
 
+- **Long clips.** One call over the 1047-frame mug thrashes memory. Chaining calls (re-querying at
+  the previous estimate) drifts: 60-frame links kept 0 of 25 mug seeds in the 2 px round trip,
+  240-frame links 1 of 25 (about 3.2 px). Long clips therefore run *anchored* windows (the seed
+  frame plus the next 59 frames, queried at the seeds) that overlap by 8 frames. Two windows are
+  independent matches, so where they disagree by more than 2 px on overlap frames visible in both,
+  both windows' frames are dropped for that track; a window with no checkable seam is dropped too.
 - **Validation** (`python scripts/build_landmarks.py cotracker --validate`,
-  `annotations/cotracker3_validation.json`): on-target TAP-Vid tracks of the five DAVIS clips
-  (55 points, 2,389 visible observations), each queried at its first visible frame: median
-  3.40 px, p95 21.6 px at 854x480 (dance-twirl worst, median 6.1 px). The same with anchored
-  windows of 20 frames: median 3.60 px, p95 64.4 px.
-- **Long clips.** One call over the 1047-frame mug thrashes memory, and chaining 60-frame windows
-  drifts about 0.7 px per link (round trip kept 0 of 25 seeds), so long clips run *anchored*
-  windows: the seed frame followed by the next 59 frames, always queried at the seeds.
+  `annotations/cotracker3_validation.json`), on-target TAP-Vid tracks of the five DAVIS clips
+  queried at their first visible frame. Headline, same windowing as the labels: median 2.13 px,
+  p95 24.9 px over the 877 observations that survive the seam drops (1,512 dropped). Single call:
+  median 3.40, p95 21.6 px (2,389 obs). DAVIS clips are at most 90 frames, so no validation covers
+  an anchor gap longer than 89 frames; the mug's reach 1046.
 - **Mug III** (`--clip tmt/dl_mugIII_s1`, `annotations/tmt__dl_mugIII_s1/cotracker3_pseudo.json`,
-  strength `pseudo`): 30 `goodFeaturesToTrack` seeds requested in the `edgetam_cached` mask eroded
-  by 5 px; 25 found, all 25 return within 2 px (median 0.67 px). Contact sheets are in
-  `annotations/evidence/cotracker3/`; the review flags (visibility flicker at window starts,
-  rim and handle-side tracks) are in the JSON `notes` (`--review` appends them; tracks are not edited).
-- **Hand labels**: `python scripts/click_landmarks.py <clip> --annotator <name> [--prefill <json>]`.
+  strength `pseudo`): 25 seeds in the `edgetam_cached` mask, all within the 2 px round trip. The seam
+  checks keep frames ~0-350 and ~770-1046 for most tracks; mid-clip only the rim tracks remain,
+  and the review notes call that stretch unlabelled. Visible step at seams: median 0.47, p95 1.43,
+  max 2.17 px (within windows 0.10 / 0.24 px). Contact sheets (JPEG) are in
+  `annotations/evidence/cotracker3/`; `--review` appends the review notes only while the saved
+  tracks match the reviewed hash.
+- **Hand labels**: `python scripts/click_landmarks.py <clip> --annotator <name> [--prefill <json>]`;
+  a prefill is shown as guidance only, and a save holds just the entries clicked in that session.
 
 ## Running
 
