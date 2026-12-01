@@ -194,9 +194,12 @@ def report(args) -> None:
            "missing (no `run_dir`). Slip and jumps are in texture tiles; `jumps` counts per 100 "
            "frames. Replay is wrapping only, on cached masks, median of 3 repeats.\n"]
     for metric, title in (("slip.median", "median slip (tiles)"),
+                          ("slip.p95", "p95 slip (tiles)"),
+                          ("slip.missing_frac", "fraction of visible landmark observations without valid UVs"),
                           ("coverage.mean", "mean valid coverage"),
                           ("distortion.logdet_median", "median |log area stretch|"),
-                          ("replay.fps", "replay fps")):
+                          ("replay.fps", "replay fps"),
+                          ("replay.latency_p95_ms", "replay p95 latency (ms)")):
         out.append(f"## Summary: {title}, median over evaluation clips\n\n"
                    "Headline mask source per clip (first listed), matrix landmark set; "
                    "n = clips with a value.\n\n" + _summary(rows, metric))

@@ -129,6 +129,7 @@ def _median(x: np.ndarray) -> float:
 class PnPMethod:
     name = "pnp"
     needs_K = True
+    device = "cpu"
 
     def __init__(self, depth_source: DepthSource = "depthpro", n_features=(100, 300),
                  holdout: float = 0.2, seed: int = 0, tracker: LKTracker | None = None,

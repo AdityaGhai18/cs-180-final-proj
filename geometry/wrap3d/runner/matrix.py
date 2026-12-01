@@ -111,7 +111,25 @@ def _exp1() -> list[ClipSpec]:
     return specs
 
 
-EVAL_MATRIX: dict[str, list[ClipSpec]] = {"exp1": _exp1()}
+def _exp2() -> list[ClipSpec]:
+    """Geometry/mapping evaluation clips; DAVIS entries provide novel-view panels only."""
+    specs = _synthetic([f"{s}_{t}" for s in ("plane", "cylinder", "asymmetric")
+                        for t in ("translate", "turntable", "turn_return")] + ["plane_tilt"])
+    specs += [ClipSpec("ycbv", {"scene": p["scene"], "obj": p["obj"],
+                                 "frame_range": p["frame_range"]},
+                       ["gt"], "ycbv_render", False) for p in YCBV_SELECTION]
+    # Use ground-truth masks for the panels. The clip loader still needs TAP-Vid landmarks,
+    # even though Experiment 2 does not score them, so that the shared ClipSpec loader works.
+    for name in ("car-roundabout", "car-shadow", "bmx-trees"):
+        specs += [ClipSpec("davis", {"name": name, "instance_id": instance_id},
+                           ["gt"], "tapvid", name == "car-shadow")
+                  for instance_id, _prompt in DAVIS_TARGETS[name]]
+    return specs
+
+
+_EXP1_SPECS = _exp1()
+# Every row in the first evaluation batch is shared by Exp 1 and Exp 3.
+EVAL_MATRIX: dict[str, list[ClipSpec]] = {"exp1": _EXP1_SPECS, "exp2": _exp2(), "exp3": list(_EXP1_SPECS)}
 
 
 def load_spec(spec: ClipSpec) -> tuple[Clip, list[str]]:

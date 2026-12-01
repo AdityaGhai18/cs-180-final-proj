@@ -37,11 +37,13 @@ def _load(path: Path):
 
 
 def collect_runs(exp: str, root: Path = RUNS_DIR,
-                 expected: list[tuple[str, str, str]] | None = None) -> list[dict]:
+                 expected: list[tuple[str, str, str]] | None = None,
+                 *, replay_repeats: int | None = None) -> list[dict]:
     """Latest complete run per (clip, method, label), replay metrics merged as ``replay.*``.
 
     ``expected`` (clip, method, label) keys with no run get a stub row (``run_dir`` ""),
     so "not run yet" shows as empty cells instead of a missing row.
+    When ``replay_repeats`` is set, replay runs must declare and store that many repeats.
     """
     base = Path(root) / exp
     offline: dict[tuple, tuple[str, dict]] = {}
@@ -56,14 +58,20 @@ def collect_runs(exp: str, root: Path = RUNS_DIR,
             key = (clip, method, (run.get("config") or {}).get("label") or "")
             row = {"clip": clip, "method": method, "label": key[2],
                    "landmark_strength": run.get("landmark_strength"),
-                   "controls": "control" if run.get("controls_used") else "",
+                   "controls": "control" if run.get("control") or run.get("controls_used") else "",
                    "run_dir": str(run_dir), **_flatten(metrics, "")}
             if key not in offline or run_dir.name > offline[key][0]:
                 offline[key] = (run_dir.name, row)
         elif replay is not None:
+            if replay_repeats is not None:
+                records = replay.get("per_repeat")
+                if (replay.get("repeats") != replay_repeats or not isinstance(records, list)
+                        or len(records) != replay_repeats or not all(isinstance(r, dict) for r in records)):
+                    continue
             key = (clip, method, (replay.get("config") or {}).get("label") or "")
             if key not in replays or run_dir.name > replays[key][0]:
-                replays[key] = (run_dir.name, {"controls": "control" if replay.get("controls_used") else "",
+                control = replay.get("control") or replay.get("controls_used")
+                replays[key] = (run_dir.name, {"controls": "control" if control else "",
                                                "run_dir": str(run_dir),
                                                **_flatten({k: v for k, v in replay.items()
                                                            if k not in ("per_repeat", "config", "controls_used")},
@@ -80,6 +88,7 @@ def collect_runs(exp: str, root: Path = RUNS_DIR,
         if key in replays:
             row.update({k: v for k, v in replays[key][1].items() if k.startswith("replay.")})
             row["controls"] = row["controls"] or replays[key][1]["controls"]
+            row["landmark_strength"] = row["landmark_strength"] or row.get("replay.landmark_strength")
         rows.append(row)
     return rows
 

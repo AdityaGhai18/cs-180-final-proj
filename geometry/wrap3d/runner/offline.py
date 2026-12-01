@@ -70,6 +70,7 @@ class RunConfig:
     intrinsics_mode: str = "dataset"
     focal_perturb: float | None = None
     depth_source: str | None = None
+    mask_control: bool = False
 
     def to_log(self) -> dict:
         """All fields; ``controls`` is logged as its sorted keys only."""
@@ -258,7 +259,7 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
         "landmark_source": cfg.landmark_source,
         "landmark_strength": landmarks.strength if landmarks is not None else None,
         "controls_used": sorted(cfg.controls),
-        "control": bool(cfg.controls),
+        "control": bool(cfg.controls) or cfg.mask_control,
         "seed": cfg.seed,
         "placement": placement,
         "depth_model": depth.model_id if depth is not None else None,
@@ -356,6 +357,7 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
                 render_ms.append(r_ms)
                 composite_ms.append(c_ms)
                 rows.write({"t": t, "coverage": cov, "coverage_gt": cov_gt, "lost": bool(out.lost),
+                            "landmark_slip_median": frame_slip,
                             "update_ms": u_ms, "render_ms": r_ms, "composite_ms": c_ms,
                             "diagnostics": out.diagnostics})
     finally:

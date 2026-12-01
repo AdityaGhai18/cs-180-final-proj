@@ -24,7 +24,7 @@ import numpy as np
 
 from ..data.clip import Clip
 from ..methods.base import WrapMethod
-from .offline import RunConfig, build_init
+from .offline import RunConfig, build_init, resolve_K
 from .runlog import RUNS_DIR, git_info, make_run_dir, package_versions, write_json
 
 FPS = 30.0
@@ -117,6 +117,8 @@ def run_replay(clip: Clip, method: WrapMethod, cfg: RunConfig, repeats: int = 3,
     clip.validate()
     if cfg.mask_source not in clip.masks:
         raise ValueError(f"{clip.id}: no mask source {cfg.mask_source!r}; have {sorted(clip.masks)}")
+    K = resolve_K(clip, cfg, method.needs_K)
+    landmarks = clip.landmarks.get(cfg.landmark_source)
     per_repeat = [_one_repeat(clip, method, cfg) for _ in range(repeats)]
     med = {k: float(statistics.median(r[k] for r in per_repeat))
            for k in ("fps", "latency_p50_ms", "latency_p95_ms", "startup_ms")}
@@ -129,6 +131,10 @@ def run_replay(clip: Clip, method: WrapMethod, cfg: RunConfig, repeats: int = 3,
         "resolution": [w, h],
         "precision": _agreed(per_repeat, "precision"),
         "device": _agreed(per_repeat, "device"),
-        "config": cfg.to_log(), "controls_used": sorted(cfg.controls), "control": bool(cfg.controls),
+        "K": K, "K_source": K.source if K is not None else None, "seed": cfg.seed,
+        "mask_source": cfg.mask_source, "landmark_source": cfg.landmark_source,
+        "landmark_strength": landmarks.strength if landmarks is not None else None,
+        "config": cfg.to_log(), "controls_used": sorted(cfg.controls),
+        "control": bool(cfg.controls) or cfg.mask_control,
         **git_info(), "versions": package_versions()})
     return run_dir
