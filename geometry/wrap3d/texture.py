@@ -62,6 +62,14 @@ def lookup(texture: np.ndarray, uv: np.ndarray) -> np.ndarray:
     return out
 
 
+def triplanar_placement(points: np.ndarray, repeats: int = 4) -> tuple[np.ndarray, float]:
+    """Return the point centroid and the bounding-box diagonal divided by repeats."""
+    points = np.asarray(points, float).reshape(-1, 3)
+    if len(points) == 0:
+        return np.full(3, np.nan), float("nan")
+    return points.mean(axis=0), float(np.linalg.norm(np.ptp(points, axis=0))) / repeats
+
+
 def triplanar(texture: np.ndarray, q: np.ndarray, normals: np.ndarray, k: int = 4) -> np.ndarray:
     """Blend three planar projections with weights proportional to |n|^k."""
     q = np.asarray(q, np.float64)

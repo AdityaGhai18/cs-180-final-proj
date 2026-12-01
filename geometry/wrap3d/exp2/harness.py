@@ -56,7 +56,7 @@ from ..render import Open3DRaycastRenderer, RenderOutput
 from ..runner.runlog import git_info, make_run_dir, package_versions, write_json
 from ..synthetic.materials import load_replacement
 from ..synthetic.trajectories import rot_y
-from ..texture import Placement, lookup, numbered_grid, shade, triplanar
+from ..texture import Placement, lookup, numbered_grid, shade, triplanar, triplanar_placement
 
 log = logging.getLogger("wrap3d.exp2")
 
@@ -268,14 +268,6 @@ def build_geometry(option: str, clip, K: Intrinsics, *, mask_source: str = "gt",
 
 # --- evaluation ------------------------------------------------------------------------
 
-def _triplanar_frame(points: np.ndarray, repeats: int) -> tuple[np.ndarray, float]:
-    """Triplanar origin (centroid of ``points``) and ``λ = L / repeats``, ``L`` = bbox diagonal."""
-    P = np.asarray(points, float).reshape(-1, 3)
-    if len(P) == 0:
-        return np.full(3, np.nan), float("nan")
-    return P.mean(axis=0), float(np.linalg.norm(np.ptp(P, axis=0))) / repeats
-
-
 def _frame0_visible_uv(K: Intrinsics, placement: Placement, P: np.ndarray, valid: np.ndarray,
                        r0: RenderOutput, mask0: np.ndarray):
     """Projection-mapping uv (float32) and the validity after the frame-0 visibility rule."""
@@ -302,7 +294,7 @@ def _true_triplanar(clip, k: int, renderer) -> tuple[np.ndarray, np.ndarray, np.
     obj = true_object_mesh(clip)
     T0, Tk = true_pose(clip, 0), true_pose(clip, k)
     gt0, gtk = dense.frame(0), dense.frame(k)
-    o, lam = _triplanar_frame(transform(T0, gt0.obj_xyz[gt0.visible]), dense.placement.repeats)
+    o, lam = triplanar_placement(transform(T0, gt0.obj_xyz[gt0.visible]), dense.placement.repeats)
     rt = renderer.render(obj, Tk, clip.K)  # exactly as the dense ground truth was rendered
     defined = gtk.visible & rt.hit & np.isfinite(rt.normal_obj).all(-1)
     q = np.where(defined[..., None], (transform(T0, rt.obj_xyz) - o) / lam, np.nan)
@@ -362,7 +354,7 @@ def evaluate_view(mesh: Mesh, clip, K: Intrinsics, k: int, mapping: str, scale_a
         true = gtk.uv_ref
         true_def = vis_k & np.isfinite(true).all(-1)
     else:
-        o, lam = _triplanar_frame(r0.obj_xyz[r0.hit & mask0], placement.repeats)
+        o, lam = triplanar_placement(r0.obj_xyz[r0.hit & mask0], placement.repeats)
         valid = valid & np.isfinite(rk.normal_obj).all(-1)
         coord = np.where(valid[..., None], (P - o) / lam, np.nan)
         normals = rk.normal_obj
@@ -652,7 +644,7 @@ def novel_view_panels(clip, options, angles=NOVEL_ANGLES, out_dir=None, *, K=Non
             continue
         r0 = _render(renderer, mesh, np.eye(4), K)
         cloud = r0.obj_xyz[r0.hit & mask0]
-        o, lam = _triplanar_frame(cloud, placement.repeats)
+        o, lam = triplanar_placement(cloud, placement.repeats)
         centroid = o if len(cloud) else mesh.vertices.mean(axis=0)
         info.update(centroid=centroid, tile_m=lam)
         logs[option] = info

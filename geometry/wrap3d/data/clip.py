@@ -27,7 +27,7 @@ class Clip:
     frames: Sequence[np.ndarray]              # lazy, original RGB
     timestamps: np.ndarray
     K: Intrinsics | None
-    masks: dict[str, Sequence[np.ndarray]] = field(default_factory=dict)
+    masks: dict[str, Sequence[np.ndarray | None]] = field(default_factory=dict)
     landmarks: dict[str, LandmarkSet] = field(default_factory=dict)
     dense_gt: DenseGT | None = None
     meta: dict = field(default_factory=dict)  # must include scene_type: "indoor" | "outdoor"
@@ -59,7 +59,10 @@ class Clip:
             if len(ms) != n:
                 raise ValueError(f"{self.id}: mask '{name}' has {len(ms)} entries for {n} frames")
             for t in range(n):
-                mh, mw = np.shape(ms[t])[:2]
+                mask = ms[t]
+                if mask is None:
+                    continue
+                mh, mw = np.shape(mask)[:2]
                 if (mh, mw) != ref:
                     raise ValueError(f"{self.id}: mask '{name}' frame {t} is {mw}x{mh} (WxH) "
                                      f"but frames are {ref[1]}x{ref[0]}")

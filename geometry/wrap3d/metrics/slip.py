@@ -9,9 +9,10 @@ from ..groundtruth.schema import LandmarkSet
 
 
 def sample_uv(uv: np.ndarray, pts: np.ndarray) -> np.ndarray:
-    """Bilinearly sample ``uv`` (H,W,2) at ``pts`` (N,2) given as (x, y); integers are pixel centres.
+    """Bilinearly sample an (H,W,k) coordinate map at ``pts`` (N,2) given as (x, y).
 
-    Returns (N,2); NaN if the point is outside [0,W-1]x[0,H-1] or any of the 4 neighbours is NaN.
+    Integers are pixel centres. Returns (N,k), with NaN samples for coordinates
+    outside the frame or with any of the four neighbours NaN.
     """
     uv = np.asarray(uv, np.float64)
     pts = np.asarray(pts, np.float64).reshape(-1, 2)
@@ -45,7 +46,7 @@ class SlipResult:
 def slip_from_samples(samples: dict[int, np.ndarray], landmarks: LandmarkSet) -> SlipResult:
     """Surface-marker slip in texture-tile units.
 
-    ``samples[t]`` is (N,2): row i is the method's texture coordinate at landmark
+    ``samples[t]`` is (N,k): row i is the method's texture coordinate at landmark
     ``landmarks.landmarks[i]``'s annotated position in frame t (NaN where not sampled).
     c_j is the sample at the landmark's first_frame. Only ``visible`` observations at
     frames > first_frame are scored; occluded / out_of_frame ones are skipped. A visible
@@ -56,14 +57,14 @@ def slip_from_samples(samples: dict[int, np.ndarray], landmarks: LandmarkSet) ->
     per_obs: list[dict] = []
     n_missing = 0
     for i, lm in enumerate(landmarks.landmarks):
-        c = np.full(2, np.nan)
-        if lm.first_frame in samples:
-            c = np.asarray(samples[lm.first_frame][i], float)
+        first = samples.get(lm.first_frame)
+        c = np.asarray(first[i], float) if first is not None else None
         for t in sorted(lm.track):
             if t <= lm.first_frame or lm.track[t][2] != "visible":
                 continue
-            s = np.asarray(samples[t][i], float) if t in samples else np.full(2, np.nan)
-            if np.isnan(c).any() or np.isnan(s).any():
+            current = samples.get(t)
+            s = np.asarray(current[i], float) if current is not None else None
+            if c is None or s is None or np.isnan(c).any() or np.isnan(s).any():
                 n_missing += 1
                 per_obs.append({"landmark_id": lm.id, "t": t, "err": None, "missing": True})
             else:

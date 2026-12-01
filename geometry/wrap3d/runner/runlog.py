@@ -61,10 +61,11 @@ def package_versions() -> dict:
     }
 
 
-def jsonable(obj, where: str = "value"):
+def jsonable(obj, where: str = "value", *, max_array_size: int | None = None):
     """Convert to JSON-safe types: numpy scalars/arrays to Python, NaN/inf to ``None``.
 
     Raises TypeError naming ``where`` for anything else (no silent ``repr``).
+    With a size limit, reject arrays before expanding them into Python lists.
     """
     if obj is None or isinstance(obj, (bool, str)):
         return obj
@@ -76,15 +77,21 @@ def jsonable(obj, where: str = "value"):
         f = float(obj)
         return f if math.isfinite(f) else None
     if isinstance(obj, np.ndarray):
-        return jsonable(obj.tolist(), where)
+        if max_array_size is not None and obj.size > max_array_size:
+            raise ValueError(f"{where}: ndarray has {obj.size} elements (limit {max_array_size}); "
+                             "store large per-frame arrays in WrapOutput.aux")
+        return jsonable(obj.tolist(), where, max_array_size=max_array_size)
     if isinstance(obj, Path):
         return str(obj)
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        return jsonable({f.name: getattr(obj, f.name) for f in dataclasses.fields(obj)}, where)
+        return jsonable({f.name: getattr(obj, f.name) for f in dataclasses.fields(obj)}, where,
+                        max_array_size=max_array_size)
     if isinstance(obj, dict):
-        return {str(k): jsonable(v, f"{where}[{k!r}]") for k, v in obj.items()}
+        return {str(k): jsonable(v, f"{where}[{k!r}]", max_array_size=max_array_size)
+                for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
-        return [jsonable(v, f"{where}[{i}]") for i, v in enumerate(obj)]
+        return [jsonable(v, f"{where}[{i}]", max_array_size=max_array_size)
+                for i, v in enumerate(obj)]
     raise TypeError(f"{where}: cannot log object of type {type(obj).__name__} as JSON")
 
 
@@ -99,8 +106,9 @@ class JsonlWriter:
     def __init__(self, path: Path):
         self._f = open(path, "w")
 
-    def write(self, row: dict) -> None:
-        self._f.write(json.dumps(jsonable(row, "per_frame row"), allow_nan=False) + "\n")
+    def write(self, row: dict, *, max_array_size: int | None = None) -> None:
+        data = jsonable(row, "per_frame row", max_array_size=max_array_size)
+        self._f.write(json.dumps(data, allow_nan=False) + "\n")
         self._f.flush()
 
     def close(self) -> None:

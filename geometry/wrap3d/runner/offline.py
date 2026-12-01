@@ -3,18 +3,19 @@
 Every method goes through the same placement, texture lookup, shading and metric
 suite. Per frame, the runner calls ``update``, checks the output with
 ``validate_output``, shades and composites it, and computes that frame's metrics
-as it goes (uv maps are never all held in memory; landmark samples are).
+as it goes (coordinate maps are never all held in memory; landmark samples are).
 
 Scoring rules decided here (plan, Metric definitions):
 
-- Metrics read ``uv`` only where ``valid`` (NaN elsewhere).
+- Metrics read texture coordinates only where ``valid`` (NaN elsewhere).
+- Object-space tile size and origin are fixed by the frame-0 output.
 - Coverage of a ``lost`` frame is 0: coverage is given an all-false ``valid``.
-  Other metrics still read whatever valid uv a lost frame returns.
+  Other metrics still read whatever valid coordinates a lost frame returns.
 - An empty mask, or an empty ``valid``, skips shading and compositing: the
   output frame is the original frame and ``render_ms``/``composite_ms`` are null.
 - Landmarks are sampled only where their state is ``visible``.
-- Texture jumps use the per-frame median ``|uv - uv_ref|`` (dense GT), else the
-  per-frame median landmark slip.
+- Texture jumps use the per-frame median coordinate error in tile units
+  (dense GT), else the per-frame median landmark slip.
 - Pose errors exclude frame 0 (the reference, error 0 by construction). The
   translation scale ``s`` is ``depth_scale`` of GT depth over the method's depth
   (``Z`` of ``pose @ obj_xyz``) on frame 0's valid mask pixels. With no method
@@ -25,7 +26,7 @@ Scoring rules decided here (plan, Metric definitions):
 - Videos: ``grid.mp4`` (numbered-grid diagnostic) and ``material.mp4``
   (``cfg.texture`` presentation).
 - ``failures/`` holds the diagnostic composites of the 5 frames with the highest
-  per-frame median slip (dense uv error when there are no landmarks).
+  per-frame median slip (dense coordinate error when there are no landmarks).
 """
 from __future__ import annotations
 
@@ -45,17 +46,18 @@ from ..data.masks import EDGETAM_SOURCE, load_mask_meta
 from ..depth import DepthResult, cached_depth, resolve_depth_model
 from ..groundtruth.schema import LandmarkSet
 from ..intrinsics import resolve_intrinsics
-from ..methods.base import InitData, WrapMethod, validate_output
+from ..methods.base import InitData, WrapMethod, coord_map, validate_output
 from ..metrics import (changed_outside, coverage_frame, coverage_summary, depth_scale,
                        distortion_frame, distortion_summary, image_slip_frame, jump_count,
                        pose_errors, sample_uv, slip_from_samples)
-from ..texture import Placement, checkerboard, composite, lookup, numbered_grid, shade
+from ..texture import Placement, checkerboard, composite, lookup, numbered_grid, shade, triplanar
 from .runlog import RUNS_DIR, JsonlWriter, git_info, make_run_dir, package_versions, write_json
 from .video import VideoWriter, hatch, save_png
 
 ORANGE_PEEL_PNG = Path(__file__).parents[3] / "data" / "textures" / "procedural_orange_peel.png"
 INTRINSICS_MODES = ("dataset", "estimated", "guess")
 N_FAILURES = 5
+MAX_DIAGNOSTIC_ARRAY_SIZE = 64
 
 
 @dataclass
@@ -121,19 +123,37 @@ def resolve_depth(clip: Clip, cfg: RunConfig) -> DepthResult | None:
 
 def build_init(clip: Clip, method: WrapMethod, cfg: RunConfig) -> InitData:
     """Frame-0 ``InitData`` for ``method``; shared by the offline and replay runners."""
-    masks = clip.masks[cfg.mask_source]
-    mask0 = np.asarray(masks[0], bool)
+    mask0 = clip.masks[cfg.mask_source][0]
+    if mask0 is None:
+        raise ValueError(f"{clip.id}: frame 0 needs a mask for initialization")
+    mask0 = np.asarray(mask0, bool)
+    timestamps = np.asarray(clip.timestamps, float)
+    if timestamps.shape != (clip.n_frames,) or not np.isfinite(timestamps).all():
+        raise ValueError(f"{clip.id}: expected one finite source timestamp per frame")
+    frame_indices = {timestamp: index for index, timestamp in enumerate(timestamps.tolist())}
+    if len(frame_indices) != clip.n_frames:
+        raise ValueError(f"{clip.id}: duplicate source timestamps are ambiguous")
     dense = clip.dense_gt
     placement = dense.placement if dense is not None else Placement.from_mask(mask0)
-    return InitData(frame=clip.frame(0), mask=mask0, timestamp=float(clip.timestamps[0]),
+    return InitData(frame=clip.frame(0), mask=mask0, timestamp=float(timestamps[0]),
                     K=resolve_K(clip, cfg, method.needs_K), placement=placement,
-                    controls=dict(cfg.controls), depth=resolve_depth(clip, cfg))
+                    controls=dict(cfg.controls), depth=resolve_depth(clip, cfg),
+                    clip_id=clip.id, _frame_indices=frame_indices)
+
+
+def update_mask(mask: np.ndarray | None, method: WrapMethod, index: int) -> np.ndarray | None:
+    """Normalize a supplied mask and require an explicit opt-in for missing masks."""
+    if mask is not None:
+        return np.asarray(mask, bool)
+    if not getattr(method, "supports_maskless", False):
+        raise ValueError(f"{method.name}: missing mask at frame {index}, requires supports_maskless")
+    return None
 
 
 # --- shared texture stage ---------------------------------------------------------
 
-def shade_and_composite(texture, frame, mask, uv, valid):
-    """Shade ``lookup(texture, uv)`` by the frame and composite into ``valid``.
+def shade_and_composite(texture, frame, mask, coord, valid, normals=None):
+    """Sample the texture, shade it by the frame and composite into ``valid``.
 
     Returns ``(image, render_ms, composite_ms)``; with an empty mask or empty
     ``valid`` the image is the original frame and both times are ``None``.
@@ -141,16 +161,17 @@ def shade_and_composite(texture, frame, mask, uv, valid):
     if not mask.any() or not valid.any():
         return frame.copy(), None, None
     t0 = time.perf_counter()
-    shaded = shade(lookup(texture, uv), frame, mask)
+    layer = lookup(texture, coord) if normals is None else triplanar(texture, coord, normals)
+    shaded = shade(layer, frame, mask)
     t1 = time.perf_counter()
     out = composite(frame, shaded, valid)
     t2 = time.perf_counter()
     return out, (t1 - t0) * 1e3, (t2 - t1) * 1e3
 
 
-def diagnostic_frame(grid, frame, mask, uv, valid):
+def diagnostic_frame(grid, frame, mask, coord, valid, normals=None):
     """Numbered grid composited into ``valid``; invalid in-mask pixels hatched."""
-    out, _, _ = shade_and_composite(grid, frame, mask, uv, valid)
+    out, _, _ = shade_and_composite(grid, frame, mask, coord, valid, normals)
     return hatch(out, mask & ~valid)
 
 
@@ -159,14 +180,14 @@ def diagnostic_frame(grid, frame, mask, uv, valid):
 class LandmarkScorer:
     """Collects ``sample_uv`` samples and per-frame slip (and image slip) as frames arrive."""
 
-    def __init__(self, landmarks: LandmarkSet, with_image_slip: bool):
+    def __init__(self, landmarks: LandmarkSet, with_image_slip: bool, coord_dims: int = 2):
         self.landmarks = landmarks
         n = len(landmarks.landmarks)
         self.samples: dict[int, np.ndarray] = {}
-        self.c = np.full((n, 2), np.nan)
+        self.c = np.full((n, coord_dims), np.nan)
         self.image_slip: list[float] | None = [] if with_image_slip else None
 
-    def observe(self, t: int, uv: np.ndarray) -> float:
+    def observe(self, t: int, coords: np.ndarray) -> float:
         """Record frame t's samples; return its median slip (NaN if nothing scored)."""
         lms = self.landmarks.landmarks
         pts = np.full((len(lms), 2), np.nan)
@@ -174,7 +195,7 @@ class LandmarkScorer:
             entry = lm.track.get(t)
             if entry is not None and entry[2] == "visible":
                 pts[i] = entry[:2]
-        s = sample_uv(uv, pts)
+        s = sample_uv(coords, pts)
         self.samples[t] = s
         for i, lm in enumerate(lms):
             if lm.first_frame == t:
@@ -183,7 +204,7 @@ class LandmarkScorer:
         if not scored:
             return float("nan")
         if self.image_slip is not None:
-            px = image_slip_frame(uv, self.c[scored], pts[scored])
+            px = image_slip_frame(coords, self.c[scored], pts[scored])
             self.image_slip.extend(px[np.isfinite(px)].tolist())
         err = np.linalg.norm(s[scored] - self.c[scored], axis=1)
         err = err[np.isfinite(err)]
@@ -290,7 +311,9 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
     method.initialize(init)
     startup_ms = (time.perf_counter() - t0) * 1e3
 
-    scorer = LandmarkScorer(landmarks, with_image_slip=dense is not None) if landmarks else None
+    scorer = None
+    coord_kind = None
+    tile_world0 = tile_origin0 = None
     covs, cov_gts, losts, update_ms, render_ms, composite_ms = [], [], [], [], [], []
     distortion_frames, n_excluded = [], 0
     jump_series: list[float] = []
@@ -308,38 +331,80 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
         with JsonlWriter(run_dir / "per_frame.jsonl") as rows:
             for t in range(clip.n_frames):
                 frame = clip.frame(t)
-                mask = np.asarray(masks[t], bool)
+                mask = update_mask(masks[t], method, t)
                 u0 = time.perf_counter()
                 out = method.update(frame, mask, float(clip.timestamps[t]))
                 u_ms = (time.perf_counter() - u0) * 1e3
-                validate_output(out, mask)
+                validate_output(out, mask, frame_shape=frame.shape[:2])
+                if t == 0:
+                    coord_kind = out.coord_kind
+                    uv_dense = coord_kind == "uv" and dense is not None
+                    run["coord_kind"] = coord_kind
+                    run["metrics_enabled"] = {
+                        "distortion": uv_dense,
+                        "image_slip_px": uv_dense and landmarks is not None,
+                    }
+                    if landmarks is not None:
+                        scorer = LandmarkScorer(landmarks, with_image_slip=uv_dense,
+                                                coord_dims=2 if coord_kind == "uv" else 3)
+                elif out.coord_kind != coord_kind:
+                    raise ValueError(f"{method.name}: coord_kind changed from {coord_kind!r} "
+                                     f"to {out.coord_kind!r} at frame {t}")
+
+                if coord_kind == "obj":
+                    if t == 0:
+                        tile_world0 = out.tile_world
+                        tile_origin0 = np.array(out.tile_origin, copy=True)
+                    elif out.tile_world != tile_world0:
+                        raise ValueError(f"{method.name}: tile_world changed from frame 0 "
+                                         f"({tile_world0}) to frame {t} ({out.tile_world})")
+                    elif not np.array_equal(out.tile_origin, tile_origin0):
+                        raise ValueError(f"{method.name}: tile_origin changed from frame 0 "
+                                         f"({tile_origin0}) to frame {t} ({out.tile_origin})")
+
                 valid = np.asarray(out.valid, bool)
-                uv = np.where(valid[..., None], out.uv, np.float32(np.nan)).astype(np.float32)
+                if mask is None:
+                    mask = valid if out.silhouette is None else np.asarray(out.silhouette, bool)
+                coords = np.where(valid[..., None], coord_map(out), np.nan)
+                normals = None
+                if coord_kind == "obj":
+                    render_coord = np.where(valid[..., None],
+                                            (out.obj_xyz - tile_origin0) / tile_world0,
+                                            np.nan)
+                    normals = np.where(valid[..., None], out.normals_obj, 0.0)
+                else:
+                    coords = coords.astype(np.float32, copy=False)
+                    render_coord = coords
                 if "device" in out.diagnostics:
                     device_seen = out.diagnostics["device"]
 
-                pres, r_ms, c_ms = shade_and_composite(texture, frame, mask, uv, valid)
-                diag = diagnostic_frame(grid, frame, mask, uv, valid)
+                pres, r_ms, c_ms = shade_and_composite(texture, frame, mask, render_coord, valid,
+                                                       normals)
+                diag = diagnostic_frame(grid, frame, mask, render_coord, valid, normals)
                 changed_px += changed_outside(frame, pres, mask)
 
                 cov_valid = np.zeros_like(valid) if out.lost else valid
-                frame_slip = scorer.observe(t, uv) if scorer is not None else float("nan")
-                uv_err = float("nan")
+                frame_slip = scorer.observe(t, coords) if scorer is not None else float("nan")
+                dense_err = float("nan")
                 if dense is not None:
                     gt = dense.frame(t)
-                    gt_defined = np.asarray(gt.visible, bool) & np.isfinite(gt.uv_ref).all(-1)
-                    uv_gt = np.where(gt_defined[..., None], gt.uv_ref, np.nan)
-                    cov, cov_gt = coverage_frame(cov_valid, mask, gt_defined)
-                    d = distortion_frame(uv, uv_gt, mask)
-                    distortion_frames.append({"logdet": d["logdet"].astype(np.float32),
-                                              "aniso": d["aniso"].astype(np.float32)})
-                    n_excluded += d["n_excluded"]
-                    both = valid & mask & gt_defined
-                    if both.any():
-                        uv_err = float(np.median(np.linalg.norm(uv[both] - uv_gt[both], axis=1)))
-                    jump_series.append(uv_err)
                     T_gt.append(np.asarray(gt.T_cam_obj, float))
                     T_est.append(None if out.lost or out.pose is None else np.asarray(out.pose, float))
+                    gt_defined = np.asarray(gt.visible, bool)
+                    if coord_kind == "uv":
+                        gt_defined = gt_defined & np.isfinite(gt.uv_ref).all(-1)
+                        uv_gt = np.where(gt_defined[..., None], gt.uv_ref, np.nan)
+                        d = distortion_frame(coords, uv_gt, mask)
+                        distortion_frames.append({"logdet": d["logdet"].astype(np.float32),
+                                                  "aniso": d["aniso"].astype(np.float32)})
+                        n_excluded += d["n_excluded"]
+                    cov, cov_gt = coverage_frame(cov_valid, mask, gt_defined)
+                    both = valid & mask & gt_defined
+                    if both.any():
+                        ref = (uv_gt[both] if coord_kind == "uv"
+                               else transform(T_gt[0], gt.obj_xyz[both]) / tile_world0)
+                        dense_err = float(np.median(np.linalg.norm(coords[both] - ref, axis=1)))
+                    jump_series.append(dense_err)
                     if t == 0:
                         Z = _method_depth(out, mask)
                         if Z is not None:
@@ -354,7 +419,7 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
                     if scorer is not None:
                         jump_series.append(frame_slip)
 
-                score = frame_slip if scorer is not None else uv_err
+                score = frame_slip if scorer is not None else dense_err
                 if np.isfinite(score):
                     item = (score, t, diag)
                     if len(failures) < N_FAILURES:
@@ -374,7 +439,8 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
                 rows.write({"t": t, "coverage": cov, "coverage_gt": cov_gt, "lost": bool(out.lost),
                             "landmark_slip_median": frame_slip,
                             "update_ms": u_ms, "render_ms": r_ms, "composite_ms": c_ms,
-                            "diagnostics": out.diagnostics})
+                            "events": out.events, "diagnostics": out.diagnostics},
+                           max_array_size=MAX_DIAGNOSTIC_ARRAY_SIZE)
     finally:
         for v in (diag_video, pres_video):
             if v is not None:
@@ -386,7 +452,7 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
         save_png(failures_dir / name, img)
         failure_index.append({"t": t, "score": score, "file": name})
     write_json(failures_dir / "failures.json",
-               {"score": "median_slip_tiles" if scorer is not None else "median_uv_err_tiles",
+               {"score": "median_slip_tiles" if scorer is not None else f"median_{coord_kind}_err_tiles",
                 "frames": failure_index})
 
     metrics = {
@@ -408,7 +474,8 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
             metrics["image_slip_px"] = {"median": _pct(scorer.image_slip, 50),
                                         "p95": _pct(scorer.image_slip, 95)}
     if dense is not None:
-        metrics["distortion"] = {**distortion_summary(distortion_frames), "n_excluded": n_excluded}
+        if coord_kind == "uv":
+            metrics["distortion"] = {**distortion_summary(distortion_frames), "n_excluded": n_excluded}
         metrics["coverage_gt"] = coverage_summary([c for c in cov_gts if c is not None])
         if any(T is not None for T in T_est):
             e = pose_errors(T_est, T_gt, s, dense.diameter)

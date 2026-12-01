@@ -24,7 +24,7 @@ import numpy as np
 
 from ..data.clip import Clip
 from ..methods.base import WrapMethod
-from .offline import RunConfig, build_init, loggable_meta, resolve_depth, resolve_K
+from .offline import RunConfig, build_init, loggable_meta, resolve_depth, resolve_K, update_mask
 from .runlog import RUNS_DIR, git_info, make_run_dir, package_versions, write_json
 
 FPS = 30.0
@@ -81,7 +81,7 @@ def _one_repeat(clip: Clip, method: WrapMethod, cfg: RunConfig) -> dict:
 
     def update(k: int) -> float:
         nonlocal precision, device
-        frame, mask = clip.frame(k), np.asarray(masks[k], bool)
+        frame, mask = clip.frame(k), update_mask(masks[k], method, k)
         u0 = time.perf_counter()
         out = method.update(frame, mask, float(clip.timestamps[k]))
         dt = time.perf_counter() - u0
