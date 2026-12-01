@@ -32,6 +32,7 @@ from __future__ import annotations
 import heapq
 import random
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
@@ -204,6 +205,16 @@ def _method_depth(out, mask: np.ndarray) -> np.ndarray | None:
     return np.where(out.valid, Z, np.nan)
 
 
+def loggable_meta(meta: dict) -> dict:
+    """``clip.meta`` for run.json: lazy per-frame sequences (e.g. YCB-V's ``sensor_depth``)
+    are logged as a description, not their data; everything else is logged as is."""
+    def one(v):
+        if isinstance(v, Sequence) and not isinstance(v, (str, bytes, list, tuple)):
+            return f"<{type(v).__name__}: {len(v)} frames, not logged>"
+        return v
+    return {k: one(v) for k, v in meta.items()}
+
+
 # --- runner -----------------------------------------------------------------------
 
 def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path = RUNS_DIR) -> Path:
@@ -252,7 +263,7 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
         "placement": placement,
         "depth_model": depth.model_id if depth is not None else None,
         "depth": depth.meta() if depth is not None else None,
-        "clip_meta": clip.meta,
+        "clip_meta": loggable_meta(clip.meta),
     }
     write_json(run_dir / "run.json", run)
 

@@ -5,6 +5,19 @@ import cv2
 import numpy as np
 
 
+# LK window and pyramid levels: FROZEN for Experiments 1-3 (Task 24 Step 3, 2026-11-30).
+# Tuned on development clips only (seed-0 synthetic scenes, DAVIS car-shadow gt + edgetam_cached,
+# TMT dl_bookI_s1 edgetam_cached) with homography and mesh2d: grid win {11, 21, 31} x levels
+# {2, 3, 4}, 306 runs under runs/exp1_tune/ (labels "... / lk_levels=L / lk_win=W", run ids
+# 20261130-102302 to 20261130-104736; `python scripts/run_exp1.py --dev --lk-win W --lk-levels L`).
+# Rule: lowest slip (geometric-mean ratio to 21/3 over the 34 dev runs) among configs whose
+# mean coverage is within 0.01 of 21/3. Win 11 cut slip to 0.87x but lost 0.026 coverage
+# (mesh2d on car-shadow 0.50 -> 0.28); win 31 raised slip 1.23-1.29x; levels changed slip by
+# < 1.5%. So 21/3 stays. See results/exp1.md, "Tuning".
+LK_WIN = 21
+LK_LEVELS = 3
+
+
 class LKTracker:
     """Shi-Tomasi detection plus pyramidal LK tracking with a forward-backward check.
 
@@ -12,7 +25,7 @@ class LKTracker:
     """
 
     def __init__(self, max_corners: int = 300, quality: float = 0.01, min_distance: int = 8,
-                 erode_px: int = 5, fb_thresh: float = 1.0, win: int = 21, levels: int = 3):
+                 erode_px: int = 5, fb_thresh: float = 1.0, win: int = LK_WIN, levels: int = LK_LEVELS):
         self.max_corners = max_corners
         self.quality = quality
         self.min_distance = min_distance

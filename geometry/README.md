@@ -209,4 +209,33 @@ movi_e_5397 movi_e_5980 movi_e_7097 movi_e_7550 movi_e_9862`.
 
 ## Running
 
-Filled in by later tasks.
+Run everything from `geometry/` with the repo-root venv (`../.venv/bin/python`). Run directories
+go to `runs/<exp>/<clip>/<method>/<run_id>/` (gitignored); tables go to `results/`, which is
+committed only when asked.
+
+### Experiment 1 (2D tracking baselines)
+
+The clip list is `EVAL_MATRIX["exp1"]` in `wrap3d/runner/matrix.py`, transcribed from
+`evaluation_clips.md` §First evaluation batch (`tests/test_matrix.py` checks it against that
+table). Development clips: seed-0 synthetic scenes, DAVIS `car-shadow`, TMT `dl_bookI_s1`.
+
+```bash
+python scripts/run_exp1.py --dev                     # development clips, all 5 methods
+python scripts/run_exp1.py --all --skip-done         # every clip x method x mask source
+python scripts/run_exp1.py --replay --all            # replay timing, 3 repeats (run on an idle machine)
+python scripts/run_exp1.py --report                  # results/exp1_tables.md
+python scripts/run_exp1.py --dev --lk-win 15 --lk-levels 2   # LK tuning grid point -> runs/exp1_tune
+```
+
+- Methods: `bbox`, `homography`, `mesh2d`, `flow` (DIS), `flow_farneback`. `--methods`,
+  `--clips` (substring of the clip id) and `--masks` restrict a run.
+- Each run's label is `"<mask source> / <landmark source>"`. The mug runs twice, once scored
+  on its 4 corners and once on CoTracker3 pseudo-labels (skipped if that set is empty). The
+  corner quadrilateral mask (`quad_from_corners`) is a labelled control.
+- Missing data (a clip, a cached mask source or a landmark file) is skipped with a printed
+  reason and listed in `runs/exp1/skipped.json` and in the tables. A run that raises is logged
+  in `runs/exp1/manifest_*.json` and the matrix continues.
+- Videos (`grid.mp4`, `material.mp4`) are written only for one evaluation clip per dataset
+  (`VIDEO_CLIPS` in the script; `--videos all|none` overrides). Every run writes `failures/`.
+- The LK window and pyramid levels are frozen in `wrap3d/features.py` from the dev-only grid.
+  The write-up is `results/exp1.md`.

@@ -307,3 +307,22 @@ def test_device_logged_from_method(tiny_scene, tmp_path):
                           out_root=tmp_path)
     run, _, _ = _load(run_dir)
     assert run["device"] == "mps"
+
+
+def test_lazy_meta_sequence_logged_as_description(tiny_scene, tmp_path):
+    """A lazy per-frame sequence in clip.meta (YCB-V's sensor_depth) must not break run.json."""
+    from collections.abc import Sequence
+
+    class Lazy(Sequence):
+        def __len__(self):
+            return 12
+
+        def __getitem__(self, t):
+            raise AssertionError("run logging must not read per-frame data")
+
+    shared = tiny_scene("plane", "translate")
+    clip = dataclasses.replace(shared, meta={**shared.meta, "sensor_depth": Lazy()})
+    run_dir = run_offline(clip, OracleMethod(), _cfg(controls=_gt_controls(clip)), tmp_path)
+    run = json.loads((run_dir / "run.json").read_text())
+    assert run["status"] == "complete"
+    assert run["clip_meta"]["sensor_depth"] == "<Lazy: 12 frames, not logged>"
