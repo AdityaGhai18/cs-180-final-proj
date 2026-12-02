@@ -44,6 +44,14 @@ class FrozenMethod:
         return WrapOutput(uv=uv, valid=valid)
 
 
+class _ExportingOracle(OracleMethod):
+    name = "exporting_oracle"
+
+    def export_run_artifacts(self, run_dir):
+        (run_dir / "method_artifact.txt").write_text("post-run artifact")
+        return {"artifact": "method_artifact.txt"}
+
+
 def test_oracle_run_zero_slip(tiny_scene, tmp_path):
     clip = tiny_scene("cylinder", "turntable")
     run_dir = run_offline(clip, OracleMethod(), _cfg(controls=_gt_controls(clip)),
@@ -62,6 +70,15 @@ def test_oracle_run_zero_slip(tiny_scene, tmp_path):
     assert metrics["distortion"]["logdet_median"] < 1e-6
     assert metrics["pose"] is None  # the oracle returns no pose
     assert (run_dir / "failures").is_dir()
+
+
+def test_method_run_artifacts_are_recorded(tiny_scene, tmp_path):
+    clip = tiny_scene("cylinder", "turntable")
+    run_dir = run_offline(clip, _ExportingOracle(),
+                          _cfg(controls=_gt_controls(clip)), out_root=tmp_path)
+    run, _, _ = _load(run_dir)
+    assert run["method_artifacts"] == {"artifact": "method_artifact.txt"}
+    assert (run_dir / "method_artifact.txt").read_text() == "post-run artifact"
 
 
 def test_frozen_method_has_slip(tiny_scene, tmp_path):

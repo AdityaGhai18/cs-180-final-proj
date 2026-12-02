@@ -8,7 +8,7 @@ from typing import Literal
 import cv2
 import numpy as np
 
-from ..async_worker import Job
+from ..async_worker import Job, JobResult
 from ..camera import invert_pose, transform
 from ..keyframes import Keyframe, KeyframeStore, relocalize, sift_features
 from ..mesh import Mesh, mesh_from_depth
@@ -271,14 +271,17 @@ class MemoryMethod(PnPMethod):
         index = self._init.frame_index(timestamp)
         changed = False
         for result in self.worker.poll(index):
-            if (result.error or result.job.kind != "depth_keyframe"
-                    or not isinstance(result.value, DepthKeyframeResult)):
+            if result.job.kind != "depth_keyframe":
+                changed |= self._integrate_other_job(result, timestamp, out)
+                continue
+            if result.error or not isinstance(result.value, DepthKeyframeResult):
                 continue
             value = result.value
             if len(value.keyframe.points_obj) >= 4:
                 self.keyframes.add(value.keyframe)
                 out.events.append("keyframe_added")
                 changed = True
+                self._on_keyframe_added(value.keyframe, result, timestamp, out)
             if value.extension is not None and value.fitness >= EXTENSION_MIN_FITNESS:
                 self._mesh = Mesh.merged([self._mesh, value.extension])
                 out.events.append(f"surface_extended:{value.extension_faces}")
@@ -294,6 +297,17 @@ class MemoryMethod(PnPMethod):
                 "extension_capped": value.extension_capped,
             }
         return changed
+
+    def _integrate_other_job(self, result: JobResult, timestamp: float,
+                             out: WrapOutput) -> bool:
+        """Hook for subclasses that add another bounded asynchronous job kind."""
+        del result, timestamp, out
+        return False
+
+    def _on_keyframe_added(self, keyframe: Keyframe, result: JobResult,
+                           timestamp: float, out: WrapOutput) -> None:
+        """Hook called after a completed depth job adds a keyframe to the store."""
+        del keyframe, result, timestamp, out
 
     def _launch_update(self, frame: np.ndarray, mask: np.ndarray, timestamp: float,
                        out: WrapOutput) -> None:

@@ -307,7 +307,7 @@ class _WithEvents(_Valid):
     def update(self, frame, mask, timestamp):
         out = super().update(frame, mask, timestamp)
         out.events = ["keyframe_added"]
-        out.aux = {"uv_secondary": np.zeros((100, 100, 2)), "opaque": object()}
+        out.aux = {"uv_secondary": np.zeros((*out.valid.shape, 2)), "opaque": object()}
         out.diagnostics = {"small": np.array([2, 4]), "timing_ms": np.float32(1.5)}
         return out
 

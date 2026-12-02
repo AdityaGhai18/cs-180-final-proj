@@ -598,6 +598,13 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
             if v is not None:
                 v.close()
 
+    artifact_exporter = getattr(method, "export_run_artifacts", None)
+    if callable(artifact_exporter):
+        artifacts = artifact_exporter(run_dir)
+        if artifacts:
+            run["method_artifacts"] = artifacts
+            write_json(run_dir / "run.json", run)
+
     failure_index = []
     for score, t, img in sorted(failures, reverse=True):
         name = f"t{t:06d}.png"

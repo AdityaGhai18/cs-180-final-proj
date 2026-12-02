@@ -27,7 +27,8 @@ CATALOG = Path(__file__).parents[1] / "data" / "synthetic"
 GATE_FRAMES = 30
 DEPTHPRO_ID = MODEL_IDS["depthpro"]
 DIAG_KEYS = {"scale", "overlap", "fitness", "rmse", "n_corr", "depth_ms", "cloud_ms",
-             "normals_ms", "icp_ms", "pnp_disagreement_deg", "init_source", "degenerate"}
+             "normals_ms", "icp_ms", "depth_cache_hit", "pnp_disagreement_deg",
+             "init_source", "degenerate"}
 
 
 def _diag_keys(estimator):
