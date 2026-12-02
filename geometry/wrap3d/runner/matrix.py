@@ -172,7 +172,9 @@ def _ext_rows() -> dict[str, list[ClipSpec]]:
     plane = _synthetic(["plane_translate"])
     cam_rot = _synthetic(["asymmetric_cam_rot_center"])
     sheets = _synthetic(["sheet_bend", "sheet_fold"])
-    mug = [ClipSpec("tmt", {"name": "dl_mugIII_s1"}, [edge], "tmt_corners", False)]
+    # 4 corners and CoTracker3 pseudo-labels, scored separately (as in Exp 1)
+    mug = [ClipSpec("tmt", {"name": "dl_mugIII_s1"}, [edge], lm, False)
+           for lm in ("tmt_corners", "cotracker3_pseudo")]
     book3 = [ClipSpec("tmt", {"name": "dl_bookIII_s1"}, [edge], "tmt_corners", False)]
     garment = _davis("dance-twirl", ["garment_cached"]) + _davis("lab-coat", ["garment_cached"])
     return {

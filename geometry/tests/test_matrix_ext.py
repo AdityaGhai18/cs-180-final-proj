@@ -75,6 +75,24 @@ def _expected(row: dict) -> tuple[set[str], set[str]]:
     return ids, src
 
 
+def _expected_landmarks(row: dict) -> set[str] | None:
+    """Landmark sources the Ground truth column asks for (None for Rec. rows)."""
+    clip, gt = row["Clip"], row["Ground truth"].lower()
+    if clip.startswith("Rec."):
+        return None
+    out = set()
+    if "tap-vid" in gt:
+        out.add("tapvid")
+    if "corners" in gt:
+        out.add("tmt_corners")
+    if "cotracker3" in gt:
+        out.add("cotracker3_pseudo")
+    if "exact" in gt:
+        out.add("ycbv_render" if "mesh" in gt else "kubric" if clip.startswith("Kubric") else "synthetic")
+    assert out, row["Ground truth"]
+    return out
+
+
 def test_matrix_ext_matches_clip_guide():
     rows = _table()
     assert len(rows) == 17
@@ -98,6 +116,12 @@ def test_matrix_ext_matches_clip_guide():
                     else:
                         assert s.skip_reason is None
         assert set(by_id) == want, (exp, set(by_id) ^ want)
+        for row in rows:
+            lm = _expected_landmarks(row)
+            if row[col] != "✓" or lm is None:
+                continue
+            for cid in _expected(row)[0]:
+                assert {s.landmark_source for s in by_id[cid]} == lm, (exp, cid)
 
 
 def test_synthetic_and_ycbv_entries_exist_and_roles():
