@@ -23,6 +23,18 @@ Scoring rules decided here (plan, Metric definitions):
   says so. Both are logged as ``pose.s`` / ``pose.s_source``.
 - ``device`` is what the method declares (``method.device`` or
   ``diagnostics["device"]``); ``None`` when it declares nothing.
+- Further metrics (plan, "Further metrics") are computed only when their inputs
+  exist, else logged as null:
+
+  - ``geometry_stability`` needs landmarks, ``K``, and a non-lost frame with a pose
+    and fresh depth in ``WrapOutput.aux["depth"]`` (never logged). Its diameter is
+    ``dense_gt.diameter / pose.s`` in the method's units, or without dense GT the
+    bounding-box diagonal of frame 0's valid object points.
+  - ``symmetry_axis`` needs dense GT poses, a method pose and
+    ``clip.meta["symmetry_axis_obj"]`` (GT object frame, mapped into C0 through the
+    first GT pose); frame 0 is excluded as for pose errors.
+  - ``reappearance`` needs landmarks; ``update_discontinuity`` needs the jump series
+    and reads ``async_integrated:*`` events; ``budget`` is foreground plus job ms.
 - Videos: ``grid.mp4`` (numbered-grid diagnostic) and ``material.mp4``
   (``cfg.texture`` presentation).
 - ``failures/`` holds the diagnostic composites of the 5 frames with the highest
@@ -47,9 +59,11 @@ from ..depth import DepthResult, cached_depth, resolve_depth_model
 from ..groundtruth.schema import LandmarkSet
 from ..intrinsics import resolve_intrinsics
 from ..methods.base import InitData, WrapMethod, coord_map, validate_output
-from ..metrics import (changed_outside, coverage_frame, coverage_summary, depth_scale,
-                       distortion_frame, distortion_summary, image_slip_frame, jump_count,
-                       pose_errors, sample_uv, slip_from_samples)
+from ..metrics import (AUX_DEPTH, axis_in_c0, changed_outside, compute_budget,
+                       coverage_frame, coverage_summary, depth_scale, distortion_frame,
+                       distortion_summary, geometry_stability, image_slip_frame, jump_count,
+                       landmark_3d_positions, pose_errors, pose_errors_axis, reappearance,
+                       sample_uv, slip_from_samples, update_discontinuity)
 from ..texture import Placement, checkerboard, composite, lookup, numbered_grid, shade, triplanar
 from ..async_worker import DeferredWorker, WorkerAdapter
 from .runlog import RUNS_DIR, JsonlWriter, git_info, make_run_dir, package_versions, write_json
@@ -190,14 +204,20 @@ class LandmarkScorer:
         self.c = np.full((n, coord_dims), np.nan)
         self.image_slip: list[float] | None = [] if with_image_slip else None
 
-    def observe(self, t: int, coords: np.ndarray) -> float:
-        """Record frame t's samples; return its median slip (NaN if nothing scored)."""
+    def visible_points(self, t: int) -> np.ndarray:
+        """(N,2) annotated positions at frame t; NaN unless the state is ``visible``."""
         lms = self.landmarks.landmarks
         pts = np.full((len(lms), 2), np.nan)
         for i, lm in enumerate(lms):
             entry = lm.track.get(t)
             if entry is not None and entry[2] == "visible":
                 pts[i] = entry[:2]
+        return pts
+
+    def observe(self, t: int, coords: np.ndarray) -> float:
+        """Record frame t's samples; return its median slip (NaN if nothing scored)."""
+        lms = self.landmarks.landmarks
+        pts = self.visible_points(t)
         s = sample_uv(coords, pts)
         self.samples[t] = s
         for i, lm in enumerate(lms):
@@ -231,6 +251,23 @@ def _method_depth(out, mask: np.ndarray) -> np.ndarray | None:
     P = transform(np.asarray(out.pose, float), np.asarray(out.obj_xyz, float).reshape(-1, 3))
     Z = P[:, 2].reshape(mask.shape)
     return np.where(out.valid, Z, np.nan)
+
+
+def _bbox_diagonal(out) -> float | None:
+    """Bounding-box diagonal of the valid finite object points, or None."""
+    if out.obj_xyz is None:
+        return None
+    P = np.asarray(out.obj_xyz, float)[np.asarray(out.valid, bool)]
+    P = P[np.isfinite(P).all(axis=1)]
+    if len(P) < 2:
+        return None
+    d = float(np.linalg.norm(P.max(axis=0) - P.min(axis=0)))
+    return d if d > 0 else None
+
+
+def _summary(values) -> dict:
+    """Median and p95 over frames 1.. (frame 0 is the reference)."""
+    return {"median": _pct(values[1:], 50), "p95": _pct(values[1:], 95)}
 
 
 def loggable_meta(meta: dict) -> dict:
@@ -330,6 +367,9 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
     T_est, T_gt = [], []
     s, s_source = 1.0, "fallback:1.0 (method returned no depth on frame 0)"
     changed_px = 0
+    stability_positions: dict[int, np.ndarray] = {}
+    obj_diagonal0 = None
+    events_by_frame: dict[int, list[str]] = {}
     failures: list[tuple[float, int, np.ndarray]] = []
     device_seen = None
     failures_dir = run_dir / "failures"
@@ -365,6 +405,7 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
                     if landmarks is not None:
                         scorer = LandmarkScorer(landmarks, with_image_slip=uv_dense,
                                                 coord_dims=2 if coord_kind == "uv" else 3)
+                    obj_diagonal0 = _bbox_diagonal(out)
                 elif out.coord_kind != coord_kind:
                     raise ValueError(f"{method.name}: coord_kind changed from {coord_kind!r} "
                                      f"to {out.coord_kind!r} at frame {t}")
@@ -403,6 +444,12 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
 
                 cov_valid = np.zeros_like(valid) if out.lost else valid
                 frame_slip = scorer.observe(t, coords) if scorer is not None else float("nan")
+                if (scorer is not None and K is not None and not out.lost
+                        and out.pose is not None and AUX_DEPTH in out.aux):
+                    stability_positions[t] = landmark_3d_positions(
+                        out.aux[AUX_DEPTH], out.pose, K, scorer.visible_points(t))
+                if out.events:
+                    events_by_frame[t] = list(out.events)
                 dense_err = float("nan")
                 if dense is not None:
                     gt = dense.frame(t)
@@ -488,11 +535,17 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
                       "job_p50": _pct(job_ms_series, 50),
                       "render_p50": _pct(render_ms, 50), "composite_p50": _pct(composite_ms, 50)},
         "startup_ms": startup_ms,
+        "geometry_stability": None, "symmetry_axis": None, "reappearance": None,
+        "update_discontinuity": (update_discontinuity(jump_series, events_by_frame)
+                                 if jump_series else None),
+        "budget": compute_budget(foreground_ms, job_ms_series, clip.n_frames),
     }
     if scorer is not None:
         r = slip_from_samples(scorer.samples, landmarks)
         metrics["slip"] = {"median": r.median, "p95": r.p95, "missing_frac": r.missing_frac,
                            "n_obs": r.n_obs}
+        metrics["reappearance"] = reappearance(
+            landmarks, {(o["landmark_id"], o["t"]): o["err"] for o in r.per_obs})
         if scorer.image_slip is not None:
             metrics["image_slip_px"] = {"median": _pct(scorer.image_slip, 50),
                                         "p95": _pct(scorer.image_slip, 95)}
@@ -506,6 +559,25 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
                                "rot_deg_p95": _pct(e["rot_deg"][1:], 95),
                                "trans_frac_median": _pct(e["trans_frac"][1:], 50),
                                "s": s, "s_source": s_source}
+            axis = clip.meta.get("symmetry_axis_obj")
+            if axis is not None:
+                a = pose_errors_axis(T_est, T_gt, axis)
+                twist, swing = _summary(a["twist_deg"]), _summary(a["swing_deg"])
+                metrics["symmetry_axis"] = {
+                    "twist_deg_median": twist["median"], "twist_deg_p95": twist["p95"],
+                    "swing_deg_median": swing["median"], "swing_deg_p95": swing["p95"],
+                    "axis_obj": [float(v) for v in axis],
+                    "axis_c0": axis_in_c0(axis, T_gt[0]).tolist()}
+    if stability_positions:
+        if dense is not None:
+            diameter, source = dense.diameter / s, "dense_gt.diameter / pose.s"
+        else:
+            diameter, source = obj_diagonal0, "frame-0 valid obj_xyz bounding-box diagonal"
+        if diameter is not None and np.isfinite(diameter) and diameter > 0:
+            metrics["geometry_stability"] = {
+                **geometry_stability(stability_positions, diameter),
+                "n_frames": len(stability_positions), "diameter": diameter,
+                "diameter_source": source}
     write_json(run_dir / "metrics.json", metrics)
 
     run.update(status="complete", device=device_seen or run["device"],
