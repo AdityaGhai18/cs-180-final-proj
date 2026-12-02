@@ -71,7 +71,8 @@ def replay_schedule(step_seconds: Callable[[int], float], n_frames: int,
 
 
 def _one_repeat(clip: Clip, method: WrapMethod, cfg: RunConfig,
-                recorded_ms: Callable[[int], float] | None = None) -> dict:
+                recorded_ms: Callable[[int], float] | None = None,
+                is_timed: Callable[[int], bool] | None = None) -> dict:
     masks = clip.input_masks(cfg.mask_source)
     init = build_init(clip, method, cfg)
     t0 = time.perf_counter()
@@ -94,13 +95,20 @@ def _one_repeat(clip: Clip, method: WrapMethod, cfg: RunConfig,
 
     # frame 0 is the startup frame: its update is run (state setup) but not timed into fps/latency
     update(0)
-    clock, steps, lats = ReplayClock(clip.n_frames), [], []
+    clock, steps, lats, t_steps, t_lats = ReplayClock(clip.n_frames), [], [], [], []
     while (k := clock.next_frame()) is not None:
         step = update(k)
         _, arr, fin = clock.finish(step)
         steps.append(step)
         lats.append(1000 * (fin - arr))
-    return {"fps": len(steps) / sum(steps) if steps else 0.0,
+        if is_timed is None or is_timed(k):
+            t_steps.append(step)
+            t_lats.append(1000 * (fin - arr))
+    timed_only = {} if is_timed is None else {
+        "fps_timed_only": len(t_steps) / sum(t_steps) if t_steps else 0.0,
+        "latency_p50_ms_timed_only": float(np.percentile(t_lats, 50)) if t_lats else 0.0,
+        "latency_p95_ms_timed_only": float(np.percentile(t_lats, 95)) if t_lats else 0.0}
+    return {**timed_only, "fps": len(steps) / sum(steps) if steps else 0.0,
             "latency_p50_ms": float(np.percentile(lats, 50)) if lats else 0.0,
             "latency_p95_ms": float(np.percentile(lats, 95)) if lats else 0.0,
             "startup_ms": 1000 * startup_s, "n_frames_processed": len(steps) + 1,
@@ -116,6 +124,7 @@ def _agreed(per_repeat: list[dict], key: str) -> str:
 
 def run_replay(clip: Clip, method: WrapMethod, cfg: RunConfig, repeats: int = 3,
                out_root: Path = RUNS_DIR, *, recorded_ms: Callable[[int], float] | None = None,
+               is_timed: Callable[[int], bool] | None = None,
                label: str = LABEL, extra: dict | None = None) -> Path:
     """Replay ``clip`` through ``method`` ``repeats`` times; write ``replay.json``; return the run dir.
 
@@ -127,9 +136,13 @@ def run_replay(clip: Clip, method: WrapMethod, cfg: RunConfig, repeats: int = 3,
     K = resolve_K(clip, cfg, method.needs_K)
     depth = resolve_depth(clip, cfg)      # cached; logged only (each repeat's build_init reloads it)
     landmarks = clip.landmarks.get(cfg.landmark_source)
-    per_repeat = [_one_repeat(clip, method, cfg, recorded_ms) for _ in range(repeats)]
+    per_repeat = [_one_repeat(clip, method, cfg, recorded_ms, is_timed) for _ in range(repeats)]
     med = {k: float(statistics.median(r[k] for r in per_repeat))
            for k in ("fps", "latency_p50_ms", "latency_p95_ms", "startup_ms")}
+    if is_timed is not None:
+        med.update({k: float(statistics.median(r[k] for r in per_repeat))
+                    for k in ("fps_timed_only", "latency_p50_ms_timed_only",
+                              "latency_p95_ms_timed_only")})
     run_dir = make_run_dir(out_root, cfg.experiment, clip.id, method.name)
     h, w = clip.frame(0).shape[:2]
     write_json(run_dir / "replay.json", {
@@ -143,9 +156,9 @@ def run_replay(clip: Clip, method: WrapMethod, cfg: RunConfig, repeats: int = 3,
         "mask_source": cfg.mask_source, "landmark_source": cfg.landmark_source,
         "landmark_strength": landmarks.strength if landmarks is not None else None,
         "config": cfg.to_log(), "controls_used": sorted(cfg.controls),
-        "control": bool(cfg.controls) or cfg.mask_control,
+        "control": bool(cfg.controls) or cfg.mask_control or bool((extra or {}).get("control")),
         "depth_model": depth.model_id if depth is not None else None,
         "depth": depth.meta() if depth is not None else None,
         "clip_meta": loggable_meta(clip.meta),
-        **(extra or {}), **git_info(), "versions": package_versions()})
+        **{k: v for k, v in (extra or {}).items() if k != "control"}, **git_info(), "versions": package_versions()})
     return run_dir

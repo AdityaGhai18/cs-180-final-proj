@@ -17,6 +17,7 @@ run records ``prepass_incomplete`` (see ``runner.offline.prepass_provenance``).
 from __future__ import annotations
 
 import json
+import os
 import statistics
 from pathlib import Path
 
@@ -26,6 +27,7 @@ import numpy as np
 from .data.clip import Clip
 from .methods.base import WrapMethod
 from .runner.offline import RunConfig
+from .runner.report import CONTROL_MASKS
 from .runner.replay import run_replay
 from .runner.runlog import RUNS_DIR
 
@@ -81,22 +83,41 @@ class PrepassCache:
     def recorded_ms(self) -> list[float]:
         return [float(m) for m in self._ms if m is not None]
 
-    def missing(self) -> list[int] | None:
-        """Frames absent from the cache, or None when the expected count is unknown."""
-        n = self.n_expected
+    def has_ms(self, t: int) -> bool:
+        return 0 <= t < len(self._ms) and self._ms[t] is not None
+
+    def missing(self, expected_n: int | None = None) -> list[int] | None:
+        """Frames absent from the cache out of ``expected_n`` (the clip's frame count; falls back
+        to the cache's own ``n_frames_expected``), or None when neither is known."""
+        n = expected_n if expected_n is not None else self.n_expected
         return None if n is None else [t for t in range(n) if not self.has(t)]
+
+    def complete_for(self, expected_n: int | None = None) -> bool:
+        """Complete against the clip's frame count AND the cache's own claim (they must agree)."""
+        miss = self.missing(expected_n)
+        return miss is not None and not miss and not self.frame_count_mismatch(expected_n)
 
     @property
     def complete(self) -> bool:
-        miss = self.missing()
-        return miss is not None and not miss
+        return self.complete_for(None)
 
-    def provenance(self) -> dict:
-        miss = self.missing()
-        n = self.n_expected
+    def frame_count_mismatch(self, expected_n: int | None) -> bool:
+        return (expected_n is not None and self.n_expected is not None
+                and self.n_expected != expected_n)
+
+    def provenance(self, expected_n: int | None = None) -> dict:
+        miss = self.missing(expected_n)
+        n = expected_n if expected_n is not None else self.n_expected
         return {**self.meta, "model": self.model, "variant": self.variant, "dir": str(self.dir),
-                "n_expected": n, "n_present": None if n is None else n - len(miss),
+                "n_expected": self.n_expected, "n_clip_frames": expected_n,
+                "n_present": None if n is None else n - len(miss),
                 "peak_mem_mb": self.peak_mem_mb}
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
 
 
 class PrepassWriter:
@@ -109,14 +130,18 @@ class PrepassWriter:
         (self.dir / "frames").mkdir(parents=True, exist_ok=True)
         self._ms: list[float | None] = []
         self._peak: float | None = None
-        (self.dir / "meta.json").write_text(json.dumps({"model": model, **meta}, indent=2))
+        _atomic_write(self.dir / "meta.json", json.dumps({"model": model, **meta}, indent=2).encode())
 
     def _flush(self) -> None:
-        (self.dir / "timing.json").write_text(
-            json.dumps({"ms": self._ms, "peak_mem_mb": self._peak}))
+        _atomic_write(self.dir / "timing.json",
+                      json.dumps({"ms": self._ms, "peak_mem_mb": self._peak}).encode())
 
     def write_frame(self, t: int, ms: float, **arrays: np.ndarray) -> None:
-        np.savez_compressed(self.dir / "frames" / f"{t:06d}.npz", **arrays)
+        final = self.dir / "frames" / f"{t:06d}.npz"
+        tmp = final.with_name(final.name + ".tmp")     # never ends in .npz: has() ignores it
+        with open(tmp, "wb") as f:
+            np.savez_compressed(f, **arrays)
+        os.replace(tmp, final)                         # a crash cannot leave a truncated frame
         self._ms.extend([None] * (t + 1 - len(self._ms)))
         self._ms[t] = float(ms)
         self._flush()
@@ -124,6 +149,27 @@ class PrepassWriter:
     def finish(self, peak_mem_mb: float) -> None:
         self._peak = float(peak_mem_mb)
         self._flush()
+
+
+def prepass_run_info(cache: PrepassCache, clip: Clip, cfg: RunConfig) -> dict:
+    """run.json / replay.json keys for a run reading ``cache`` on ``clip`` (Review Focus 5, Q10).
+
+    ``prepass_incomplete`` is judged against the CLIP's frame count; a cache claiming another count
+    is also ``prepass_frame_count_mismatch``. Masked variants bake in a mask source (``meta.mask_source``,
+    recorded as ``prepass_mask_source``); it must equal ``cfg.mask_source``, else the run is a
+    control and ``prepass_mask_source_mismatch`` is set. A privileged export source (CONTROL_MASKS)
+    also makes the run a control. The ``full`` variant uses no mask, so none is compared.
+    """
+    n = clip.n_frames
+    masked = cache.variant != "full" and cache.meta.get("input_mode", cache.variant) != "full"
+    src = cache.meta.get("mask_source")
+    mismatch = bool(masked and src != cfg.mask_source)
+    info = {"prepass": cache.provenance(n), "prepass_incomplete": not cache.complete_for(n),
+            "prepass_frame_count_mismatch": cache.frame_count_mismatch(n),
+            "prepass_mask_source": src, "prepass_mask_source_mismatch": mismatch}
+    if mismatch or (masked and src in CONTROL_MASKS):
+        info["control"] = True
+    return info
 
 
 def run_replay_recorded(clip: Clip, method: WrapMethod, cfg: RunConfig, cache: PrepassCache,
@@ -145,12 +191,18 @@ def run_replay_recorded(clip: Clip, method: WrapMethod, cfg: RunConfig, cache: P
         except KeyError:
             return fill
 
-    n_untimed = sum(1 for t in range(clip.n_frames) if t >= len(cache._ms) or cache._ms[t] is None)
-    extra = {"timing_source": "recorded", "prepass": cache.provenance(),
-             "prepass_incomplete": not cache.complete,
+    n_untimed = sum(1 for t in range(clip.n_frames) if not cache.has_ms(t))
+    prov = prepass_run_info(cache, clip, cfg)
+    extra = {"timing_source": "recorded", "prepass": prov["prepass"],
+             "prepass_incomplete": prov["prepass_incomplete"],
+             "prepass_frame_count_mismatch": prov["prepass_frame_count_mismatch"],
+             "prepass_mask_source_mismatch": prov["prepass_mask_source_mismatch"],
              "missing_ms_imputed_median": fill if n_untimed else None,
-             "n_frames_untimed": n_untimed}
-    return run_replay(clip, method, cfg, repeats, out_root, recorded_ms=ms, label=LABEL, extra=extra)
+             "n_frames_untimed": n_untimed, "timing_complete": n_untimed == 0}
+    if "control" in prov:
+        extra["control"] = prov["control"]
+    return run_replay(clip, method, cfg, repeats, out_root, recorded_ms=ms, is_timed=cache.has_ms,
+                      label=LABEL, extra=extra)
 
 
 def _write_png(path: Path, rgb: np.ndarray) -> None:

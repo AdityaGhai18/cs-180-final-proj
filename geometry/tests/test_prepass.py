@@ -7,16 +7,16 @@ import pytest
 
 from wrap3d.methods.base import WrapOutput
 from wrap3d.prepass import (CACHE_ROOT, LABEL, PrepassCache, PrepassWriter, cache_dir,
-                            export_inputs, run_replay_recorded)
+                            export_inputs, prepass_run_info, run_replay_recorded)
 from wrap3d.runner.replay import replay_schedule
 from wrap3d.runner.offline import RunConfig, run_offline
 
 
 def _write(tmp_path, n_expected, present, model="ff3d/cut3r", clip_id="ycbv/s1_w0", variant="full",
-           ms=lambda t: 10.0 + t):
+           ms=lambda t: 10.0 + t, **extra_meta):
     w = PrepassWriter(model, clip_id, variant, root=tmp_path,
                       meta={"commit": "abc123", "python_version": "3.12.1", "device": "cpu",
-                            "input_mode": variant, "n_frames_expected": n_expected})
+                            "input_mode": variant, "n_frames_expected": n_expected, **extra_meta})
     for t in present:
         w.write_frame(t, ms=ms(t), uv=np.full((3, 4, 2), float(t), np.float32))
     w.finish(peak_mem_mb=123.0)
@@ -194,3 +194,89 @@ def test_export_requires_masks_for_masked_modes(tiny_scene, tmp_path):
     clip = type(clip)(**{**clip.__dict__, "masks": {"gt": [None] * clip.n_frames}})
     with pytest.raises(ValueError, match="no mask"):
         export_inputs(clip, tmp_path / "exp", mask_source="gt")
+
+
+def _cfg(**kw):
+    return RunConfig(experiment="a11", mask_source="gt", landmark_source=None, write_videos=False, **kw)
+
+
+def test_cache_shorter_than_clip_is_incomplete_and_mismatch(tiny_scene, tmp_path):
+    clip = tiny_scene("cylinder", "turntable")
+    _write(tmp_path, 5, range(5), clip_id=clip.id)          # claims 5, the clip has 12
+    cache = PrepassCache("ff3d/cut3r", clip.id, "full", root=tmp_path)
+    assert cache.complete                                    # self-consistent on its own
+    run = json.loads((run_offline(clip, CacheReader(cache), _cfg(), out_root=tmp_path / "runs")
+                      / "run.json").read_text())
+    assert run["prepass_incomplete"] is True and run["prepass_frame_count_mismatch"] is True
+    assert run["prepass"]["n_clip_frames"] == clip.n_frames and run["prepass"]["n_present"] == 5
+    d = run_replay_recorded(clip, CacheReader(cache), _cfg(), cache, out_root=tmp_path / "runs")
+    r = json.loads((d / "replay.json").read_text())
+    assert r["prepass_incomplete"] is True and r["prepass_frame_count_mismatch"] is True
+
+
+def test_mask_source_recorded_and_mismatch_is_control(tiny_scene, tmp_path):
+    clip = tiny_scene("cylinder", "turntable")
+    n = clip.n_frames
+    _write(tmp_path, n, range(n), clip_id=clip.id, variant="masked", mask_source="gt")
+    cache = PrepassCache("ff3d/cut3r", clip.id, "masked", root=tmp_path)
+    run = json.loads((run_offline(clip, CacheReader(cache), _cfg(), out_root=tmp_path / "runs")
+                      / "run.json").read_text())
+    assert run["prepass_mask_source"] == "gt" and run["prepass_mask_source_mismatch"] is False
+    assert run["control"] is False
+    other = RunConfig(experiment="a11", mask_source="edgetam_cached", landmark_source=None,
+                      write_videos=False)
+    clip2 = type(clip)(**{**clip.__dict__, "masks": {**clip.masks, "edgetam_cached": clip.masks["gt"]}})
+    run = json.loads((run_offline(clip2, CacheReader(cache), other, out_root=tmp_path / "runs")
+                      / "run.json").read_text())
+    assert run["prepass_mask_source_mismatch"] is True and run["control"] is True
+    r = json.loads((run_replay_recorded(clip2, CacheReader(cache), other, cache,
+                                        out_root=tmp_path / "runs") / "replay.json").read_text())
+    assert r["prepass_mask_source_mismatch"] is True and r["control"] is True
+
+
+def test_privileged_export_mask_source_is_control(tiny_scene, tmp_path):
+    clip = tiny_scene("cylinder", "turntable")
+    _write(tmp_path, clip.n_frames, range(clip.n_frames), clip_id=clip.id, variant="masked_blur",
+           mask_source="quad_from_corners")
+    cache = PrepassCache("ff3d/cut3r", clip.id, "masked_blur", root=tmp_path)
+    info = prepass_run_info(cache, clip, RunConfig(experiment="a11", mask_source="quad_from_corners",
+                                                   landmark_source=None))
+    assert info["prepass_mask_source_mismatch"] is False and info["control"] is True
+
+
+def test_partial_timing_flags_and_timed_only_figures(tiny_scene, tmp_path):
+    clip = tiny_scene("cylinder", "turntable")
+    n = clip.n_frames
+    w = _write(tmp_path, n, range(n), clip_id=clip.id, ms=lambda t: 20.0 if t < 6 else 500.0)
+    # drop timing for frames 6.. : frames exist but were never timed
+    (w.dir / "timing.json").write_text(json.dumps({"ms": [20.0] * 6, "peak_mem_mb": 1.0}))
+    cache = PrepassCache("ff3d/cut3r", clip.id, "full", root=tmp_path)
+    r = json.loads((run_replay_recorded(clip, CacheReader(cache), _cfg(), cache,
+                                        out_root=tmp_path / "runs") / "replay.json").read_text())
+    assert r["timing_complete"] is False and r["n_frames_untimed"] == n - 6
+    assert r["fps_timed_only"] == pytest.approx(50.0)       # only the 20 ms frames
+    assert "latency_p50_ms_timed_only" in r and "latency_p95_ms_timed_only" in r
+    assert r["fps"] == pytest.approx(50.0)                  # imputed median 20 ms: headline kept
+    full = tmp_path / "f"
+    _write(full, n, range(n), clip_id=clip.id)
+    c2 = PrepassCache("ff3d/cut3r", clip.id, "full", root=full)
+    r2 = json.loads((run_replay_recorded(clip, CacheReader(c2), _cfg(), c2, out_root=tmp_path / "r2")
+                     / "replay.json").read_text())
+    assert r2["timing_complete"] is True and r2["fps_timed_only"] == pytest.approx(r2["fps"])
+
+
+def test_startup_ms_is_initialize_plus_recorded_frame0(tiny_scene, tmp_path):
+    clip = tiny_scene("cylinder", "turntable")
+    _write(tmp_path, clip.n_frames, range(clip.n_frames), clip_id=clip.id, ms=lambda t: 400.0 if t == 0 else 10.0)
+    cache = PrepassCache("ff3d/cut3r", clip.id, "full", root=tmp_path)
+    r = json.loads((run_replay_recorded(clip, CacheReader(cache), _cfg(), cache,
+                                        out_root=tmp_path / "runs") / "replay.json").read_text())
+    assert 400.0 <= r["startup_ms"] < 400.0 + 200.0          # + measured initialize (small)
+
+
+def test_writer_is_atomic_and_has_ignores_temp(tmp_path):
+    w = _write(tmp_path, 3, range(2))
+    (w.dir / "frames" / "000002.npz.tmp").write_bytes(b"truncated")
+    c = PrepassCache("ff3d/cut3r", "ycbv/s1_w0", "full", root=tmp_path)
+    assert not c.has(2) and c.missing() == [2]
+    assert c.has_ms(1) and not c.has_ms(2)

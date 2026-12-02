@@ -305,15 +305,15 @@ def input_provenance(clip: Clip, cfg: RunConfig) -> dict:
     }
 
 
-def prepass_provenance(method) -> dict:
-    """``prepass`` (cache meta and frame counts) and ``prepass_incomplete`` for a method that
-    reads a pre-pass cache through a ``prepass`` attribute (``wrap3d.prepass.PrepassCache``);
-    ``{}`` for any other method. A missing or partial cache is flagged, never repaired (Q4/K18)."""
+def prepass_provenance(method, clip: Clip, cfg: RunConfig) -> dict:
+    """Pre-pass keys for a method exposing a cache as ``method.prepass``
+    (``wrap3d.prepass.PrepassCache``); ``{}`` for any other method. Completeness is judged against
+    the clip, a missing or partial cache is flagged, never repaired (Q4/K18)."""
     cache = getattr(method, "prepass", None)
     if cache is None:
         return {}
-    info = cache.provenance()
-    return {"prepass": info, "prepass_incomplete": not cache.complete}
+    from ..prepass import prepass_run_info      # prepass imports this module
+    return prepass_run_info(cache, clip, cfg)
 
 
 # --- runner -----------------------------------------------------------------------
@@ -386,7 +386,7 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
         raise
     startup_ms = (time.perf_counter() - t0) * 1e3
     startup_job_ms = max(0.0, worker.busy_ms_total - jobs_before_initialize)
-    run.update(prepass_provenance(method))   # a method reading a pre-pass cache exposes it as .prepass
+    run.update(prepass_provenance(method, clip, cfg))   # a method reading a pre-pass cache exposes it as .prepass
     write_json(run_dir / "run.json", run)
 
     scorer = None
