@@ -268,8 +268,7 @@ def _eroded(mask, px=10):
     return cv2.erode(np.asarray(mask, np.uint8), kernel).astype(bool)
 
 
-@pytest.mark.slow
-def test_live_edgetam_prompted_by_silhouette(caplog):
+def _run_prompted_edgetam():
     from wrap3d.segmentation import LiveEdgeTam
 
     clip = _local_davis()
@@ -277,21 +276,43 @@ def test_live_edgetam_prompted_by_silhouette(caplog):
     truth = clip.masks["gt"][10]
     prompt = _eroded(truth, 10)
     predicted, ms = source.segment(10, clip.frame(10), prompt)
+    return source, clip, truth, prompt, predicted, ms
+
+
+@pytest.mark.slow
+@pytest.mark.filterwarnings("ignore:The operator .aten.*_upsample_bilinear2d_aa.out.*MPS backend:UserWarning")
+def test_live_edgetam_wrapper_matches_layer1_start():
+    source, clip, _truth, prompt, predicted, ms = _run_prompted_edgetam()
     # The wrapper must preserve layer-1's prompted start output, including its mask.
     reference, _ = source.tracker.start(0, clip.frame(10), prompt)
     np.testing.assert_array_equal(predicted, reference)
+    assert ms > 0 and source.timing_label == "live"
+
+
+@pytest.mark.slow
+@pytest.mark.filterwarnings("ignore:The operator .aten.*_upsample_bilinear2d_aa.out.*MPS backend:UserWarning")
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Q18: measured IoU was 0.7531 (precision 1.0, recall 0.7531) on the CPU fallback, "
+        "below the required 0.8. The output is pixel-identical to layer 1's "
+        "EdgeTamTracker.start, and on the prompt frame the output ~= the eroded prompt, "
+        "so the wrapper is not at fault. The wrapper itself is covered by "
+        "test_live_edgetam_wrapper_matches_layer1_start."
+    ),
+)
+def test_live_edgetam_prompted_by_silhouette():
     from tracking.methods import iou
+
+    _source, _clip, truth, prompt, predicted, _ms = _run_prompted_edgetam()
     measured = iou(predicted, truth)
     overlap = np.logical_and(predicted, truth).sum()
-    with caplog.at_level(logging.INFO, logger=__name__):
-        logging.getLogger(__name__).info(
-            "Live EdgeTAM CPU prompt gate: IoU=%.4f (required >0.8), prompt=%d px, "
-            "prediction=%d px, GT=%d px, precision=%.4f, recall=%.4f",
-            measured, int(prompt.sum()), int(predicted.sum()), int(truth.sum()),
-            overlap / max(1, predicted.sum()), overlap / max(1, truth.sum()))
-    assert 0.0 <= measured <= 1.0 and ms > 0
-    assert f"IoU={measured:.4f}" in caplog.text and "required >0.8" in caplog.text
-    assert ms > 0 and source.timing_label == "live"
+    logging.getLogger(__name__).info(
+        "Live EdgeTAM CPU prompt gate: IoU=%.4f (required >0.8), prompt=%d px, "
+        "prediction=%d px, GT=%d px, precision=%.4f, recall=%.4f",
+        measured, int(prompt.sum()), int(predicted.sum()), int(truth.sum()),
+        overlap / max(1, predicted.sum()), overlap / max(1, truth.sum()))
+    assert measured > 0.8
 
 
 def _peak_rss_mib():
