@@ -51,6 +51,7 @@ from ..metrics import (changed_outside, coverage_frame, coverage_summary, depth_
                        distortion_frame, distortion_summary, image_slip_frame, jump_count,
                        pose_errors, sample_uv, slip_from_samples)
 from ..texture import Placement, checkerboard, composite, lookup, numbered_grid, shade, triplanar
+from ..async_worker import DeferredWorker, WorkerAdapter
 from .runlog import RUNS_DIR, JsonlWriter, git_info, make_run_dir, package_versions, write_json
 from .video import VideoWriter, hatch, save_png
 
@@ -74,6 +75,8 @@ class RunConfig:
     focal_perturb: float | None = None
     depth_source: str | None = None
     mask_control: bool = False
+    worker_kind: str = "deferred"
+    nominal_ms: dict[str, float] = field(default_factory=dict)
 
     def to_log(self) -> dict:
         """All fields; ``controls`` is logged as its sorted keys only, plus ``control_values``:
@@ -260,6 +263,8 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
     ``metrics.json``, ``failures/`` and, if ``cfg.write_videos``,
     ``grid.mp4`` (diagnostic) and ``material.mp4`` (presentation).
     """
+    if cfg.worker_kind != "deferred":
+        raise ValueError("run_offline requires worker_kind='deferred'")
     clip.validate()
     masks = clip.input_masks(cfg.mask_source)
     landmarks = None
@@ -286,6 +291,8 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
         **git_info(),
         "versions": package_versions(),
         "device": getattr(method, "device", None),  # None: the method declared none
+        "worker_kind": cfg.worker_kind,
+        "nominal_ms": dict(cfg.nominal_ms),
         "K": K,
         "K_source": K.source if K is not None else None,
         "mask_source": cfg.mask_source,
@@ -305,14 +312,19 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
     random.seed(cfg.seed)
     np.random.seed(cfg.seed)
 
+    worker = WorkerAdapter(DeferredWorker(cfg.nominal_ms))
+    method.worker = worker
+    jobs_before_initialize = worker.busy_ms_total
     t0 = time.perf_counter()
     method.initialize(init)
     startup_ms = (time.perf_counter() - t0) * 1e3
+    startup_job_ms = max(0.0, worker.busy_ms_total - jobs_before_initialize)
 
     scorer = None
     coord_kind = None
     tile_world0 = tile_origin0 = None
-    covs, cov_gts, losts, update_ms, render_ms, composite_ms = [], [], [], [], [], []
+    covs, cov_gts, losts, update_ms, foreground_ms, job_ms_series = [], [], [], [], [], []
+    render_ms, composite_ms = [], []
     distortion_frames, n_excluded = [], 0
     jump_series: list[float] = []
     T_est, T_gt = [], []
@@ -330,9 +342,17 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
             for t in range(clip.n_frames):
                 frame = clip.frame(t)
                 mask = update_mask(masks[t], method, t)
+                worker.prefetch(t, frame_waiting=True)
+                jobs_before = worker.busy_ms_total
                 u0 = time.perf_counter()
                 out = method.update(frame, mask, float(clip.timestamps[t]))
                 u_ms = (time.perf_counter() - u0) * 1e3
+                frame_job_ms = max(0.0, worker.busy_ms_total - jobs_before)
+                frame_foreground_ms = max(0.0, u_ms - frame_job_ms)
+                if t == 0:
+                    frame_job_ms += startup_job_ms
+                worker.prefetch(t, frame_waiting=True)
+                out.events.extend(worker.drain_events())
                 validate_output(out, mask, frame_shape=frame.shape[:2])
                 if t == 0:
                     coord_kind = out.coord_kind
@@ -432,11 +452,14 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
                 cov_gts.append(cov_gt)
                 losts.append(bool(out.lost))
                 update_ms.append(u_ms)
+                foreground_ms.append(frame_foreground_ms)
+                job_ms_series.append(frame_job_ms)
                 render_ms.append(r_ms)
                 composite_ms.append(c_ms)
                 rows.write({"t": t, "coverage": cov, "coverage_gt": cov_gt, "lost": bool(out.lost),
                             "landmark_slip_median": frame_slip,
                             "update_ms": u_ms, "render_ms": r_ms, "composite_ms": c_ms,
+                            "foreground_ms": frame_foreground_ms, "job_ms": frame_job_ms,
                             "events": out.events, "diagnostics": out.diagnostics},
                            max_array_size=MAX_DIAGNOSTIC_ARRAY_SIZE)
     finally:
@@ -461,6 +484,8 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
         "lost_frac": float(np.mean(losts)) if losts else None,
         "preservation_changed_px": changed_px,
         "timing_ms": {"update_p50": _pct(update_ms, 50), "update_p95": _pct(update_ms, 95),
+                      "foreground_p50": _pct(foreground_ms, 50),
+                      "job_p50": _pct(job_ms_series, 50),
                       "render_p50": _pct(render_ms, 50), "composite_p50": _pct(composite_ms, 50)},
         "startup_ms": startup_ms,
     }

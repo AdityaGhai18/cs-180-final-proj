@@ -18,6 +18,8 @@ DEFAULT_COLUMNS = [
     "timing_ms.update_p50", "timing_ms.update_p95",
     "replay.fps", "replay.latency_p50_ms", "replay.latency_p95_ms",
     "replay.precision", "replay.device",
+    "realtime.fps", "realtime.latency_p50_ms", "realtime.latency_p95_ms",
+    "realtime.budget_ms_per_100", "realtime.worker_kind",
 ]
 ALWAYS = ["landmark_strength", "controls"]
 
@@ -58,8 +60,10 @@ def collect_runs(exp: str, root: Path = RUNS_DIR,
     base = Path(root) / exp
     offline: dict[tuple, tuple[str, dict]] = {}
     replays: dict[tuple, tuple[str, dict]] = {}
+    realtimes: dict[tuple, tuple[str, dict]] = {}
     for run_dir in sorted(p for p in base.glob("*/*/*") if p.is_dir()):
-        run, metrics, replay = (_load(run_dir / n) for n in ("run.json", "metrics.json", "replay.json"))
+        run, metrics, replay, realtime = (
+            _load(run_dir / n) for n in ("run.json", "metrics.json", "replay.json", "realtime.json"))
         clip = run_dir.parents[1].name.replace("__", "/")
         method = run_dir.parent.name
         if run is not None:
@@ -85,19 +89,39 @@ def collect_runs(exp: str, root: Path = RUNS_DIR,
                                                **_flatten({k: v for k, v in replay.items()
                                                            if k not in ("per_repeat", "config", "controls_used")},
                                                           "replay.")})
+        elif realtime is not None:
+            key = (clip, method, (realtime.get("config") or {}).get("label") or "")
+            if key not in realtimes or run_dir.name > realtimes[key][0]:
+                realtimes[key] = (run_dir.name, {
+                    "controls": "control" if _is_control(realtime) else "",
+                    "run_dir": str(run_dir),
+                    **_flatten({k: v for k, v in realtime.items()
+                                if k not in ("per_repeat", "per_frame", "per_job", "config",
+                                             "controls_used")}, "realtime."),
+                })
     rows = []
-    for key in sorted(set(offline) | set(replays) | set(expected or ())):
-        if key not in offline and key not in replays:
+    for key in sorted(set(offline) | set(replays) | set(realtimes) | set(expected or ())):
+        if key not in offline and key not in replays and key not in realtimes:
             rows.append({"clip": key[0], "method": key[1], "label": key[2], "landmark_strength": None,
                          "controls": "", "run_dir": ""})
             continue
-        row = dict(offline[key][1]) if key in offline else \
-            {"clip": key[0], "method": key[1], "label": key[2], "landmark_strength": None,
-             "controls": replays[key][1]["controls"], "run_dir": replays[key][1]["run_dir"]}
+        if key in offline:
+            row = dict(offline[key][1])
+        elif key in replays:
+            row = {"clip": key[0], "method": key[1], "label": key[2], "landmark_strength": None,
+                   "controls": replays[key][1]["controls"], "run_dir": replays[key][1]["run_dir"]}
+        else:
+            row = {"clip": key[0], "method": key[1], "label": key[2], "landmark_strength": None,
+                   "controls": realtimes[key][1]["controls"], "run_dir": realtimes[key][1]["run_dir"]}
         if key in replays:
             row.update({k: v for k, v in replays[key][1].items() if k.startswith("replay.")})
             row["controls"] = row["controls"] or replays[key][1]["controls"]
             row["landmark_strength"] = row["landmark_strength"] or row.get("replay.landmark_strength")
+        if key in realtimes:
+            row.update({k: v for k, v in realtimes[key][1].items() if k.startswith("realtime.")})
+            row["controls"] = row["controls"] or realtimes[key][1]["controls"]
+            row["landmark_strength"] = (row["landmark_strength"] or
+                                         row.get("realtime.landmark_strength"))
         rows.append(row)
     return rows
 
