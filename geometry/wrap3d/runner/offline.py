@@ -45,6 +45,8 @@ Scoring rules decided here (plan, Metric definitions):
     counts toward peak memory; ``occlusion_error`` needs the scoring-only
     ``silhouette_gt`` and ``occluder_gt`` masks (Q7); ``memory`` (peak RSS and MPS driver
     memory, ``None`` when MPS is absent) is always recorded.
+- ``prepass`` / ``prepass_incomplete`` go into run.json for methods exposing a pre-pass cache
+  (``method.prepass``); frames missing from the cache are the method's to report ``lost``.
 - Videos: ``grid.mp4`` (numbered-grid diagnostic) and ``material.mp4``
   (``cfg.texture`` presentation).
 - ``failures/`` holds the diagnostic composites of the 5 frames with the highest
@@ -303,6 +305,17 @@ def input_provenance(clip: Clip, cfg: RunConfig) -> dict:
     }
 
 
+def prepass_provenance(method) -> dict:
+    """``prepass`` (cache meta and frame counts) and ``prepass_incomplete`` for a method that
+    reads a pre-pass cache through a ``prepass`` attribute (``wrap3d.prepass.PrepassCache``);
+    ``{}`` for any other method. A missing or partial cache is flagged, never repaired (Q4/K18)."""
+    cache = getattr(method, "prepass", None)
+    if cache is None:
+        return {}
+    info = cache.provenance()
+    return {"prepass": info, "prepass_incomplete": not cache.complete}
+
+
 # --- runner -----------------------------------------------------------------------
 
 def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path = RUNS_DIR) -> Path:
@@ -373,6 +386,8 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
         raise
     startup_ms = (time.perf_counter() - t0) * 1e3
     startup_job_ms = max(0.0, worker.busy_ms_total - jobs_before_initialize)
+    run.update(prepass_provenance(method))   # a method reading a pre-pass cache exposes it as .prepass
+    write_json(run_dir / "run.json", run)
 
     scorer = None
     coord_kind = None

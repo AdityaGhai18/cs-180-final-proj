@@ -70,12 +70,15 @@ def replay_schedule(step_seconds: Callable[[int], float], n_frames: int,
     return out
 
 
-def _one_repeat(clip: Clip, method: WrapMethod, cfg: RunConfig) -> dict:
+def _one_repeat(clip: Clip, method: WrapMethod, cfg: RunConfig,
+                recorded_ms: Callable[[int], float] | None = None) -> dict:
     masks = clip.input_masks(cfg.mask_source)
     init = build_init(clip, method, cfg)
     t0 = time.perf_counter()
     method.initialize(init)
     startup_s = time.perf_counter() - t0
+    if recorded_ms is not None:
+        startup_s += recorded_ms(0) / 1000      # frame 0's model time is part of startup
     precision = device = None
     UNREPORTED = "unreported"
 
@@ -84,7 +87,7 @@ def _one_repeat(clip: Clip, method: WrapMethod, cfg: RunConfig) -> dict:
         frame, mask = clip.frame(k), update_mask(masks[k], method, k)
         u0 = time.perf_counter()
         out = method.update(frame, mask, float(clip.timestamps[k]))
-        dt = time.perf_counter() - u0
+        dt = time.perf_counter() - u0 if recorded_ms is None else recorded_ms(k) / 1000
         precision = out.diagnostics.get("precision", precision)
         device = out.diagnostics.get("device", device)
         return dt
@@ -112,20 +115,25 @@ def _agreed(per_repeat: list[dict], key: str) -> str:
 
 
 def run_replay(clip: Clip, method: WrapMethod, cfg: RunConfig, repeats: int = 3,
-               out_root: Path = RUNS_DIR) -> Path:
-    """Replay ``clip`` through ``method`` ``repeats`` times; write ``replay.json``; return the run dir."""
+               out_root: Path = RUNS_DIR, *, recorded_ms: Callable[[int], float] | None = None,
+               label: str = LABEL, extra: dict | None = None) -> Path:
+    """Replay ``clip`` through ``method`` ``repeats`` times; write ``replay.json``; return the run dir.
+
+    ``recorded_ms`` (frame -> ms) replaces the measured step time with recorded time (pre-pass
+    replay, see ``wrap3d.prepass.run_replay_recorded``); ``label`` and ``extra`` go into replay.json.
+    """
     clip.validate()
     clip.input_masks(cfg.mask_source)
     K = resolve_K(clip, cfg, method.needs_K)
     depth = resolve_depth(clip, cfg)      # cached; logged only (each repeat's build_init reloads it)
     landmarks = clip.landmarks.get(cfg.landmark_source)
-    per_repeat = [_one_repeat(clip, method, cfg) for _ in range(repeats)]
+    per_repeat = [_one_repeat(clip, method, cfg, recorded_ms) for _ in range(repeats)]
     med = {k: float(statistics.median(r[k] for r in per_repeat))
            for k in ("fps", "latency_p50_ms", "latency_p95_ms", "startup_ms")}
     run_dir = make_run_dir(out_root, cfg.experiment, clip.id, method.name)
     h, w = clip.frame(0).shape[:2]
     write_json(run_dir / "replay.json", {
-        "label": LABEL, "clip_id": clip.id, "method": method.name, "repeats": repeats,
+        "label": label, "clip_id": clip.id, "method": method.name, "repeats": repeats,
         "fps_clock": FPS, **med, "per_repeat": per_repeat,
         "n_frames_processed": per_repeat[0]["n_frames_processed"],
         "resolution": [w, h],
@@ -139,5 +147,5 @@ def run_replay(clip: Clip, method: WrapMethod, cfg: RunConfig, repeats: int = 3,
         "depth_model": depth.model_id if depth is not None else None,
         "depth": depth.meta() if depth is not None else None,
         "clip_meta": loggable_meta(clip.meta),
-        **git_info(), "versions": package_versions()})
+        **(extra or {}), **git_info(), "versions": package_versions()})
     return run_dir
