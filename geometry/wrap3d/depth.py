@@ -88,10 +88,12 @@ class DepthResult:
     fov_deg: float | None = None      # Depth Pro's predicted horizontal field of view
     dtype: str | None = None          # inference dtype, e.g. "float16"
     note: str = ""
+    cache_hit: bool | None = None     # transient call provenance; never persisted in cache meta
 
     def meta(self) -> dict:
         d = asdict(self)
         d.pop("depth")
+        d.pop("cache_hit")
         return d
 
 
@@ -307,9 +309,12 @@ def cached_depth(clip, model_name: ModelName, t: int = 0, cache_root: Path | Non
             meta = json.loads(str(z["meta"]))
             if meta.get("frame_sha256") == sha:
                 meta.pop("frame_sha256")
-                return DepthResult(depth=z["depth"].astype(np.float32), **meta)
+                result = DepthResult(depth=z["depth"].astype(np.float32), **meta)
+                result.cache_hit = True
+                return result
         log.warning("%s frame %d changed since %s was cached; recomputing", clip.id, t, path)
     r = (model or get_model(model_name)).predict(frame)
+    r.cache_hit = False
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp.npz")
     np.savez_compressed(tmp, depth=r.depth.astype(np.float32),
@@ -458,7 +463,8 @@ def _aligned_depth(clip, source: str, t: int, K: Intrinsics, fit: dict,
             f"eroded {fit['erode_px']} px; rescaled ×f_run/f_model = "
             f"{K.fx:g}/{fit['ref_focal_px']:g} (K source {K.source})")
     return DepthResult(depth=depth, kind="metric_Z", model_id=r.model_id, focal_px=float(K.fx),
-                       device=r.device, ms=r.ms, dtype=r.dtype, note=note)
+                       device=r.device, ms=r.ms, dtype=r.dtype, note=note,
+                       cache_hit=r.cache_hit)
 
 
 @dataclass(frozen=True)

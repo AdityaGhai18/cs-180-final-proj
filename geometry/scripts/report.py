@@ -23,6 +23,71 @@ COMPARISON_CLIPS = {
     "synthetic/plane_translate_seed1": "translation",
     "synthetic/cylinder_turntable_seed1": "rotation 15–30°",
 }
+EXP4_METRIC_COLUMNS = [
+    "clip", "method", "label", "pose.rot_deg_p95", "symmetry_axis.twist_deg_p95",
+    "symmetry_axis.swing_deg_p95", "pose.trans_frac_median", "pose.s",
+    "geometry_stability.median_std_frac", "coverage.mean", "coverage_gt.mean",
+    "lost_frac", "slip.median", "slip.p95", "timing_ms.update_p50", "run_id",
+]
+
+
+def _replay_paths(root: Path, exp: str, expected: list[tuple[str, str, str]],
+                  allowed_run_ids: dict[tuple[str, str, str], str] | None = None) -> dict:
+    """Replay artifacts are separate run IDs from their matching offline records."""
+    wanted = set(expected)
+    found = {}
+    for path in (Path(root) / exp).glob("*/*/*/replay.json"):
+        try:
+            doc = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        cfg = doc.get("config") or {}
+        key = (doc.get("clip_id", ""), doc.get("method", ""), cfg.get("label", ""))
+        if allowed_run_ids is not None and allowed_run_ids.get(key) != path.parent.name:
+            continue
+        per_repeat = doc.get("per_repeat")
+        if (key not in wanted or doc.get("repeats") != 3
+                or not isinstance(per_repeat, list) or len(per_repeat) != 3):
+            continue
+        run_dir = path.parent
+        if key not in found or run_dir.name > found[key]["run_id"]:
+            found[key] = {"run_id": run_dir.name, "run_dir": str(run_dir),
+                          "replay_path": str(path), "doc": doc}
+    return found
+
+
+def _diagnostic_summary(row: dict) -> dict:
+    """Summarize per-frame ICP values, excluding frame zero from registration metrics."""
+    if not row.get("run_dir"):
+        return {}
+    path = Path(row["run_dir"]) / "per_frame.jsonl"
+    if not path.is_file():
+        return {}
+    frames = [json.loads(line) for line in path.read_text().splitlines()]
+    frames = [f for f in frames if int(f.get("t", 0)) > 0]
+    out = {"clip": row["clip"], "method": row["method"], "label": row["label"],
+           "run_id": Path(row["run_dir"]).name,
+           "n_frames": len(frames),
+           "lost_frames": sum(bool(f.get("lost")) for f in frames)}
+    keys = {
+        "scale": "scale", "overlap": "overlap", "fitness": "fitness",
+        "rmse": "rmse", "n_corr": "n_corr", "depth_ms": "depth_ms",
+        "cloud_ms": "cloud_ms", "normals_ms": "normals_ms", "icp_ms": "icp_ms",
+        "kalman_ms": "kalman_ms", "pnp_disagreement_deg": "pnp_disagreement_deg",
+    }
+    import numpy as np
+    for label, key in keys.items():
+        values = []
+        for frame in frames:
+            value = (frame.get("diagnostics") or {}).get(key)
+            if isinstance(value, (int, float)) and value is not None:
+                value = float(value)
+                if value == value and abs(value) != float("inf"):
+                    values.append(value)
+        out[f"{label}_median"] = statistics.median(values) if values else None
+        out[f"{label}_p95"] = float(np.percentile(values, 95)) if values else None
+        out[f"{label}_n"] = len(values)
+    return out
 
 
 def frame_rows(row: dict) -> list[dict]:
@@ -141,6 +206,292 @@ def exp3_report(root: Path, columns: list[str] | None) -> tuple[str, int]:
     return "\n\n".join(sections) + "\n", len(rows)
 
 
+def exp4_report(root: Path) -> tuple[str, int]:
+    """Plan-format Experiment 4 tables, including Q17 coverage and ICP diagnostics."""
+    from wrap3d.runner.matrix import EVAL_MATRIX
+
+    from run_exp3 import Condition as Exp3Condition
+    from run_exp4 import (BEST_RIGID_ESTIMATOR, ICP_GRAD_THRESH, NORMAL_RADIUS_VOXELS,
+                          Condition as Exp4Condition, _expected_full_run_count,
+                          _latest_full_offline_manifest, _latest_full_replay_manifest,
+                          comparison_slots, exp4_conditions)
+
+    replay_manifests = sorted((Path(root) / "exp4").glob("manifest_replay_*.json"))
+    _, selection_manifest = _latest_full_offline_manifest(root)
+    replay_manifest = None
+    replay_manifest_path = None
+    latest_full_replay_attempt = None
+    for path in reversed(replay_manifests):
+        try:
+            candidate = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if (candidate.get("clips_filter")
+                or candidate.get("n_expected") != _expected_full_run_count()):
+            continue
+        latest_full_replay_attempt = (path, candidate)
+        break
+    complete_replay = _latest_full_replay_manifest(
+        root, selection_manifest["best_rigid_estimator"])
+    if complete_replay is not None:
+        replay_manifest_path, replay_manifest = complete_replay
+    filtered_replay_exists = False
+    for path in replay_manifests:
+        try:
+            if json.loads(path.read_text()).get("clips_filter"):
+                filtered_replay_exists = True
+                break
+        except (OSError, json.JSONDecodeError):
+            continue
+    best_rigid = ((selection_manifest or {}).get("best_rigid_estimator")
+                  or BEST_RIGID_ESTIMATOR)
+    rigid_selection = (selection_manifest or {}).get("rigid_estimator_selection") or {}
+
+    specs = EVAL_MATRIX["exp4"]
+    conditions = exp4_conditions(best_rigid)
+    expected_pnp, expected_icp = [], []
+    for spec in specs:
+        if spec.skip_reason:
+            continue
+        K = "dataset" if spec.loader in {"synthetic", "kubric", "ycbv"} else "estimated"
+        for mask in spec.mask_sources:
+            pnp_label = Exp3Condition("pnp", "depthpro", K).label(mask, spec)
+            expected_pnp.append((spec.clip_id, "pnp", pnp_label))
+            for condition in conditions:
+                label = condition.label(mask, spec, K, ICP_GRAD_THRESH, NORMAL_RADIUS_VOXELS)
+                expected_icp.append((spec.clip_id, condition.method, label))
+    expected_pnp = list(dict.fromkeys(expected_pnp))
+    expected_icp = list(dict.fromkeys(expected_icp))
+
+    # A pre-Q23 pass may have executed p2plane follow-ups before the measured
+    # best-rigid selection changed. Preserve those artifacts as explicitly
+    # superseded evidence, without admitting them to the selected-method tables.
+    superseded_conditions = []
+    for raw in rigid_selection.get("superseded_followups", []):
+        try:
+            superseded_conditions.append(Exp4Condition(
+                estimator=raw["estimator"], target=raw["target"], init=raw["init"],
+                geometry=raw["geometry"], depth_source=raw["depth_source"],
+                mapping=raw["mapping"]))
+        except (KeyError, TypeError):
+            continue
+    expected_superseded = []
+    for spec in specs:
+        if spec.skip_reason:
+            continue
+        K = "dataset" if spec.loader in {"synthetic", "kubric", "ycbv"} else "estimated"
+        for mask in spec.mask_sources:
+            for condition in superseded_conditions:
+                label = condition.label(mask, spec, K, ICP_GRAD_THRESH, NORMAL_RADIUS_VOXELS)
+                expected_superseded.append((spec.clip_id, condition.method, label))
+    expected_superseded = list(dict.fromkeys(expected_superseded))
+
+    pnp_keys = set(expected_pnp)
+    pnp_rows = [r for r in collect_runs("exp3", root, expected=expected_pnp)
+                if (r.get("clip"), r.get("method"), r.get("label")) in pnp_keys]
+    # Exclude the tuning labels left in exp4 by any earlier runner version.
+    icp_keys = set(expected_icp)
+    icp_rows = [r for r in collect_runs("exp4", root, expected=expected_icp)
+                if (r.get("clip"), r.get("method"), r.get("label")) in icp_keys
+                and r.get("method", "").startswith("icp_")
+                and not r.get("label", "").startswith("tuning /")]
+    superseded_keys = set(expected_superseded)
+    superseded_found = [r for r in collect_runs("exp4", root, expected=expected_superseded)
+                        if (r.get("clip"), r.get("method"), r.get("label")) in superseded_keys
+                        and r.get("method", "").startswith("icp_")]
+    superseded_by_key = {(r["clip"], r["method"], r["label"]): r
+                         for r in superseded_found}
+    superseded_rows = []
+    for key in expected_superseded:
+        row = superseded_by_key.get(key)
+        superseded_rows.append({
+            "clip": key[0], "method": key[1],
+            "config": key[2].split(" / ICP source=", 1)[-1],
+            "status": ("superseded run found" if row and row.get("run_dir")
+                       else "expected superseded run missing"),
+            "run_id": Path(row["run_dir"]).name if row and row.get("run_dir") else None,
+            "run_dir": row.get("run_dir") if row else None,
+        })
+    allowed_icp_replays = {
+        (ref["clip"], ref["method"], ref["label"]): ref["run_id"]
+        for ref in (replay_manifest or {}).get("replay_run_refs", [])
+        if all(k in ref for k in ("clip", "method", "label", "run_id"))
+    }
+    replay_paths = {
+        **_replay_paths(root, "exp3", expected_pnp),
+        **_replay_paths(root, "exp4", expected_icp,
+                        allowed_run_ids=allowed_icp_replays),
+    }
+
+    def decorate(row: dict) -> dict:
+        row = dict(row)
+        row["run_id"] = Path(row["run_dir"]).name if row.get("run_dir") else None
+        key = (row.get("clip"), row.get("method"), row.get("label"))
+        replay = replay_paths.get(key)
+        replay_doc = replay.get("doc") if replay else None
+        row["replay.run_id"] = replay.get("run_id") if replay else None
+        row["replay.run_dir"] = replay.get("run_dir") if replay else None
+        for key_name, doc_name in (("replay.fps", "fps"),
+                                   ("replay.latency_p50_ms", "latency_p50_ms"),
+                                   ("replay.latency_p95_ms", "latency_p95_ms"),
+                                   ("replay.startup_ms", "startup_ms"),
+                                   ("replay.device", "device"),
+                                   ("replay.precision", "precision"),
+                                   ("replay.runtime_cost_model", "runtime_cost_model"),
+                                   ("replay.depth_inference_timing", "depth_inference_timing")):
+            row[key_name] = replay_doc.get(doc_name) if replay_doc else None
+        return row
+
+    all_rows = [decorate(r) for r in pnp_rows + icp_rows]
+    all_rows.sort(key=lambda r: (r.get("clip", ""), r.get("method", ""), r.get("label", "")))
+    diagnostics = [_diagnostic_summary(r) for r in icp_rows if r.get("run_dir")]
+    diagnostics = [r for r in diagnostics if r]
+
+    by_key = {(r["clip"], r["method"], r["label"]): r for r in icp_rows}
+    fixed = next(c for c in conditions if c.estimator == best_rigid
+                 and c.geometry == "fixed" and c.mapping == "projection"
+                 and c.depth_source == "dav2_rel_small")
+    refreshed = next(c for c in conditions if c.estimator == best_rigid
+                     and c.geometry == "refreshed" and c.mapping == "projection"
+                     and c.depth_source == "dav2_rel_small")
+    refresh_rows = []
+    for spec in specs:
+        if spec.skip_reason:
+            continue
+        K = "dataset" if spec.loader in {"synthetic", "kubric", "ycbv"} else "estimated"
+        for mask in spec.mask_sources:
+            label_fixed = fixed.label(mask, spec, K, ICP_GRAD_THRESH, NORMAL_RADIUS_VOXELS)
+            label_refresh = refreshed.label(mask, spec, K, ICP_GRAD_THRESH, NORMAL_RADIUS_VOXELS)
+            a = by_key.get((spec.clip_id, fixed.method, label_fixed))
+            b = by_key.get((spec.clip_id, refreshed.method, label_refresh))
+            if a is None and b is None:
+                continue
+            refresh_rows.append({
+                "clip": spec.clip_id, "mask": mask, "landmarks": spec.landmark_source,
+                "fixed_coverage": (a or {}).get("coverage.mean"),
+                "fixed_coverage_gt": (a or {}).get("coverage_gt.mean"),
+                "fixed_lost_frac": (a or {}).get("lost_frac"),
+                "fixed_run_id": Path(a["run_dir"]).name if a and a.get("run_dir") else None,
+                "refreshed_coverage": (b or {}).get("coverage.mean"),
+                "refreshed_coverage_gt": (b or {}).get("coverage_gt.mean"),
+                "refreshed_lost_frac": (b or {}).get("lost_frac"),
+                "refreshed_run_id": Path(b["run_dir"]).name if b and b.get("run_dir") else None,
+            })
+
+    recordings = [{"clip": s.clip_id, "status": "skipped", "reason": s.skip_reason}
+                  for s in specs if s.skip_reason]
+    if replay_manifest:
+        replay_status = (
+            f"The Exp4 ICP 3-repeat replay has a manifest ({replay_manifest_path}): "
+            f"{replay_manifest.get('n_complete', 0)}/{replay_manifest.get('n_expected', 0)} "
+            f"expected rows complete, {replay_manifest.get('n_ok', 0)} newly executed, "
+            f"{replay_manifest.get('n_missing', 0)} missing, "
+            f"{len(replay_manifest.get('errors', []))} errors; repeats="
+            f"{replay_manifest.get('repeats')}. ICP replay clock adds historical DA-V2 inference "
+            "time on cache hits; cache-miss inference is measured live after frame 0, and frame 0 "
+            "inference is charged to startup. That startup value is method initialization plus "
+            "frame-0 DA-V2 inference; the rest of frame-0 update is excluded. Cached depth reads "
+            "remain inside update wall time. "
+            "PnP replay baselines are separately "
+            "reused from Exp3 and are identified by their own run IDs and paths."
+        )
+    else:
+        if latest_full_replay_attempt:
+            attempt_path, attempt = latest_full_replay_attempt
+            replay_status = (
+                f"The latest unfiltered replay attempt ({attempt_path}) is incomplete, uses an "
+                "older timing protocol, or does not match the current Q23 selection: "
+                f"{attempt.get('n_complete', 0)}/"
+                f"{attempt.get('n_expected', 0)} expected rows complete, "
+                f"{attempt.get('n_missing', 0)} missing, "
+                f"{len(attempt.get('errors', []))} errors. No ICP replay values are included "
+                "in the full-matrix table."
+            )
+        elif filtered_replay_exists:
+            replay_status = (
+                "No unfiltered full-matrix Exp4 ICP replay manifest is available. "
+                "Clip-filtered replay artifacts are omitted from this table. A complete replay "
+                "remains gated on the R19/Q16 idle-host check."
+            )
+        else:
+            replay_status = (
+                "No unfiltered full-matrix Exp4 ICP replay manifest is available; the replay "
+                "remains gated on the R19/Q16 idle-host check. Any PnP values shown are the "
+                "separately identified Exp3 baseline, not an Exp4 ICP timing run."
+            )
+    pnp_replay_provenance = (
+        "PnP timing caveat (R26): 23 of the 29 reused Exp3 replay records came from the "
+        "unverified overnight pass; six came from the verified resume. The overnight PnP "
+        "latencies are retained for context and must not be treated as idle-host evidence."
+    )
+    columns = EXP4_METRIC_COLUMNS + [
+        "replay.fps", "replay.latency_p95_ms", "replay.runtime_cost_model",
+        "replay.depth_inference_timing", "replay.run_id", "replay.run_dir", "run_dir",
+    ]
+    diag_columns = [
+        "clip", "method", "run_id", "n_frames", "lost_frames",
+        "scale_median", "scale_p95", "overlap_median", "overlap_p95",
+        "fitness_median", "fitness_p95", "rmse_median", "rmse_p95",
+        "n_corr_median", "n_corr_p95", "depth_ms_median", "depth_ms_p95",
+        "cloud_ms_median", "normals_ms_median", "icp_ms_median", "kalman_ms_median",
+        "pnp_disagreement_deg_median", "pnp_disagreement_deg_p95",
+    ]
+    sections = [
+        "## Q17 comparison slots",
+        "The 17 comparison slots share runs; the table lists the deduplicated ICP set.",
+        markdown_table(comparison_slots(best_rigid),
+                       ["comparison", "slot", "method", "source"]),
+        "## Best rigid estimator selection (Q23)",
+        f"Selected: {best_rigid}. The rule is: {rigid_selection.get('rule', 'selection manifest not available yet')}.",
+        markdown_table(rigid_selection.get("ranked", []), [
+            "estimator", "n_clips", "expected_dense_clips",
+            "median_symmetry_aware_rotation_p95_deg", "median_translation_frac",
+            "median_lost_frac"]),
+        "## Pose, geometry stability, and replay summary",
+        replay_status,
+        pnp_replay_provenance,
+        markdown_table(all_rows, columns),
+        "## Superseded pre-selection follow-up runs",
+        "These older p2plane follow-ups were run before Q23 selected the rigid estimator. "
+        "They are listed for provenance and are excluded from the selected-method comparison tables.",
+        markdown_table(superseded_rows,
+                       ["clip", "method", "config", "status", "run_id", "run_dir"]),
+        "## Refreshed projection coverage on DA-V2 rows",
+        "This matched table checks both rendered coverage and dense-GT coverage for the "
+        "best-rigid projection comparison. A missing row means its run is absent; it is not "
+        "filled from the other geometry.",
+        markdown_table(refresh_rows, [
+            "clip", "mask", "landmarks", "fixed_coverage", "fixed_coverage_gt",
+            "fixed_lost_frac", "fixed_run_id", "refreshed_coverage", "refreshed_coverage_gt",
+            "refreshed_lost_frac", "refreshed_run_id"]),
+        "## ICP diagnostics and stage timing",
+        "Per-frame values exclude frame 0 for registration statistics. depth_ms is the "
+        "DepthResult inference time stored with that frame's cached DA-V2 prediction, not "
+        "the frame-cache lookup time. Stage times are cloud construction, normal estimation, "
+        "registration, and (where enabled) Kalman update/re-solve.",
+        markdown_table(diagnostics, diag_columns),
+        "## Skipped recording rows",
+        markdown_table(recordings, ["clip", "status", "reason"]),
+        "## Interpretation notes",
+        "- Frame 0 is the identity pose for both PnP and ICP. B1 aligns the DA-V2 frame-0 "
+        "prediction to Depth Pro on the eroded frame-0 mask; any residual between those two "
+        "fits therefore first appears as a frame-0-to-frame-1 offset, because frame 0 itself "
+        "does not run ICP.",
+        "- On dav2_* rows, RunConfig.depth_source=depthpro deliberately seeds the fixed "
+        "reference mesh and any PnP initializer. IcpMethod.depth_source is the DA-V2 source "
+        "listed in the run label. It must not be rescaled a second time after B1's frame-depth "
+        "provider has put it in frame-0 Depth Pro units at K.",
+        "- The report includes symmetric-axis twist and swing, ordinary pose error, geometry "
+        "stability, scale, overlap, correspondences, fitness/RMSE, and stage timing. TMT mug "
+        "rows have landmark slip but no dense pose ground truth, so pose and twist fields are blank.",
+        "- Depth-source/VDA decision: compare the rel and metric rows' geometry stability, "
+        "lost frames, landmark slip, and ICP diagnostics. VDA is not run unless those rows "
+        "show that temporal depth jitter limits the result; if that evidence appears, the "
+        "controller must request the Q20 download approval before adding VDA.",
+    ]
+    return "\n\n".join(sections) + "\n", len(all_rows)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--exp", required=True)
@@ -154,12 +505,34 @@ def main() -> None:
     expected = list(itertools.product(args.clips, args.methods, args.labels)) or None
     if args.exp == "exp3":
         doc, n_rows = exp3_report(args.root, args.columns)
+    elif args.exp == "exp4":
+        doc, n_rows = exp4_report(args.root)
     else:
         rows = collect_runs(args.exp, args.root, expected=expected)
         columns = DEFAULT_COLUMNS if args.columns is None else args.columns
         doc, n_rows = f"# {args.exp}\n\n{markdown_table(rows, columns)}", len(rows)
     args.out.mkdir(parents=True, exist_ok=True)
-    path = args.out / f"{args.exp}_tables.md"
+    if args.exp == "exp4":
+        path = args.out / "exp4.md"
+        start_marker = "<!-- EXP4 GENERATED TABLES START -->"
+        end_marker = "<!-- EXP4 GENERATED TABLES END -->"
+        if path.is_file():
+            existing = path.read_text()
+            if existing.count(start_marker) == 1 and existing.count(end_marker) == 1:
+                start = existing.index(start_marker) + len(start_marker)
+                end = existing.index(end_marker)
+                if start < end:
+                    doc = existing[:start] + "\n\n" + doc.rstrip() + "\n\n" + existing[end:]
+                else:
+                    path = args.out / "exp4_tables.md"
+            else:
+                # A report without explicit generated-region markers may contain
+                # authored results; preserve it and write tables beside it.
+                path = args.out / "exp4_tables.md"
+        else:
+            path = args.out / "exp4_tables.md"
+    else:
+        path = args.out / f"{args.exp}_tables.md"
     path.write_text(doc)
     print(f"{n_rows} rows -> {path}")
 

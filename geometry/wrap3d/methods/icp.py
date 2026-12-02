@@ -126,7 +126,12 @@ DEPTH_SOURCES = (*FRAME_DEPTH_SOURCES, "gt_depth")
 VOXEL_FRAC = 0.01            # of the reference diagonal
 MAX_DIST_VOXELS = 3.0        # icp_max_dist = 3 x voxel
 ICP_ITERS = 30
-NORMAL_RADIUS_VOXELS = 3.0   # PROPOSAL A.4 Stage 3
+# Exp 4 dev freeze: grad_thresh=3.0, normal radius=2.0 voxels.
+# Evidence: runs/exp4_tune/manifest_20261201-190152.json; selected run IDs
+# 190217-40684f, 190249-82e54c, 190357-f31aae, 190526-79c955,
+# 190722-4e4010, 190903-207826, 190944-a2916c (20261201 prefix).
+ICP_GRAD_THRESH = 3.0        # masked_cloud depth-edge rejection
+NORMAL_RADIUS_VOXELS = 2.0   # B2 proposed 3.0; tuned on Exp 4 development clips
 MIN_POINTS = 30              # fewer is a degenerate cloud (Review Focus 2)
 LOST_FITNESS = 0.3
 LOST_FRAMES = 3
@@ -254,7 +259,9 @@ class IcpMethod:
                  geometry: Literal["fixed", "refreshed"] = "fixed",
                  depth_source: str = "dav2_rel_small",
                  mapping: Literal["projection", "triplanar"] = "projection", *,
-                 renderer: Open3DRaycastRenderer | None = None, seed: int = 0):
+                 renderer: Open3DRaycastRenderer | None = None, seed: int = 0,
+                 grad_thresh: float = ICP_GRAD_THRESH,
+                 normal_radius_voxels: float = NORMAL_RADIUS_VOXELS):
         if depth_source in DEFERRED_FRAME_DEPTH_SOURCES:
             raise NotImplementedError(
                 f"depth source {depth_source!r} is deferred (ruling Q20: Video Depth Anything "
@@ -268,6 +275,12 @@ class IcpMethod:
                 raise ValueError(f"icp {what} {value!r} not in {allowed}")
         self.estimator, self.target, self.init_mode = estimator, target, init
         self.geometry, self.depth_source, self.mapping = geometry, depth_source, mapping
+        if not math.isfinite(grad_thresh) or grad_thresh < 0:
+            raise ValueError("grad_thresh must be finite and nonnegative")
+        if not math.isfinite(normal_radius_voxels) or normal_radius_voxels <= 0:
+            raise ValueError("normal_radius_voxels must be finite and positive")
+        self.grad_thresh = float(grad_thresh)
+        self.normal_radius_voxels = float(normal_radius_voxels)
         self.name = icp_name(estimator, target, init, geometry, depth_source, mapping)
         self.renderer = renderer or Open3DRaycastRenderer()
         self.seed = seed
@@ -310,13 +323,14 @@ class IcpMethod:
         self._ref_ok = bool(np.isfinite(diagonal) and diagonal > 0)
         n_ref = 0
         if self._ref_ok:
-            ref = masked_cloud(ref_depth, mask0, self._K, rgb=init.frame)
+            ref = masked_cloud(ref_depth, mask0, self._K, rgb=init.frame,
+                               grad_thresh=self.grad_thresh)
             if len(ref.points):
                 ref = voxel_downsample(ref, self._voxel)
             n_ref = len(ref.points)
             self._ref_ok = n_ref >= MIN_POINTS
         if self._ref_ok:
-            ref = estimate_normals(ref, NORMAL_RADIUS_VOXELS * self._voxel)
+            ref = estimate_normals(ref, self.normal_radius_voxels * self._voxel)
             self._reference = _keyframe(0, np.eye(4), ref)
             if self.target == "keyframe":
                 self.keyframes = KeyframeStore(max_keyframes=KF_MAX)
@@ -337,6 +351,8 @@ class IcpMethod:
         self.init_info = {
             "name": self.name, "switches": parse_icp_name(self.name), "reference": info,
             "voxel": self._voxel, "icp_max_dist": self._max_dist, "icp_iters": ICP_ITERS,
+            "grad_thresh": self.grad_thresh,
+            "normal_radius_voxels": self.normal_radius_voxels,
             "reference_diagonal": diagonal, "n_reference_points": n_ref,
             "reference_degenerate": not self._ref_ok,
             "mesh_vertices": len(self._mesh.vertices), "mesh_faces": len(self._mesh.faces),
@@ -350,21 +366,23 @@ class IcpMethod:
 
     # --- per frame helpers --------------------------------------------------------
 
-    def _frame_depth(self, timestamp: float) -> tuple[np.ndarray, float]:
-        """This frame's depth (frame-0 units at K; NaN where invalid) and its ms."""
+    def _frame_depth(self, timestamp: float) -> tuple[np.ndarray, float, bool | None]:
+        """This frame's depth, inference ms, and whether the source came from cache."""
         t = self._init.frame_index(timestamp)
         if self.depth_source == "gt_depth":
             start = time.perf_counter()
             depth = np.asarray(self._gt_frames(t), float)
             ms = (time.perf_counter() - start) * 1e3
+            cache_hit = None
         else:
             res = self._init.frame_depth(self.depth_source, t)
             depth, ms = np.asarray(res.depth, float), float(res.ms)
+            cache_hit = getattr(res, "cache_hit", None)
         if depth.shape != (self._K.height, self._K.width):
             raise ValueError(f"frame depth {depth.shape} does not match K "
                              f"{(self._K.height, self._K.width)}")
         with np.errstate(invalid="ignore"):
-            return np.where(np.isfinite(depth) & (depth > 0), depth, np.nan), ms
+            return np.where(np.isfinite(depth) & (depth > 0), depth, np.nan), ms, cache_hit
 
     def _with_object_placement(self, out: WrapOutput) -> WrapOutput:
         if self.mapping == "triplanar":
@@ -471,7 +489,7 @@ class IcpMethod:
             else:
                 T_pnp = np.asarray(p.pose, float)
 
-        depth, diag["depth_ms"] = self._frame_depth(timestamp)
+        depth, diag["depth_ms"], diag["depth_cache_hit"] = self._frame_depth(timestamp)
         x_used = self._kalman.x if self._kalman is not None else 0.0
         depth = depth * math.exp(x_used)               # A.5 Layer 2 (exp(0) = 1 otherwise)
         if first:
@@ -482,7 +500,7 @@ class IcpMethod:
             return self._degenerate(mask.shape, diag, events, "reference", cloud_start)
         if not mask.any():
             return self._degenerate(mask.shape, diag, events, "empty_mask", cloud_start)
-        cloud = masked_cloud(depth, mask, self._K, rgb=frame)
+        cloud = masked_cloud(depth, mask, self._K, rgb=frame, grad_thresh=self.grad_thresh)
         if len(cloud.points):
             cloud = voxel_downsample(cloud, self._voxel)
         if len(cloud.points) < MIN_POINTS:
@@ -506,7 +524,7 @@ class IcpMethod:
             diag["cloud_ms"] = (time.perf_counter() - cloud_start) * 1e3
 
             start = time.perf_counter()
-            cloud = estimate_normals(cloud, NORMAL_RADIUS_VOXELS * self._voxel)
+            cloud = estimate_normals(cloud, self.normal_radius_voxels * self._voxel)
             diag["normals_ms"] = (time.perf_counter() - start) * 1e3
             r = register(cloud, target.cloud, "sim_p2p" if sim else self.estimator, guess,
                          self._max_dist, ICP_ITERS)

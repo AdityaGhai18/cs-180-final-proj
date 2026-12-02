@@ -23,7 +23,7 @@ from typing import Callable
 import numpy as np
 
 from ..data.clip import Clip
-from ..methods.base import WrapMethod
+from ..methods.base import WrapMethod, WrapOutput
 from .offline import RunConfig, build_init, loggable_meta, resolve_depth, resolve_K, update_mask
 from .runlog import RUNS_DIR, git_info, make_run_dir, package_versions, write_json
 
@@ -72,7 +72,8 @@ def replay_schedule(step_seconds: Callable[[int], float], n_frames: int,
 
 def _one_repeat(clip: Clip, method: WrapMethod, cfg: RunConfig,
                 recorded_ms: Callable[[int], float] | None = None,
-                is_timed: Callable[[int], bool] | None = None) -> dict:
+                is_timed: Callable[[int], bool] | None = None,
+                extra_step_ms: Callable[[int, WrapOutput], float] | None = None) -> dict:
     masks = clip.input_masks(cfg.mask_source)
     init = build_init(clip, method, cfg)
     t0 = time.perf_counter()
@@ -83,21 +84,32 @@ def _one_repeat(clip: Clip, method: WrapMethod, cfg: RunConfig,
     precision = device = None
     UNREPORTED = "unreported"
 
-    def update(k: int) -> float:
+    def update(k: int) -> tuple[float, float]:
         nonlocal precision, device
         frame, mask = clip.frame(k), update_mask(masks[k], method, k)
         u0 = time.perf_counter()
         out = method.update(frame, mask, float(clip.timestamps[k]))
-        dt = time.perf_counter() - u0 if recorded_ms is None else recorded_ms(k) / 1000
+        added_s = 0.0
+        if recorded_ms is None:
+            dt = time.perf_counter() - u0
+            if extra_step_ms is not None:
+                added_ms = float(extra_step_ms(k, out))
+                if not math.isfinite(added_ms) or added_ms < 0:
+                    raise ValueError(f"extra_step_ms({k}) must be finite and nonnegative")
+                added_s = added_ms / 1000
+                dt += added_s
+        else:
+            dt = recorded_ms(k) / 1000
         precision = out.diagnostics.get("precision", precision)
         device = out.diagnostics.get("device", device)
-        return dt
+        return dt, added_s
 
     # frame 0 is the startup frame: its update is run (state setup) but not timed into fps/latency
-    update(0)
+    _, frame0_added_s = update(0)
+    startup_s += frame0_added_s
     clock, steps, lats, t_steps, t_lats = ReplayClock(clip.n_frames), [], [], [], []
     while (k := clock.next_frame()) is not None:
-        step = update(k)
+        step, _ = update(k)
         _, arr, fin = clock.finish(step)
         steps.append(step)
         lats.append(1000 * (fin - arr))
@@ -125,18 +137,22 @@ def _agreed(per_repeat: list[dict], key: str) -> str:
 def run_replay(clip: Clip, method: WrapMethod, cfg: RunConfig, repeats: int = 3,
                out_root: Path = RUNS_DIR, *, recorded_ms: Callable[[int], float] | None = None,
                is_timed: Callable[[int], bool] | None = None,
+               extra_step_ms: Callable[[int, WrapOutput], float] | None = None,
                label: str = LABEL, extra: dict | None = None) -> Path:
     """Replay ``clip`` through ``method`` ``repeats`` times; write ``replay.json``; return the run dir.
 
     ``recorded_ms`` (frame -> ms) replaces the measured step time with recorded time (pre-pass
-    replay, see ``wrap3d.prepass.run_replay_recorded``); ``label`` and ``extra`` go into replay.json.
+    replay, see ``wrap3d.prepass.run_replay_recorded``). ``extra_step_ms`` adds a recorded stage
+    cost from the just-produced output to measured update wall time; on frame 0 it is charged to
+    startup. ``label`` and ``extra`` go into replay.json.
     """
     clip.validate()
     clip.input_masks(cfg.mask_source)
     K = resolve_K(clip, cfg, method.needs_K)
     depth = resolve_depth(clip, cfg)      # cached; logged only (each repeat's build_init reloads it)
     landmarks = clip.landmarks.get(cfg.landmark_source)
-    per_repeat = [_one_repeat(clip, method, cfg, recorded_ms, is_timed) for _ in range(repeats)]
+    per_repeat = [_one_repeat(clip, method, cfg, recorded_ms, is_timed, extra_step_ms)
+                  for _ in range(repeats)]
     med = {k: float(statistics.median(r[k] for r in per_repeat))
            for k in ("fps", "latency_p50_ms", "latency_p95_ms", "startup_ms")}
     if is_timed is not None:

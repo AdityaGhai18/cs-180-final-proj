@@ -20,6 +20,43 @@ On macOS, Open3D needs `brew install libusb` first.
 
 Slow tests are skipped unless `--runslow` is passed.
 
+## Experiment 4
+
+From `geometry/`, run `python scripts/run_exp4.py --dev` to tune the two builder-left ICP
+defaults on the development clips. The frozen values are `grad_thresh=3.0` and
+`normal_radius_voxels=2.0`; the symmetry-aware selection rule and selected run IDs are in
+`runs/exp4_tune/manifest_20261201-190152.json`. Then run `python scripts/run_exp4.py --all`
+for the Q17-limited offline matrix and `python scripts/report.py --exp exp4` to refresh the
+marked table section in `results/exp4.md`. The generator preserves the authored findings; if
+that report is absent or has no generated-region markers, it writes `results/exp4_tables.md`.
+
+The matrix reuses Experiment 3 PnP rows when clip, mask, landmarks, Depth Pro reference and
+intrinsics match. It runs 11 unique ICP configurations for 17 comparison slots. `RunConfig`
+uses `depth_source=depthpro` to build the frame-0 reference; the ICP condition label selects
+`dav2_rel_small` or `dav2_metric` for per-frame depth. The script disables model and dataset
+downloads. It uses locally cached weights and writes any newly inferred DA-V2 frames to the
+ignored depth cache.
+
+The full run completes the five-estimator pose sweep, applies Q23 over the shared dense-pose
+clips, then runs follow-ups for the selected rigid estimator. The current offline manifest is
+`runs/exp4/manifest_offline_20261201-195351.json`: it selected `colored`, completed all 319
+selected conditions, newly ran 174 selected-estimator follow-ups, reused 145 base rows, and
+had no errors or missing rows. The earlier p2plane follow-ups are retained and identified as
+superseded in `results/exp4.md`. The report also records all 29 matching Experiment 3 PnP
+baseline references and the planned `recording/stationary_lighting` skip.
+
+For three-repeat timing, run `python scripts/run_exp4.py --replay --all` only after the
+controller confirms the machine is idle and an immediate load check passes. The replay clock
+charges measured update wall time plus historical DA-V2 inference milliseconds on depth-cache
+hits. On cache misses after frame 0, inference runs inside the measured update and is not charged
+again; frame-0 inference is charged to startup. That startup value includes method initialization
+and frame-0 DA-V2 inference; it excludes the rest of frame-0 update. Cached depth reads remain part
+of update time. This timing model is labelled in each artifact and is not live uncached model
+execution under replay contention. The replay reuses the matching
+Exp3 PnP timing artifact and records ICP replay artifacts separately. R26 applies to the PnP
+comparison: 23 of 29 reused records come from the unverified overnight pass; six come from the
+verified resume, so the overnight latencies are context only.
+
 Renderer timing (Open3D raycast, 640×480, ~50k tris, Apple M4 Pro): median 21.5 ms
 
 Depth models (`tests/test_depth_intrinsics.py --runslow`, one 640×480 frame, warm
