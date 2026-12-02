@@ -35,11 +35,12 @@ class _Fake:
 
     def __init__(self, name, clip, fn, kind, focal=None):
         self.name, self.fn, self.kind, self.focal = name, fn, kind, focal
-        self.index = {depth_mod._frame_sha(clip.frame(t)): t for t in range(clip.n_frames)}
+        self._sha = depth_mod._frame_sha     # bound now: spies on _frame_sha see only wrap3d's
+        self.index = {self._sha(clip.frame(t)): t for t in range(clip.n_frames)}
         self.clip, self.calls = clip, []
 
     def predict(self, rgb):
-        t = self.index[depth_mod._frame_sha(rgb)]
+        t = self.index[self._sha(rgb)]
         self.calls.append(t)
         return DepthResult(depth=self.fn(self.clip, t).astype(np.float32), kind=self.kind,
                            model_id=f"fake/{self.name}", focal_px=self.focal, device="cpu",
@@ -202,6 +203,58 @@ def test_empty_alignment_mask_raises_clearly(fakes):
     clip, _, _ = fakes
     with pytest.raises(ValueError, match="frame-0 alignment"):
         frame_depth(clip, "dav2_rel_small", 0, clip.K, mask0=np.zeros_like(_mask0(clip)))
+
+
+def test_relative_scale_only_fallback_on_near_constant_depth(fakes):
+    clip, models, _ = fakes
+    # a near-constant predictor is inseparable from the constant column: A5 falls back
+    # to b = 0 and frame_depth records it
+    models["dav2_rel_small"].fn = lambda c, t: np.full(c.frame(t).shape[:2], 2.0, np.float32)
+    r = frame_depth(clip, "dav2_rel_small", 0, clip.K, mask0=_mask0(clip))
+    (entry,) = json.loads(align_cache_path(clip.id, "dav2_rel_small").read_text())["fits"].values()
+    assert entry["method"] == "inverse_affine"
+    assert entry["scale_only"] is True and entry["b"] == 0.0
+    assert "scale-only fallback" in r.note
+
+
+class _CountingFrames:
+    def __init__(self, frames):
+        self.frames, self.reads = frames, []
+
+    def __len__(self):
+        return len(self.frames)
+
+    def __getitem__(self, t):
+        self.reads.append(t)
+        return self.frames[t]
+
+
+def test_provider_memoises_alignment(fakes, monkeypatch):
+    clip, _, _ = fakes
+    frames = _CountingFrames(clip.frames)
+    counted = dataclasses.replace(clip, frames=frames)
+    provider = FrameDepthProvider(counted, _mask0(clip), clip.K)
+    alignments, hashes = [], []
+    real_alignment, real_sha = depth_mod.frame_alignment, depth_mod._frame_sha
+    monkeypatch.setattr(depth_mod, "frame_alignment",
+                        lambda *a, **k: alignments.append(a[1]) or real_alignment(*a, **k))
+    monkeypatch.setattr(depth_mod, "_frame_sha",
+                        lambda f: hashes.append(f.shape) or real_sha(f))
+
+    first = provider("dav2_rel_small", 1)
+    assert alignments == ["dav2_rel_small"] and 0 in frames.reads
+    frames.reads.clear(), alignments.clear(), hashes.clear()
+
+    second = provider("dav2_rel_small", 2)
+    assert alignments == [] and frames.reads == [2]   # no frame-0 load, no JSON re-read
+    assert len(hashes) == 1                            # only frame 2's depth-cache key
+    want = frame_depth(clip, "dav2_rel_small", 2, clip.K, mask0=_mask0(clip))
+    np.testing.assert_array_equal(second.depth, want.depth)
+    assert second.note == want.note and first.note == want.note
+
+    alignments.clear()
+    provider("dav2_metric", 2)                       # another source fits on first use
+    assert alignments == ["dav2_metric"]
 
 
 class _NeedsK:

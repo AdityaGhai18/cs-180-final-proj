@@ -426,13 +426,23 @@ def frame_depth(clip, source: str, t: int, K: Intrinsics, *, mask0: np.ndarray,
     NaN. ``ms`` is the model's inference time for frame ``t``. The Video Depth Anything
     sources raise ``NotImplementedError`` (deferred, ruling Q20).
     """
+    _check_frame_inputs(clip, source, K, mask0)
+    fit = frame_alignment(clip, source, mask0, cache_root, align_root)
+    return _aligned_depth(clip, source, t, K, fit, cache_root)
+
+
+def _check_frame_inputs(clip, source: str, K: Intrinsics, mask0: np.ndarray) -> None:
     _check_frame_source(source)
     h, w = clip.frame(0).shape[:2]
     if (K.height, K.width) != (h, w):
         raise ValueError(f"{clip.id}: K is {K.width}x{K.height} but frames are {w}x{h}")
     if np.shape(mask0) != (h, w):
         raise ValueError(f"{clip.id}: frame-0 mask is {np.shape(mask0)} but frames are {(h, w)}")
-    fit = frame_alignment(clip, source, mask0, cache_root, align_root)
+
+
+def _aligned_depth(clip, source: str, t: int, K: Intrinsics, fit: dict,
+                   cache_root: Path | None) -> DepthResult:
+    """Frame ``t``'s model depth mapped by an already-loaded frame-0 ``fit`` (no frame-0 access)."""
     r = cached_depth(clip, resolve_depth_model(clip, source), t, cache_root)
     with np.errstate(invalid="ignore", over="ignore"):
         if fit["method"] == "inverse_affine":
@@ -469,6 +479,10 @@ class FrameDepthProvider:
     frame-0 input mask and ``K``; it keeps no reference to the clip, so ground truth
     (depth, mesh, pose, landmarks, scoring masks) is not reachable through it. Per-frame
     ground-truth depth stays a control (``controls["gt_depth_frames"]``).
+
+    The first call for a source does what ``frame_depth`` does (size checks, then the
+    frame-0 fit loaded or made by ``frame_alignment``) and memoises the fit; later calls
+    for that source skip frame 0 and the JSON, so per-frame timing covers frame ``t`` only.
     """
 
     def __init__(self, clip, mask0: np.ndarray, K: Intrinsics,
@@ -478,7 +492,13 @@ class FrameDepthProvider:
         self._mask0 = np.array(mask0, bool)
         self.K = K
         self._cache_root, self._align_root = cache_root, align_root
+        self._fits: dict[str, dict] = {}
 
     def __call__(self, source: str, t: int) -> DepthResult:
-        return frame_depth(self._clip, source, t, self.K, mask0=self._mask0,
-                           cache_root=self._cache_root, align_root=self._align_root)
+        fit = self._fits.get(source)
+        if fit is None:
+            _check_frame_inputs(self._clip, source, self.K, self._mask0)
+            fit = frame_alignment(self._clip, source, self._mask0, self._cache_root,
+                                  self._align_root)
+            self._fits[source] = fit
+        return _aligned_depth(self._clip, source, t, self.K, fit, self._cache_root)
