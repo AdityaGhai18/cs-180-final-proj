@@ -30,6 +30,7 @@ LAYER1_MODELS = {
                      "https://huggingface.co/facebook/sam3 and log in with an HF token",
     "yonigozlan/EdgeTAM-hf": "56 MB model.safetensors",
 }
+LAYER1_MODEL_KEYS = {"sam3": "facebook/sam3", "edgetam": "yonigozlan/EdgeTAM-hf"}
 
 log = logging.getLogger(__name__)
 
@@ -62,9 +63,15 @@ MASK_META_KEYS = ("prompt", "device", "sam3_instances", "pick_rule", "picked", "
                   "weak_pick", "iou_to_gt_frame0")
 
 
-def load_mask_meta(clip_id: str, root: Path | None = None) -> dict | None:
-    """The EdgeTAM cache's pick record (``edgetam_meta.json``, without per-frame timings), or None."""
-    path = _clip_dir(clip_id, MASK_CACHE if root is None else root) / "edgetam_meta.json"
+def _meta_path(clip_id: str, source: str, root: Path) -> Path:
+    filename = "edgetam_meta.json" if source == EDGETAM_SOURCE else f"{source}_meta.json"
+    return _clip_dir(clip_id, root) / filename
+
+
+def load_mask_meta(clip_id: str, root: Path | None = None,
+                   source: str = EDGETAM_SOURCE) -> dict | None:
+    """A source's pick record (without per-frame timings), or None if not written."""
+    path = _meta_path(clip_id, source, MASK_CACHE if root is None else root)
     if not path.is_file():
         return None
     meta = json.loads(path.read_text())
@@ -81,19 +88,38 @@ def mask_overlay(frame: np.ndarray, mask: np.ndarray) -> np.ndarray:
     return out
 
 
-def missing_layer1_models() -> list[str]:
-    """Layer 1 model ids whose weights are not in the local Hugging Face cache."""
-    return [m for m in LAYER1_MODELS
-            if not isinstance(try_to_load_from_cache(m, "model.safetensors"), str)]
+def _requested_models(load: str | Sequence[str] | None) -> tuple[str, ...]:
+    if load is None:
+        names = tuple(LAYER1_MODEL_KEYS)
+    elif isinstance(load, str):
+        names = (load,)
+    else:
+        names = tuple(load)
+    if not names:
+        raise ValueError("load must request at least one of 'sam3' or 'edgetam'")
+    unknown = sorted(set(names) - set(LAYER1_MODEL_KEYS))
+    if unknown:
+        raise ValueError(f"unknown layer-1 model(s) {unknown}; expected {sorted(LAYER1_MODEL_KEYS)}")
+    return tuple(dict.fromkeys(names))
 
 
-def layer1_models(device):
-    """Layer 1's SAM 3 detector and EdgeTAM tracker, imported read-only.
+def missing_layer1_models(load: str | Sequence[str] | None = None) -> list[str]:
+    """Requested layer-1 model ids whose weights are not in the local HF cache."""
+    names = _requested_models(load)
+    return [LAYER1_MODEL_KEYS[name] for name in names
+            if not isinstance(try_to_load_from_cache(LAYER1_MODEL_KEYS[name], "model.safetensors"), str)]
+
+
+def layer1_models(device, *, load: str | Sequence[str] | None = None):
+    """Load selected layer-1 segmentation models, imported read-only.
 
     Layer 1 loads with plain ``from_pretrained``, which would download missing
-    weights, so this refuses unless they are cached or ``WRAP3D_ALLOW_DOWNLOAD=1``.
+    weights, so this refuses unless requested weights are cached or
+    ``WRAP3D_ALLOW_DOWNLOAD=1``. By default it preserves the original tuple of both
+    models; ``load="sam3"`` or ``load="edgetam"`` creates only that requested model.
     """
-    missing = missing_layer1_models()
+    requested = _requested_models(load)
+    missing = missing_layer1_models(requested)
     if missing and os.environ.get(ALLOW_DOWNLOAD_ENV) != "1":
         lines = "\n".join(f"  {m}: {LAYER1_MODELS[m]}" for m in missing)
         raise RuntimeError(f"layer 1 model weights are not in the local HF cache:\n{lines}\n"
@@ -101,13 +127,31 @@ def layer1_models(device):
     os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
     if str(LAYER1) not in sys.path:
         sys.path.insert(0, str(LAYER1))
-    from sam3_utils import choose_device  # noqa: E402
-    from tracking.methods import EdgeTamTracker, Sam3Detector  # noqa: E402
     import torch  # noqa: E402
 
-    device = torch.device(device) if device is not None else choose_device()
+    if device is None:
+        from sam3_utils import choose_device  # noqa: E402
+        device = choose_device()
+    else:
+        device = torch.device(device)
+    from tracking.methods import EdgeTamTracker, Sam3Detector  # noqa: E402
+
+    # Layer 1 uses plain from_pretrained calls. Force HF's shared offline flag while
+    # constructing models unless this process explicitly opted into approved downloads.
+    # This also prevents a missing processor/config file from bypassing the weight guard.
+    from huggingface_hub import constants as hub_constants  # noqa: E402
+    offline_before = hub_constants.HF_HUB_OFFLINE
+    if os.environ.get(ALLOW_DOWNLOAD_ENV) != "1":
+        hub_constants.HF_HUB_OFFLINE = True
+    try:
+        sam3 = Sam3Detector(device) if "sam3" in requested else None
+        edgetam = EdgeTamTracker(device) if "edgetam" in requested else None
+    finally:
+        hub_constants.HF_HUB_OFFLINE = offline_before
+    if str(device) == "cpu":
+        log.warning("layer-1 segmentation models running on CPU; MPS/CUDA is unavailable or disabled")
     # Sam3Detector runs fp16 on MPS/CUDA (layer 1's setting); EdgeTAM stays fp32 as in layer 1.
-    return Sam3Detector(device), EdgeTamTracker(device), str(device)
+    return sam3, edgetam, str(device)
 
 
 def _iou(a: np.ndarray, b: np.ndarray) -> float:
@@ -116,7 +160,8 @@ def _iou(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def cache_edgetam_masks(clip: Clip, prompt: str, *, device=None, detector=None, tracker=None,
-                        root: Path = MASK_CACHE, iou_ref: str = "gt") -> list[np.ndarray]:
+                        root: Path = MASK_CACHE, iou_ref: str = "gt",
+                        source: str = EDGETAM_SOURCE) -> list[np.ndarray]:
     """SAM 3 on frame 0, then EdgeTAM ``start``/``step`` over every frame, offline.
 
     Among SAM 3's instances, the one with the highest IoU to ``masks[iou_ref][0]``
@@ -124,10 +169,14 @@ def cache_edgetam_masks(clip: Clip, prompt: str, *, device=None, detector=None, 
     confirmed DAVIS instance; TMT and POT pass ``"quad_from_corners"``, the filled corner
     quad on frame 0); otherwise the highest-scoring one. A best IoU
     below 0.5 is logged and recorded as ``weak_pick``; an IoU of 0 raises. The
-    choice is written to ``<clip>/edgetam_meta.json``. Overlays go to
-    ``<clip>/edgetam_overlay/{t:06d}.png``. ``detector``/``tracker`` default to
-    layer 1's ``Sam3Detector``/``EdgeTamTracker``.
+    choice is written to ``<clip>/edgetam_meta.json`` for the standard source and
+    ``<clip>/<source>_meta.json`` for a separate source. Overlays use the matching
+    ``<source>_overlay/{t:06d}.png`` path. Thus the garment source can write
+    ``garment_cached.npz`` without replacing ``edgetam_cached.npz``. ``detector``/
+    ``tracker`` default to layer 1's ``Sam3Detector``/``EdgeTamTracker``.
     """
+    if not source or Path(source).name != source or source in (".", ".."):
+        raise ValueError(f"mask cache source must be a simple filename stem, got {source!r}")
     dev = str(device) if device is not None else None
     if detector is None or tracker is None:
         detector, tracker, dev = layer1_models(device)
@@ -154,7 +203,9 @@ def cache_edgetam_masks(clip: Clip, prompt: str, *, device=None, detector=None, 
     init = np.asarray(inst[pick], bool)
 
     out_dir = _clip_dir(clip.id, root)
-    ov_dir = out_dir / "edgetam_overlay"
+    # Q5 keeps garment outputs isolated from the standard object-tracking cache.
+    ov_name = "edgetam_overlay" if source == EDGETAM_SOURCE else f"{source}_overlay"
+    ov_dir = out_dir / ov_name
     ov_dir.mkdir(parents=True, exist_ok=True)
     masks, ms = [], []
     for t in range(clip.n_frames):
@@ -165,7 +216,7 @@ def cache_edgetam_masks(clip: Clip, prompt: str, *, device=None, detector=None, 
         ms.append(1000.0 * sec)
         cv2.imwrite(str(ov_dir / f"{t:06d}.png"),
                     cv2.cvtColor(mask_overlay(frame, m), cv2.COLOR_RGB2BGR))
-    save_masks(clip.id, EDGETAM_SOURCE, masks, ms=ms, root=root)
+    save_masks(clip.id, source, masks, ms=ms, root=root)
     meta = {
         "clip_id": clip.id, "prompt": prompt, "device": dev, "sam3_seconds": float(sam_s),
         "sam3_instances": len(inst), "sam3_scores": [float(s) for s in scores],
@@ -174,5 +225,5 @@ def cache_edgetam_masks(clip: Clip, prompt: str, *, device=None, detector=None, 
         "iou_to_gt_frame0": None if ious is None else [float(v) for v in ious],
         "edgetam_ms": ms,
     }
-    (out_dir / "edgetam_meta.json").write_text(json.dumps(meta, indent=2))
+    _meta_path(clip.id, source, root).write_text(json.dumps(meta, indent=2))
     return masks
