@@ -35,6 +35,11 @@ Scoring rules decided here (plan, Metric definitions):
     first GT pose); frame 0 is excluded as for pose errors.
   - ``reappearance`` needs landmarks; ``update_discontinuity`` needs the jump series
     and reads ``async_integrated:*`` events; ``budget`` is foreground plus job ms.
+  - ``foldovers`` needs ``aux["mesh_verts_2d"]``/``aux["mesh_faces"]`` (frame 0 is the
+    reference); ``jitter`` needs landmarks; ``jandf`` needs ``clip.masks["gt"]`` and scores
+    the shown mask (``valid``, empty when lost); ``occlusion_error`` needs the scoring-only
+    ``silhouette_gt`` and ``occluder_gt`` masks (Q7); ``memory`` (peak RSS and MPS driver
+    memory, ``None`` when MPS is absent) is always recorded.
 - Videos: ``grid.mp4`` (numbered-grid diagnostic) and ``material.mp4``
   (``cfg.texture`` presentation).
 - ``failures/`` holds the diagnostic composites of the 5 frames with the highest
@@ -59,10 +64,12 @@ from ..depth import DepthResult, cached_depth, resolve_depth_model
 from ..groundtruth.schema import LandmarkSet
 from ..intrinsics import resolve_intrinsics
 from ..methods.base import InitData, WrapMethod, coord_map, validate_output
-from ..metrics import (AUX_DEPTH, axis_in_c0, changed_outside, compute_budget,
-                       coverage_frame, coverage_summary, depth_scale, distortion_frame,
-                       distortion_summary, geometry_stability, image_slip_frame, jump_count,
-                       landmark_3d_positions, pose_errors, pose_errors_axis, reappearance,
+from ..metrics import (AUX_DEPTH, AUX_MESH_FACES, AUX_MESH_VERTS, MemoryMonitor, axis_in_c0,
+                       changed_outside, compute_budget, coordinate_jitter, coverage_frame,
+                       coverage_summary, depth_scale, distortion_frame, distortion_summary,
+                       foldover_count, foldover_summary, geometry_stability, image_slip_frame,
+                       jandf, jump_count, landmark_3d_positions, occlusion_frame,
+                       occlusion_summary, pose_errors, pose_errors_axis, reappearance,
                        sample_uv, slip_from_samples, update_discontinuity)
 from ..texture import Placement, checkerboard, composite, lookup, numbered_grid, shade, triplanar
 from ..async_worker import DeferredWorker, WorkerAdapter
@@ -352,8 +359,13 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
     worker = WorkerAdapter(DeferredWorker(cfg.nominal_ms))
     method.worker = worker
     jobs_before_initialize = worker.busy_ms_total
+    memory = MemoryMonitor().start()
     t0 = time.perf_counter()
-    method.initialize(init)
+    try:
+        method.initialize(init)
+    except BaseException:
+        memory.stop()
+        raise
     startup_ms = (time.perf_counter() - t0) * 1e3
     startup_job_ms = max(0.0, worker.busy_ms_total - jobs_before_initialize)
 
@@ -369,6 +381,12 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
     changed_px = 0
     stability_positions: dict[int, np.ndarray] = {}
     obj_diagonal0 = None
+    mesh0 = None
+    foldover_counts: list[int] = []
+    jf_J, jf_F = [], []
+    occ_has, occ_err = [], []
+    gt_masks = clip.masks.get("gt")
+    occluder_masks, silhouette_masks = clip.masks.get("occluder_gt"), clip.masks.get("silhouette_gt")
     events_by_frame: dict[int, list[str]] = {}
     failures: list[tuple[float, int, np.ndarray]] = []
     device_seen = None
@@ -450,6 +468,21 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
                         out.aux[AUX_DEPTH], out.pose, K, scorer.visible_points(t))
                 if out.events:
                     events_by_frame[t] = list(out.events)
+                if AUX_MESH_VERTS in out.aux and AUX_MESH_FACES in out.aux:
+                    if mesh0 is None:
+                        mesh0 = (np.asarray(out.aux[AUX_MESH_VERTS], float),
+                                 np.asarray(out.aux[AUX_MESH_FACES], int))
+                    foldover_counts.append(foldover_count(out.aux[AUX_MESH_VERTS], mesh0[0], mesh0[1]))
+                if gt_masks is not None and gt_masks[t] is not None:
+                    r = jandf([cov_valid], [gt_masks[t]])
+                    jf_J.append(r["J"])
+                    jf_F.append(r["F"])
+                if occluder_masks is not None and silhouette_masks is not None:
+                    occluder, silhouette = occluder_masks[t], silhouette_masks[t]
+                    if occluder is not None and silhouette is not None:
+                        has, err = occlusion_frame(cov_valid, occluder, silhouette)
+                        occ_has.append(has)
+                        occ_err.append(err)
                 dense_err = float("nan")
                 if dense is not None:
                     gt = dense.frame(t)
@@ -510,6 +543,7 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
                             "events": out.events, "diagnostics": out.diagnostics},
                            max_array_size=MAX_DIAGNOSTIC_ARRAY_SIZE)
     finally:
+        memory.stop()
         for v in (diag_video, pres_video):
             if v is not None:
                 v.close()
@@ -539,11 +573,23 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
         "update_discontinuity": (update_discontinuity(jump_series, events_by_frame)
                                  if jump_series else None),
         "budget": compute_budget(foreground_ms, job_ms_series, clip.n_frames),
+        "foldovers": (foldover_summary(foldover_counts, len(mesh0[1])) if foldover_counts
+                      else None),
+        "jitter": None, "jandf": None,
+        "occlusion_error": occlusion_summary(occ_has, occ_err) if occ_err else None,
+        "memory": memory.result(),
     }
+    if jf_J:
+        j, f = float(np.mean(jf_J)), float(np.mean(jf_F))
+        metrics["jandf"] = {"J": j, "F": f, "JF": (j + f) / 2, "n_frames": len(jf_J)}
     if scorer is not None:
         r = slip_from_samples(scorer.samples, landmarks)
         metrics["slip"] = {"median": r.median, "p95": r.p95, "missing_frac": r.missing_frac,
                            "n_obs": r.n_obs}
+        jitter = coordinate_jitter(
+            scorer.samples,
+            {t: np.isfinite(scorer.visible_points(t)).all(axis=1) for t in scorer.samples})
+        metrics["jitter"] = jitter if jitter["n_landmarks"] else None
         metrics["reappearance"] = reappearance(
             landmarks, {(o["landmark_id"], o["t"]): o["err"] for o in r.per_obs})
         if scorer.image_slip is not None:

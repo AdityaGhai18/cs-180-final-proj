@@ -13,6 +13,7 @@ import numpy as np
 from ..async_worker import (InterleavedWorker, JobResult, ThreadWorker,
                             WorkerAdapter)
 from ..data.clip import Clip
+from ..metrics import MemoryMonitor
 from ..methods.base import WrapMethod, validate_output
 from .offline import (RunConfig, build_init, loggable_meta, resolve_depth, resolve_K,
                       update_mask)
@@ -164,7 +165,17 @@ def run_realtime(clip: Clip, method: WrapMethod, cfg: RunConfig,
     K = resolve_K(clip, cfg, method.needs_K)
     depth = resolve_depth(clip, cfg)
     landmarks = clip.landmarks.get(cfg.landmark_source) if cfg.landmark_source else None
-    per_repeat = [_one_repeat(clip, method, cfg, worker_kind, fps) for _ in range(repeats)]
+    per_repeat = []
+    for _ in range(repeats):
+        with MemoryMonitor() as memory:
+            repeat = _one_repeat(clip, method, cfg, worker_kind, fps)
+        repeat["memory"] = memory.result()
+        per_repeat.append(repeat)
+    mps = [r["memory"]["peak_mps_driver_mb"] for r in per_repeat
+           if r["memory"]["peak_mps_driver_mb"] is not None]
+    peak_memory = {"peak_rss_mb": max(r["memory"]["peak_rss_mb"] for r in per_repeat),
+                   "peak_mps_driver_mb": max(mps) if mps else None,
+                   "mps_available": bool(mps)}
     summary = {key: float(statistics.median(r[key] for r in per_repeat))
                for key in ("fps", "latency_p50_ms", "latency_p95_ms", "startup_ms",
                            "budget_ms_per_100")}
@@ -174,7 +185,7 @@ def run_realtime(clip: Clip, method: WrapMethod, cfg: RunConfig,
     h, w = clip.frame(0).shape[:2]
     doc = {
         "label": LABEL, "clip_id": clip.id, "method": method.name, "repeats": repeats,
-        "fps_clock": fps, **summary, "per_repeat": per_repeat,
+        "fps_clock": fps, **summary, "memory": peak_memory, "per_repeat": per_repeat,
         "n_frames_processed": per_repeat[0]["n_frames_processed"],
         "resolution": [w, h],
         "precision": _agreed(per_repeat, "precision"),
