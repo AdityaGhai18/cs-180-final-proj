@@ -53,12 +53,13 @@ recovers them unambiguously (``ICP_NAME_RE``).
    residual scale, then a rigid ``umeyama`` re-solve at the filtered scale on the ICP
    correspondences gives the pose.
 5. Lost when fitness < 0.3 for 3 consecutive frames (a degenerate frame counts as one of
-   them). A lost frame's output is suppressed (all-invalid, no pose) and its pose is not
-   used for prediction; ICP keeps running from the held prediction, so output resumes
-   when fitness returns to >= 0.3. That is no recovery mechanism (Experiment 5).
+   them). The loss then LATCHES for the rest of the clip (ruling Q22; spec 8.4: recovery
+   is out of scope, Experiment 5 covers it; parity with PnP's R23): the latching frame
+   carries the event ``LOST_EVENT``, and every later frame returns a lost, all-invalid
+   output at once, without reading depth, running PnP or registering.
 6. Output. ``fixed``: render the mesh at the pose; projection uv with the 1% depth test
-   against the frame-0 render (Q6, as ``pnp``). ``refreshed``: unproject this frame's
-   (scaled) depth in the current mask, with normals from the point map, and move it into
+   against the frame-0 render (Q6; ``fixed_render_output``, shared with ``pnp``).
+   ``refreshed``: unproject this frame's (scaled) depth in the current mask, with normals from the point map, and move it into
    the object frame. Projection uv is valid only where the point passes the 1% depth
    test against the method's own frame-0 depth (points unseen at frame 0 are invalid);
    triplanar is valid where the depth and the normal are finite.
@@ -71,9 +72,18 @@ eviction rule is shared: at most 20, never keyframe 0), separate from A6's SIFT 
 
 Diagnostics per frame: ``scale`` (total scale applied to this frame's depth: 1 for rigid,
 the ICP scale for ``sim_p2p``, ``exp(x)`` for the Kalman filter), ``overlap``,
-``fitness``, ``rmse``, ``n_corr``, ``depth_ms``, ``icp_ms``, ``pnp_disagreement_deg``
-(rotation between the ICP and PnP poses; NaN without a PnP pose), ``init_source``
-(``prev``/``pnp``/``fallback``) and ``degenerate``. Frame 0 adds ``init`` (``init_info``).
+``fitness``, ``rmse``, ``n_corr``, ``depth_ms``, ``pnp_disagreement_deg`` (rotation
+between the ICP and PnP poses; NaN without a PnP pose), ``init_source``
+(``prev``/``pnp``/``fallback``), ``degenerate``, and the stage timings (ms, 0 for a stage
+that did not run that frame):
+
+- ``cloud_ms``: ``masked_cloud`` + ``voxel_downsample`` + the degeneracy checks (point
+  count and the KD-tree distance test);
+- ``normals_ms``: ``estimate_normals`` on the current cloud;
+- ``icp_ms``: registration only (``RegResult.ms``);
+- ``kalman_ms`` (``sim_p2p_kalman`` only): the filter update plus the rigid re-solve.
+
+Frame 0 adds ``init`` (``init_info``).
 ``depth_ms`` is ``DepthResult.ms``: the depth model's inference time for this frame as
 recorded in the depth cache (the cached value on a cache hit, NOT the lookup time). For
 the ``gt_depth`` control it is the lookup time of ``controls["gt_depth_frames"](t)``.
@@ -88,7 +98,6 @@ from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
-from scipy.linalg import expm, logm
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
@@ -103,7 +112,7 @@ from ..render import Open3DRaycastRenderer, RenderOutput
 from ..scale_filter import ScaleKalman
 from ..texture import triplanar_placement
 from .base import InitData, WrapOutput
-from .pnp import PnPMethod, _reference_depth, build_fixed_surface
+from .pnp import PnPMethod, build_fixed_surface, fixed_render_output, reference_depth
 
 Estimator = Literal["p2p", "p2plane", "colored", "sim_p2p", "sim_p2p_kalman"]
 ESTIMATORS = ("p2p", "p2plane", "colored", "sim_p2p", "sim_p2p_kalman")
@@ -130,6 +139,7 @@ RMSE_GOOD_VOXELS = 1.5       # rmse_good = 1.5 x voxel
 
 FALLBACK_EVENT = "icp_init_fallback:pnp_lost"
 DEGENERATE_EVENT = "icp_degenerate"
+LOST_EVENT = "icp_lost_latched"
 
 
 def _alternation(words) -> str:
@@ -164,8 +174,8 @@ def predict_constant_velocity(history: list[tuple[float, np.ndarray]],
 
     The motion between them, ``D = T2 inv(T1)``, is repeated in proportion to the time
     since the last pose: ``D^k T2`` with ``k = (t - t2) / (t2 - t1)``, the fractional power
-    taken on SE(3) (``expm(k logm(D))``), so a frame skipped by replay is predicted too.
-    One pose: that pose; none: the identity.
+    taken on SE(3) in closed form (``_se3_power``), so a frame skipped by replay is
+    predicted too. One pose: that pose; none: the identity.
     """
     if not history:
         return np.eye(4)
@@ -174,11 +184,30 @@ def predict_constant_velocity(history: list[tuple[float, np.ndarray]],
     (t1, T1), (t2, T2) = history[-2:]
     delta = np.asarray(T2, float) @ invert_pose(np.asarray(T1, float))
     k = (timestamp - t2) / (t2 - t1) if t2 != t1 else 1.0
-    if k == 1.0:
+    if math.isclose(k, 1.0, rel_tol=1e-6):
         return delta @ np.asarray(T2, float)
-    step = np.real(expm(k * logm(delta)))
-    step = make_pose(Rotation.from_matrix(step[:3, :3]).as_matrix(), step[:3, 3])  # re-orthonormalize
-    return step @ np.asarray(T2, float)
+    return _se3_power(delta, k) @ np.asarray(T2, float)
+
+
+def _se3_left_jacobian(rotvec: np.ndarray) -> np.ndarray:
+    """V(w) with exp([w, u]) = [R(w), V(w) u] (Taylor terms near w = 0)."""
+    theta = float(np.linalg.norm(rotvec))
+    W = np.array([[0.0, -rotvec[2], rotvec[1]], [rotvec[2], 0.0, -rotvec[0]],
+                  [-rotvec[1], rotvec[0], 0.0]])
+    if theta < 1e-8:
+        a, b = 0.5, 1.0 / 6.0
+    else:
+        a = (1 - math.cos(theta)) / theta**2
+        b = (theta - math.sin(theta)) / theta**3
+    return np.eye(3) + a * W + b * (W @ W)
+
+
+def _se3_power(T: np.ndarray, k: float) -> np.ndarray:
+    """``T^k`` for a rigid transform (rotation below 180 deg): scale its SE(3) log by k."""
+    w = Rotation.from_matrix(T[:3, :3]).as_rotvec()
+    u = np.linalg.solve(_se3_left_jacobian(w), T[:3, 3])
+    wk = k * w
+    return make_pose(Rotation.from_rotvec(wk).as_matrix(), _se3_left_jacobian(wk) @ (k * u))
 
 
 @dataclass
@@ -262,7 +291,7 @@ class IcpMethod:
         elif init.frame_depth is None:
             raise ValueError(f"depth_source {self.depth_source!r} needs InitData.frame_depth")
         mask0 = np.asarray(init.mask, bool)
-        ref_depth, info = _reference_depth(init, "gt_depth" if gt else "depthpro")
+        ref_depth, info = reference_depth(init, "gt_depth" if gt else "depthpro")
         self._mesh = build_fixed_surface(init, depth=ref_depth)
         r0 = self.renderer.render(self._mesh, np.eye(4), self._K)
         self._depth0_fixed = np.where(r0.hit & mask0, r0.depth, np.nan)
@@ -302,6 +331,7 @@ class IcpMethod:
                         if self.estimator == "sim_p2p_kalman" else None)
         self._history: list[tuple[float, np.ndarray]] = []
         self._n_low = 0
+        self._latched = False
         self._scale_prev = 1.0
         self._first = True
         self.init_info = {
@@ -351,10 +381,18 @@ class IcpMethod:
             out.normals_obj = np.full_like(out.obj_xyz, np.nan)
         return self._with_object_placement(out)
 
-    def _degenerate(self, shape, diag, events, reason: str) -> WrapOutput:
+    def _count_low(self, low: bool, events: list[str]) -> None:
+        """Advance the consecutive low-fitness count; latch the loss on the 3rd (Q22)."""
+        self._n_low = self._n_low + 1 if low else 0
+        if self._n_low >= LOST_FRAMES and not self._latched:
+            self._latched = True
+            events.append(LOST_EVENT)
+
+    def _degenerate(self, shape, diag, events, reason: str, cloud_start: float) -> WrapOutput:
+        diag["cloud_ms"] = (time.perf_counter() - cloud_start) * 1e3
         diag["degenerate"] = True
         events.append(f"{DEGENERATE_EVENT}:{reason}")
-        self._n_low += 1                       # counts toward the 3-frame rule as well
+        self._count_low(True, events)          # counts toward the 3-frame rule as well
         if self._kalman is not None:
             self._kalman.update(float("nan"), 0.0, float("nan"))   # time update only
         return self._lost(shape, diag, events)
@@ -380,15 +418,9 @@ class IcpMethod:
 
     def _render_fixed(self, mask: np.ndarray, T: np.ndarray) -> WrapOutput:
         r: RenderOutput = self.renderer.render(self._mesh, T, self._K)
-        valid = r.hit & mask & np.isfinite(r.normal_obj).all(-1)
-        uv = np.full((*mask.shape, 2), np.nan, np.float32)
-        if self.mapping == "projection":
-            _, _, vis0 = depth_test(self._K, r.obj_xyz[valid], self._depth0_fixed, REL_TOL)
-            valid[valid] = vis0
-            uv[valid] = self._placement.uv_from_points(self._K, r.obj_xyz[valid]).astype(np.float32)
-        obj = np.where(valid[..., None], r.obj_xyz, np.nan)
-        normals = np.where(valid[..., None], r.normal_obj, np.nan)
-        return WrapOutput(uv=uv, valid=valid, obj_xyz=obj, normals_obj=normals)
+        out, _ = fixed_render_output(r, mask, self._K, self._placement, self._depth0_fixed,
+                                     self.mapping)
+        return out
 
     def _render_refreshed(self, mask: np.ndarray, depth: np.ndarray, T_OC: np.ndarray
                           ) -> WrapOutput:
@@ -418,12 +450,17 @@ class IcpMethod:
         mask = np.asarray(mask, bool)
         first, self._first = self._first, False
         diag = {"scale": float("nan"), "overlap": float("nan"), "fitness": float("nan"),
-                "rmse": float("nan"), "n_corr": 0, "depth_ms": float("nan"), "icp_ms": 0.0,
+                "rmse": float("nan"), "n_corr": 0, "depth_ms": float("nan"),
+                "cloud_ms": 0.0, "normals_ms": 0.0, "icp_ms": 0.0,
                 "pnp_disagreement_deg": float("nan"), "init_source": self.init_mode,
                 "degenerate": False}
+        if self._kalman is not None:
+            diag["kalman_ms"] = 0.0
         if first:
             diag["init"] = self.init_info
         events: list[str] = []
+        if self._latched:                              # Q22: lost for the rest of the clip
+            return self._lost(mask.shape, diag, events)
 
         T_pnp = None
         if self._pnp is not None:
@@ -440,17 +477,19 @@ class IcpMethod:
         if first:
             self._depth0_refreshed = np.where(mask, depth, np.nan)
 
+        cloud_start = time.perf_counter()
         if not self._ref_ok:
-            return self._degenerate(mask.shape, diag, events, "reference")
+            return self._degenerate(mask.shape, diag, events, "reference", cloud_start)
         if not mask.any():
-            return self._degenerate(mask.shape, diag, events, "empty_mask")
+            return self._degenerate(mask.shape, diag, events, "empty_mask", cloud_start)
         cloud = masked_cloud(depth, mask, self._K, rgb=frame)
         if len(cloud.points):
             cloud = voxel_downsample(cloud, self._voxel)
         if len(cloud.points) < MIN_POINTS:
-            return self._degenerate(mask.shape, diag, events, "few_points")
+            return self._degenerate(mask.shape, diag, events, "few_points", cloud_start)
 
         if first:
+            diag["cloud_ms"] = (time.perf_counter() - cloud_start) * 1e3
             T_OC, scale, rel_scale = np.eye(4), 1.0, 1.0   # O = C_0: no ICP on frame 0
         else:
             sim = self.estimator in ("sim_p2p", "sim_p2p_kalman")
@@ -462,33 +501,39 @@ class IcpMethod:
             dist, _ = target.tree.query(transform(guess, cloud.points), k=1,
                                         distance_upper_bound=self._max_dist)
             if not np.isfinite(dist).any():
-                return self._degenerate(mask.shape, diag, events, "beyond_max_dist")
+                return self._degenerate(mask.shape, diag, events, "beyond_max_dist",
+                                        cloud_start)
+            diag["cloud_ms"] = (time.perf_counter() - cloud_start) * 1e3
 
             start = time.perf_counter()
             cloud = estimate_normals(cloud, NORMAL_RADIUS_VOXELS * self._voxel)
+            diag["normals_ms"] = (time.perf_counter() - start) * 1e3
             r = register(cloud, target.cloud, "sim_p2p" if sim else self.estimator, guess,
                          self._max_dist, ICP_ITERS)
+            diag["icp_ms"] = r.ms
             T_OC, scale = r.T, r.scale
             rel_scale = scale
             if self._kalman is not None:
+                start = time.perf_counter()
                 x_new = self._kalman.update(r.scale, r.fitness, r.rmse)["x"]
                 rel_scale = math.exp(x_new - x_used)
                 scale = math.exp(x_new)
                 if len(r.correspondences) >= 3:
+                    # PROPOSAL A.4 Stage 4: rigid re-solve at the filtered scale
                     src, dst = r.correspondences.T
                     _, R, t = umeyama(cloud.points[src] * rel_scale, target.cloud.points[dst],
                                       with_scale=False)
                     T_OC = make_pose(R, t)
-            diag["icp_ms"] = (time.perf_counter() - start) * 1e3
+                diag["kalman_ms"] = (time.perf_counter() - start) * 1e3
             diag.update(overlap=r.overlap, fitness=r.fitness, rmse=r.rmse,
                         n_corr=len(r.correspondences))
-            self._n_low = self._n_low + 1 if r.fitness < LOST_FITNESS else 0
+            self._count_low(r.fitness < LOST_FITNESS, events)
         diag["scale"] = scale
 
         T = invert_pose(T_OC)
         if T_pnp is not None and not first:
             diag["pnp_disagreement_deg"] = rotation_angle_deg(T[:3, :3].T @ T_pnp[:3, :3])
-        if self._n_low >= LOST_FRAMES:
+        if self._latched:
             return self._lost(mask.shape, diag, events)
 
         self._history = [*self._history[-1:], (float(timestamp), T)]

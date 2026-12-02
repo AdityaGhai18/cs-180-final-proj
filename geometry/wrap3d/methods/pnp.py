@@ -129,8 +129,12 @@ def _median(x: np.ndarray) -> float:
     return float(np.median(x)) if len(x) else float("nan")
 
 
-def _reference_depth(init: InitData, source: DepthSource) -> tuple[np.ndarray, dict]:
-    """Prepare a depth map at the run's focal length and describe its provenance."""
+def reference_depth(init: InitData, source: DepthSource) -> tuple[np.ndarray, dict]:
+    """Prepare a depth map at the run's focal length and describe its provenance.
+
+    Model sources read ``init.depth`` (RAW, R13) and rescale it to ``init.K``;
+    ``gt_depth`` reads ``controls["gt_depth"]``. Shared by ``pnp`` and ``icp``.
+    """
     K = init.K
     if K is None:
         raise ValueError("PnPMethod needs K")
@@ -168,12 +172,37 @@ def _reference_depth(init: InitData, source: DepthSource) -> tuple[np.ndarray, d
     return _positive(depth), info
 
 
+def fixed_render_output(r: RenderOutput, mask: np.ndarray, K, placement, depth0: np.ndarray,
+                        mapping: Literal["projection", "triplanar"]) -> tuple[WrapOutput, int]:
+    """Output of a fixed (never moving) model render, shared by ``pnp`` and ``icp``.
+
+    A pixel is valid where the render hits a face with a finite normal inside ``mask``
+    (degenerate faces give NaN normals; their count is returned). ``projection`` also
+    applies the frame-0 visibility rule, the 1% depth test of each point against
+    ``depth0`` (the model's frame-0 render in the frame-0 mask), and projects valid
+    points into frame 0 for uv (ruling Q6). Returns ``(out, n_nan_normals)``; ``out``
+    carries uv, valid, obj_xyz and normals_obj only (pose, diagnostics and object
+    placement are the caller's).
+    """
+    nan_normal = r.hit & mask & ~np.isfinite(r.normal_obj).all(-1)   # degenerate faces
+    valid = r.hit & mask & ~nan_normal
+    uv = np.full((*mask.shape, 2), np.nan, np.float32)
+    if mapping == "projection":
+        _, _, vis0 = depth_test(K, r.obj_xyz[valid], depth0, REL_TOL)
+        valid[valid] = vis0
+        uv[valid] = placement.uv_from_points(K, r.obj_xyz[valid]).astype(np.float32)
+    obj_xyz = np.where(valid[..., None], r.obj_xyz, np.nan)
+    normals = np.where(valid[..., None], r.normal_obj, np.nan)
+    out = WrapOutput(uv=uv, valid=valid, obj_xyz=obj_xyz, normals_obj=normals)
+    return out, int(nan_normal.sum())
+
+
 def build_fixed_surface(init: InitData, *, depth: np.ndarray | None = None) -> Mesh:
     """Build the C_0 mesh from raw Depth Pro or an already prepared metric Z map."""
     if init.K is None:
         raise ValueError("PnPMethod needs K")
     if depth is None:
-        depth, _ = _reference_depth(init, "depthpro")
+        depth, _ = reference_depth(init, "depthpro")
     mesh = mesh_from_depth(depth, np.asarray(init.mask, bool), init.K)
     return attach_uv_ref(mesh, init.placement, init.K)
 
@@ -211,7 +240,7 @@ class PnPMethod:
                 raise ValueError("depth_source 'gt_mesh' needs controls['gt_mesh'] (a Mesh in C_0)")
             info = {"depth_source": self.depth_source, "depth_note": "control: ground-truth mesh in C_0"}
             return init.controls["gt_mesh"], None, info
-        depth, info = _reference_depth(init, self.depth_source)
+        depth, info = reference_depth(init, self.depth_source)
         return build_fixed_surface(init, depth=depth), depth, info
 
     def _detect(self, gray: np.ndarray, mask: np.ndarray, existing: np.ndarray | None
@@ -419,16 +448,8 @@ class PnPMethod:
 
     def _render_output(self, r: RenderOutput, mask: np.ndarray, T: np.ndarray,
                        diag: dict) -> WrapOutput:
-        nan_normal = r.hit & mask & ~np.isfinite(r.normal_obj).all(-1)   # degenerate faces
-        diag["n_nan_normals"] = int(nan_normal.sum())
-        valid = r.hit & mask & ~nan_normal
-        uv = np.full((*mask.shape, 2), np.nan, np.float32)
-        if self.mapping == "projection":
-            _, _, vis0 = depth_test(self._K, r.obj_xyz[valid], self._depth0, REL_TOL)
-            valid[valid] = vis0
-            uv[valid] = self._placement.uv_from_points(self._K, r.obj_xyz[valid]).astype(np.float32)
-        obj_xyz = np.where(valid[..., None], r.obj_xyz, np.nan)
-        normals = np.where(valid[..., None], r.normal_obj, np.nan)
-        out = WrapOutput(uv=uv, valid=valid, obj_xyz=obj_xyz, normals_obj=normals,
-                         pose=T.copy(), diagnostics=diag)
+        out, diag["n_nan_normals"] = fixed_render_output(r, mask, self._K, self._placement,
+                                                         self._depth0, self.mapping)
+        out.pose = T.copy()
+        out.diagnostics = diag
         return self._with_object_placement(out)

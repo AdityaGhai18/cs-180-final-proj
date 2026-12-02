@@ -15,7 +15,7 @@ from wrap3d.groundtruth.mesh_projection import REL_TOL, depth_test
 from wrap3d.methods import IcpMethod
 from wrap3d.methods import icp as icp_mod
 from wrap3d.methods.base import validate_output
-from wrap3d.methods.icp import (DEGENERATE_EVENT, FALLBACK_EVENT, MIN_POINTS, icp_name,
+from wrap3d.methods.icp import (DEGENERATE_EVENT, FALLBACK_EVENT, LOST_EVENT, icp_name,
                                 parse_icp_name, predict_constant_velocity)
 from wrap3d.methods.pnp import PnPMethod
 from wrap3d.registration import register as real_register
@@ -26,8 +26,12 @@ from wrap3d.texture import triplanar_placement
 CATALOG = Path(__file__).parents[1] / "data" / "synthetic"
 GATE_FRAMES = 30
 DEPTHPRO_ID = MODEL_IDS["depthpro"]
-DIAG_KEYS = {"scale", "overlap", "fitness", "rmse", "n_corr", "depth_ms", "icp_ms",
-             "pnp_disagreement_deg", "init_source", "degenerate"}
+DIAG_KEYS = {"scale", "overlap", "fitness", "rmse", "n_corr", "depth_ms", "cloud_ms",
+             "normals_ms", "icp_ms", "pnp_disagreement_deg", "init_source", "degenerate"}
+
+
+def _diag_keys(estimator):
+    return DIAG_KEYS | ({"kalman_ms"} if estimator == "sim_p2p_kalman" else set())
 
 
 # --- helpers ----------------------------------------------------------------------
@@ -170,7 +174,7 @@ def test_icp_degenerate_cloud_lost(tiny_scene, monkeypatch, estimator):
         assert out.diagnostics["degenerate"] is True
         assert f"{DEGENERATE_EVENT}:{reason}" in out.events
         assert not out.valid.any() and out.pose is None
-        assert set(out.diagnostics) == DIAG_KEYS
+        assert set(out.diagnostics) == _diag_keys(estimator)
 
 
 def test_degenerate_reference_every_frame_lost(tiny_scene, monkeypatch):
@@ -189,7 +193,8 @@ def test_degenerate_reference_every_frame_lost(tiny_scene, monkeypatch):
 
 
 def test_low_fitness_lost_after_three_consecutive_frames(tiny_scene, monkeypatch):
-    """A valid cloud with fitness < 0.3 is lost only on its 3rd consecutive frame."""
+    """A valid cloud with fitness < 0.3 is lost on its 3rd consecutive frame, and the loss
+    latches for the rest of the clip (ruling Q22) even when fitness returns."""
     clip = tiny_scene("asymmetric", "turntable")
     calls = []
 
@@ -201,9 +206,25 @@ def test_low_fitness_lost_after_three_consecutive_frames(tiny_scene, monkeypatch
     monkeypatch.setattr(icp_mod, "register", low_fitness)
     method = IcpMethod("p2plane", depth_source="gt_depth")
     _start(clip, method, _gt_controls(clip))
-    lost = [out.lost for _, out in itertools.islice(_drive(clip, method), 7)]
-    # frame 0 has no ICP; frames 1-4 have fitness 0.1; frames 5-6 are real
-    assert lost == [False, False, False, True, True, False, False]
+    outs = [out for _, out in _drive(clip, method)]
+    # frame 0 has no ICP; frames 1-4 would have fitness 0.1; ICP stops once latched
+    assert [o.lost for o in outs] == [False, False, False] + [True] * (clip.n_frames - 3)
+    assert [LOST_EVENT in o.events for o in outs] == [t == 3 for t in range(clip.n_frames)]
+    assert len(calls) == 3                       # nothing registered after the latch
+    assert all(o.pose is None and not o.valid.any() for o in outs[3:])
+
+
+def test_degenerate_frames_count_toward_latch(tiny_scene):
+    """Three degenerate frames in a row latch the loss; later good masks stay lost."""
+    clip = tiny_scene("asymmetric", "turntable")
+    method = IcpMethod("p2plane", depth_source="gt_depth")
+    _start(clip, method, _gt_controls(clip))
+    masks = _masks(clip)
+    for t in (2, 3, 4):
+        masks[t] = np.zeros_like(masks[t])
+    outs = [out for _, out in _drive(clip, method, masks)]
+    assert [o.lost for o in outs] == [False, False] + [True] * (clip.n_frames - 2)
+    assert LOST_EVENT in outs[4].events
 
 
 # --- scale (spec 8.4 "scale freedom") ---------------------------------------------
@@ -348,8 +369,62 @@ def test_diagnostics_exact_keys(tiny_scene):
         assert set(d) == DIAG_KEYS | ({"init"} if t == 0 else set())
         assert d["init_source"] == "prev" and d["degenerate"] is False
         assert np.isnan(d["pnp_disagreement_deg"])
+        assert d["cloud_ms"] > 0
         if t:
-            assert d["n_corr"] > 0 and 0 < d["overlap"] <= 1 and d["icp_ms"] > 0
+            assert d["n_corr"] > 0 and 0 < d["overlap"] <= 1
+            assert d["icp_ms"] > 0 and d["normals_ms"] > 0
+        else:
+            assert d["icp_ms"] == 0.0 and d["normals_ms"] == 0.0
+
+
+def test_icp_ms_is_registration_only(tiny_scene, monkeypatch):
+    """icp_ms is exactly RegResult.ms; normals and the Kalman stage are timed apart."""
+    clip = tiny_scene("asymmetric", "lighting")
+    results = []
+
+    def recording(*a, **k):
+        r = real_register(*a, **k)
+        results.append(r)
+        return r
+
+    monkeypatch.setattr(icp_mod, "register", recording)
+    method = IcpMethod("sim_p2p_kalman", depth_source="gt_depth")
+    _start(clip, method, _gt_controls(clip))
+    outs = [out for _, out in _drive(clip, method)]
+    assert [o.diagnostics["icp_ms"] for o in outs[1:]] == [r.ms for r in results]
+    assert set(outs[1].diagnostics) == _diag_keys("sim_p2p_kalman")
+    assert all(o.diagnostics["kalman_ms"] > 0 for o in outs[1:])
+
+
+def test_kalman_rigid_resolve_at_filtered_scale(tiny_scene, monkeypatch):
+    """sim_p2p_kalman's pose is the rigid Umeyama fit of the ICP correspondences with the
+    source scaled by the filtered scale step (PROPOSAL A.4 Stage 4), not ICP's own pose."""
+    from wrap3d.camera import make_pose
+    from wrap3d.registration import umeyama
+    clip = tiny_scene("asymmetric", "lighting")
+    drift = 0.005
+    controls = _gt_controls(clip, lambda t, d: d * (1 + drift * t))
+    calls = []
+
+    def recording(src, dst, method, init, max_dist, iters=30):
+        r = real_register(src, dst, method, init, max_dist, iters)
+        calls.append((src.points.copy(), dst.points.copy(), r))
+        return r
+
+    monkeypatch.setattr(icp_mod, "register", recording)
+    method = IcpMethod("sim_p2p_kalman", depth_source="gt_depth")
+    _start(clip, method, controls)
+    outs = [out for _, out in _drive(clip, method)]
+    differs = 0
+    for t in range(1, clip.n_frames):
+        src, dst, r = calls[t - 1]
+        rel = outs[t].diagnostics["scale"] / outs[t - 1].diagnostics["scale"]
+        i, j = r.correspondences.T
+        _, R, tr = umeyama(src[i] * rel, dst[j], with_scale=False)
+        T_OC = invert_pose(outs[t].pose)
+        assert np.allclose(T_OC, make_pose(R, tr), atol=1e-9)
+        differs += not np.allclose(T_OC, r.T, atol=1e-6)
+    assert differs > 0              # the re-solve changes the pose ICP returned
 
 
 # --- keyframes (spec 8.4: 15 deg, fitness >= 0.6, at most 20) -----------------------
