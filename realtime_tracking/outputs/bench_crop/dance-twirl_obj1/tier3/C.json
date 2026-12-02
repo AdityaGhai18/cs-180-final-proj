@@ -1,0 +1,72 @@
+{
+ "found": true,
+ "J&F": 0.9107879123691416,
+ "J": 0.8970626670844792,
+ "F": 0.9245131576538039,
+ "fps": 2.802938460535666,
+ "latency_p50_ms": 396.2445839997599,
+ "latency_p95_ms": 438.89280823300703,
+ "startup_ms": 56741.223501001514,
+ "first_frame": 24,
+ "frames_shown": 8,
+ "frames_total": 90,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.24027561502797262,
+ "tex_jitter_gt": 0.24057966044970922,
+ "tex_jitter_excess": -0.0003040454217365929,
+ "detector_calls": 26,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 24,
+   "J": 0.8981736652809567,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 25,
+   "J": 0.8922249219021173,
+   "finish_ms": 144.95508400068502
+  },
+  {
+   "frame": 29,
+   "J": 0.9035249804562575,
+   "finish_ms": 515.1457920001121
+  },
+  {
+   "frame": 40,
+   "J": 0.8137402140917079,
+   "finish_ms": 896.2445839997599
+  },
+  {
+   "frame": 51,
+   "J": 0.8705210892710893,
+   "finish_ms": 1288.0517919993508
+  },
+  {
+   "frame": 63,
+   "J": 0.905807591334004,
+   "finish_ms": 1706.8503749997035
+  },
+  {
+   "frame": 76,
+   "J": 0.9544583752205004,
+   "finish_ms": 2135.880707999604
+  },
+  {
+   "frame": 89,
+   "J": 0.9380504991192015,
+   "finish_ms": 2497.3791249994974
+  }
+ ],
+ "events": [
+  "object first found on frame 24"
+ ],
+ "video": "dance-twirl",
+ "object": 1,
+ "tier": 3,
+ "prompt": "a girl in a blue dress twirling",
+ "method": "C",
+ "device": "mps",
+ "fps_clock": 30.0
+}

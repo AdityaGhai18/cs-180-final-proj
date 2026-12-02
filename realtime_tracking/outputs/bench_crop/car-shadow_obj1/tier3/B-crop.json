@@ -1,0 +1,17 @@
+{
+ "found": false,
+ "J&F": 0.0,
+ "J": 0.0,
+ "F": 0.0,
+ "fps": 0.0,
+ "frames_shown": 0,
+ "startup_ms": 90160.10304400152,
+ "detector_calls": 40,
+ "video": "car-shadow",
+ "object": 1,
+ "tier": 3,
+ "prompt": "a white car crossing a signal",
+ "method": "B-crop",
+ "device": "mps",
+ "fps_clock": 30.0
+}

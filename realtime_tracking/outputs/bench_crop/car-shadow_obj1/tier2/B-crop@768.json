@@ -1,0 +1,107 @@
+{
+ "found": true,
+ "J&F": 0.004984131700323572,
+ "J": 0.0,
+ "F": 0.009968263400647144,
+ "fps": 11.653759331897,
+ "latency_p50_ms": 101.12079099826582,
+ "latency_p95_ms": 117.55281973041141,
+ "startup_ms": 9183.312251000643,
+ "first_frame": 3,
+ "frames_shown": 15,
+ "frames_total": 40,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.15422962307929994,
+ "tex_jitter_gt": 0.05517739962254252,
+ "tex_jitter_excess": 0.09905222345675742,
+ "detector_calls": 4,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 3,
+   "J": 0.0,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 4,
+   "J": 0.0,
+   "finish_ms": 75.51266600057716
+  },
+  {
+   "frame": 6,
+   "J": 0.0,
+   "finish_ms": 158.54058300010365
+  },
+  {
+   "frame": 8,
+   "J": 0.0,
+   "finish_ms": 242.30749999969703
+  },
+  {
+   "frame": 11,
+   "J": 0.0,
+   "finish_ms": 327.86579199910193
+  },
+  {
+   "frame": 13,
+   "J": 0.0,
+   "finish_ms": 414.49049999937415
+  },
+  {
+   "frame": 16,
+   "J": 0.0,
+   "finish_ms": 500.9124999996857
+  },
+  {
+   "frame": 19,
+   "J": 0.0,
+   "finish_ms": 588.9055829993595
+  },
+  {
+   "frame": 21,
+   "J": 0.0,
+   "finish_ms": 678.2985829986501
+  },
+  {
+   "frame": 24,
+   "J": 0.0,
+   "finish_ms": 766.3199579983484
+  },
+  {
+   "frame": 26,
+   "J": 0.0,
+   "finish_ms": 854.5516659978603
+  },
+  {
+   "frame": 29,
+   "J": 0.0,
+   "finish_ms": 943.7072499977148
+  },
+  {
+   "frame": 32,
+   "J": 0.0,
+   "finish_ms": 1029.7020409971083
+  },
+  {
+   "frame": 34,
+   "J": 0.0,
+   "finish_ms": 1115.579081996657
+  },
+  {
+   "frame": 37,
+   "J": 0.0,
+   "finish_ms": 1201.329081996846
+  }
+ ],
+ "events": [
+  "object first found on frame 3"
+ ],
+ "video": "car-shadow",
+ "object": 1,
+ "tier": 2,
+ "prompt": "the car crossing the road",
+ "method": "B-crop@768",
+ "device": "mps",
+ "fps_clock": 30.0
+}

@@ -1,0 +1,75 @@
+{
+ "found": true,
+ "J&F": 0.9356662209045467,
+ "J": 0.9203243834371472,
+ "F": 0.9510080583719461,
+ "fps": 2.4741823586267873,
+ "latency_p50_ms": 455.06149966546815,
+ "latency_p95_ms": 497.5867018492772,
+ "startup_ms": 2505.3663329999836,
+ "first_frame": 0,
+ "frames_shown": 9,
+ "frames_total": 90,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.2376000126823783,
+ "tex_jitter_gt": 0.23825724329799414,
+ "tex_jitter_excess": -0.0006572306156158447,
+ "detector_calls": 2,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 0,
+   "J": 0.9182981281126567,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 1,
+   "J": 0.9034457267238901,
+   "finish_ms": 167.20962499948655
+  },
+  {
+   "frame": 6,
+   "J": 0.8591074506799463,
+   "finish_ms": 537.5092499998573
+  },
+  {
+   "frame": 17,
+   "J": 0.9372971321648146,
+   "finish_ms": 962.4005420000685
+  },
+  {
+   "frame": 29,
+   "J": 0.9178205036229284,
+   "finish_ms": 1439.2927499993675
+  },
+  {
+   "frame": 44,
+   "J": 0.9074790203351485,
+   "finish_ms": 1884.2399579989433
+  },
+  {
+   "frame": 57,
+   "J": 0.9291928396590876,
+   "finish_ms": 2348.7040409991096
+  },
+  {
+   "frame": 71,
+   "J": 0.9564796682409861,
+   "finish_ms": 2792.54970799866
+  },
+  {
+   "frame": 84,
+   "J": 0.9537989813948654,
+   "finish_ms": 3233.3914159989945
+  }
+ ],
+ "events": [],
+ "video": "dance-twirl",
+ "object": 1,
+ "tier": 2,
+ "prompt": "the girl dancing in front of the crowd",
+ "method": "C",
+ "device": "mps",
+ "fps_clock": 30.0
+}

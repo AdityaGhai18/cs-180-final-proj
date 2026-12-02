@@ -1,0 +1,40 @@
+{
+ "found": true,
+ "J&F": 0.9739684688946502,
+ "J": 0.9793765453654217,
+ "F": 0.9685603924238787,
+ "fps": 0.42657966717045825,
+ "latency_p50_ms": 2344.227999972645,
+ "latency_p95_ms": 2344.227999972645,
+ "startup_ms": 2350.857666984666,
+ "first_frame": 0,
+ "frames_shown": 2,
+ "frames_total": 40,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.04104568809270859,
+ "tex_jitter_gt": 0.039750758558511734,
+ "tex_jitter_excess": 0.0012949295341968536,
+ "detector_calls": 2,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 0,
+   "J": 0.9816837665568798,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 1,
+   "J": 0.9770693241739635,
+   "finish_ms": 2344.227999972645
+  }
+ ],
+ "events": [],
+ "video": "car-shadow",
+ "object": 1,
+ "tier": 0,
+ "prompt": "car",
+ "method": "A",
+ "device": "mps",
+ "fps_clock": 30.0
+}

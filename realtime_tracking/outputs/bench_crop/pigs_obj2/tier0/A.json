@@ -1,0 +1,45 @@
+{
+ "found": true,
+ "J&F": 0.022574467177049782,
+ "J": 0.0005537685718662001,
+ "F": 0.04459516578223336,
+ "fps": 0.3991390404057961,
+ "latency_p50_ms": 2521.6835421672536,
+ "latency_p95_ms": 2541.875042317139,
+ "startup_ms": 2252.76708399997,
+ "first_frame": 0,
+ "frames_shown": 3,
+ "frames_total": 79,
+ "wrong_instance": 1.0,
+ "tex_jitter": 0.17003264091908932,
+ "tex_jitter_gt": 0.13326720893383026,
+ "tex_jitter_excess": 0.036765431985259056,
+ "detector_calls": 3,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 0,
+   "J": 0.0,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 1,
+   "J": 0.0,
+   "finish_ms": 2499.248542000714
+  },
+  {
+   "frame": 75,
+   "J": 0.0016613057155986002,
+   "finish_ms": 5010.78520900046
+  }
+ ],
+ "events": [],
+ "video": "pigs",
+ "object": 2,
+ "tier": 0,
+ "prompt": "pig",
+ "method": "A",
+ "device": "mps",
+ "fps_clock": 30.0
+}

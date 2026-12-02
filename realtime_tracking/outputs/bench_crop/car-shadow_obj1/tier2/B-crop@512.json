@@ -1,0 +1,137 @@
+{
+ "found": true,
+ "J&F": 0.008868836921212672,
+ "J": 0.0,
+ "F": 0.017737673842425344,
+ "fps": 16.539908939556735,
+ "latency_p50_ms": 75.74108333222588,
+ "latency_p95_ms": 92.75752676330441,
+ "startup_ms": 9166.99995900035,
+ "first_frame": 3,
+ "frames_shown": 21,
+ "frames_total": 40,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.16295922795931497,
+ "tex_jitter_gt": 0.049024092964828014,
+ "tex_jitter_excess": 0.11393513499448696,
+ "detector_calls": 4,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 3,
+   "J": 0.0,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 4,
+   "J": 0.0,
+   "finish_ms": 58.29549999998562
+  },
+  {
+   "frame": 5,
+   "J": 0.0,
+   "finish_ms": 117.09945799975685
+  },
+  {
+   "frame": 7,
+   "J": 0.0,
+   "finish_ms": 175.61899999964226
+  },
+  {
+   "frame": 9,
+   "J": 0.0,
+   "finish_ms": 236.271291999401
+  },
+  {
+   "frame": 11,
+   "J": 0.0,
+   "finish_ms": 298.70149999896967
+  },
+  {
+   "frame": 12,
+   "J": 0.0,
+   "finish_ms": 359.81737499878363
+  },
+  {
+   "frame": 14,
+   "J": 0.0,
+   "finish_ms": 420.60633299843175
+  },
+  {
+   "frame": 16,
+   "J": 0.0,
+   "finish_ms": 483.205166998232
+  },
+  {
+   "frame": 18,
+   "J": 0.0,
+   "finish_ms": 544.9590419975721
+  },
+  {
+   "frame": 20,
+   "J": 0.0,
+   "finish_ms": 605.882791996919
+  },
+  {
+   "frame": 22,
+   "J": 0.0,
+   "finish_ms": 667.5232499965205
+  },
+  {
+   "frame": 24,
+   "J": 0.0,
+   "finish_ms": 731.3062499970329
+  },
+  {
+   "frame": 25,
+   "J": 0.0,
+   "finish_ms": 792.7368329965248
+  },
+  {
+   "frame": 27,
+   "J": 0.0,
+   "finish_ms": 853.074957996796
+  },
+  {
+   "frame": 29,
+   "J": 0.0,
+   "finish_ms": 913.9970419964811
+  },
+  {
+   "frame": 31,
+   "J": 0.0,
+   "finish_ms": 974.994583996704
+  },
+  {
+   "frame": 33,
+   "J": 0.0,
+   "finish_ms": 1034.0213759973267
+  },
+  {
+   "frame": 35,
+   "J": 0.0,
+   "finish_ms": 1089.2525419976664
+  },
+  {
+   "frame": 36,
+   "J": 0.0,
+   "finish_ms": 1147.725624998202
+  },
+  {
+   "frame": 38,
+   "J": 0.0,
+   "finish_ms": 1209.1964999981428
+  }
+ ],
+ "events": [
+  "object first found on frame 3"
+ ],
+ "video": "car-shadow",
+ "object": 1,
+ "tier": 2,
+ "prompt": "the car crossing the road",
+ "method": "B-crop@512",
+ "device": "mps",
+ "fps_clock": 30.0
+}

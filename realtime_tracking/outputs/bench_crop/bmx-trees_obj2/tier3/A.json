@@ -1,0 +1,45 @@
+{
+ "found": true,
+ "J&F": 0.9338873202248323,
+ "J": 0.8947454997970202,
+ "F": 0.9730291406526446,
+ "fps": 0.39192012884740657,
+ "latency_p50_ms": 2557.2957503334087,
+ "latency_p95_ms": 2568.5021006333895,
+ "startup_ms": 2252.4647500003994,
+ "first_frame": 0,
+ "frames_shown": 3,
+ "frames_total": 80,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.19785981811583042,
+ "tex_jitter_gt": 0.19479095190763474,
+ "tex_jitter_excess": 0.0030688662081956863,
+ "detector_calls": 3,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 0,
+   "J": 0.914396887159533,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 1,
+   "J": 0.9134074871426863,
+   "finish_ms": 2544.8442500000965
+  },
+  {
+   "frame": 77,
+   "J": 0.8564321250888415,
+   "finish_ms": 5103.080584000054
+  }
+ ],
+ "events": [],
+ "video": "bmx-trees",
+ "object": 2,
+ "tier": 3,
+ "prompt": "a boy riding a bicycle",
+ "method": "A",
+ "device": "mps",
+ "fps_clock": 30.0
+}

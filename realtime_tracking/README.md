@@ -53,6 +53,39 @@ to each method at its real speed.
   gap is run-to-run noise (about ±20% on the Mac). C's background SAM 3 is also treated as free in
   the simulation even though it shares the GPU, so its real speed should be at or below B's.
 
+## Benchmark v2: crop and input size (6 DAVIS videos x 4 prompts)
+
+`tracking/bench.py` runs methods on a simulated 30 fps clock (only shown frames are scored; being slow
+costs fps). `tracking/prompts.json` has 4 prompts per video, from a category name to a sentence.
+
+```bash
+python realtime_tracking/tracking/bench.py --methods B B-crop B@768 B-crop@768 B@512 B-crop@512 A C \
+    --out realtime_tracking/outputs/bench_crop
+python realtime_tracking/tracking/aggregate.py --out realtime_tracking/outputs/bench_crop
+```
+
+`@size` sets EdgeTAM's input size (multiples of 256 only), and `-crop` runs EdgeTAM on a 2x window
+around the last mask. E/F (YOLOE) and G (Grounding DINO) are implemented but not run by default.
+
+Mean J&F over the 21 pairs where SAM 3 started on the right object, and median fps (M3 Pro, 18 GB):
+
+| Method | J&F | fps |
+|---|---|---|
+| B, 1024 | 0.893 (0.921 without one lost-dog run) | 7.9 |
+| B-crop, 1024 | 0.922 | 7.7 |
+| B, 768 | 0.909 | 12.3 |
+| B-crop, 768 | 0.914 | 12.2 |
+| B, 512 | 0.842 | 18.6 |
+| B-crop, 512 | 0.892 | 18.0 |
+| A, SAM 3 every frame | 0.864 (2-3 shown frames) | 0.4 |
+| C, 1024 + background SAM 3 | 0.897 | 2.7 |
+
+- The speed comes from the smaller input; the crop wins back accuracy at 512, most for small objects.
+- 256 is no faster than 512 (about 56 ms of each step is fixed cost inside EdgeTAM).
+- No background SAM 3 check finished in time on these 1.3-3 s clips, so C only shows its GPU cost.
+- Per-run JSON (per-frame J, timings, events) is in `outputs/bench_crop/`; mask `.npz` files are not
+  committed.
+
 ## Notes
 
 - **Use short noun phrases.** SAM 3 found nothing for the dataset sentence "a white car crossing a

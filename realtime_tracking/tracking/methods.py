@@ -68,13 +68,24 @@ class EdgeTamTracker:
     """Single-object streaming tracker. Prompted frames (frame 0, SAM 3 inserts) stay in memory;
     recent frames roll over (num_maskmem=7). max_cond_frame_num caps how many prompted frames are used."""
 
-    def __init__(self, device: torch.device, max_cond_frames: int = 4):
-        from transformers import AutoProcessor, EdgeTamVideoModel
+    def __init__(self, device: torch.device, max_cond_frames: int = 4, size: int = 1024):
+        """size = input resolution the frame is resized to (trained at 1024; 768/512 are faster).
+        The feature-map sizes in the config scale with it; the weights are unchanged."""
+        from transformers import AutoConfig, AutoProcessor, EdgeTamVideoModel
 
-        self.device = device
+        self.device, self.size = device, size
         self.processor = AutoProcessor.from_pretrained(EDGETAM_MODEL)
-        self.model = EdgeTamVideoModel.from_pretrained(
-            EDGETAM_MODEL, max_cond_frame_num=max_cond_frames).to(device).eval()
+        config = AutoConfig.from_pretrained(EDGETAM_MODEL, max_cond_frame_num=max_cond_frames)
+        if size != 1024:
+            f = size / 1024
+            self.processor.image_processor.size = {"height": size, "width": size}
+            self.processor.image_processor.mask_size = {"height": size // 4, "width": size // 4}
+            self.processor.target_size = size
+            config.image_size = size
+            config.prompt_encoder_config.image_size = size
+            config.memory_attention_rope_feat_sizes = [int(64 * f)] * 2
+            config.vision_config.backbone_feature_sizes = [[int(s * f)] * 2 for s in (256, 128, 64)]
+        self.model = EdgeTamVideoModel.from_pretrained(EDGETAM_MODEL, config=config).to(device).eval()
         self.session = None
         self.keep_frames: set[int] = set()  # tracker indices whose pixels must stay for a later insert
         # The tracker's memory looks up "previous N frame indices", so skipped video frames would leave
@@ -105,14 +116,38 @@ class EdgeTamTracker:
         for k in [k for k in frames if k != current and k not in self.keep_frames]:
             del frames[k]
 
-    def start(self, frame_idx: int, frame: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, float]:
+    def _add_prompt(self, frame_idx: int, size, mask=None, box=None) -> None:
+        """Prompt with a mask (H x W bool) or a box [x0, y0, x1, y1] in the frame's own pixels."""
+        if box is not None:
+            self.processor.add_inputs_to_inference_session(
+                self.session, frame_idx=frame_idx, obj_ids=1,
+                input_boxes=[[[float(v) for v in box]]], original_size=size)
+        else:
+            self.processor.add_inputs_to_inference_session(
+                self.session, frame_idx=frame_idx, obj_ids=1, input_masks=mask, original_size=size)
+
+    def start(self, frame_idx: int, frame: np.ndarray, mask=None, box=None) -> tuple[np.ndarray, float]:
         t0 = time.perf_counter()
         self.session = self.processor.init_video_session(inference_device=self.device, dtype=torch.float32)
         self.to_internal, self.keep_frames = {}, set()
         frame_idx = self._internal(frame_idx)
         pixels, sizes = self._prep(frame)
-        self.processor.add_inputs_to_inference_session(
-            self.session, frame_idx=frame_idx, obj_ids=1, input_masks=mask, original_size=sizes[0])
+        self._add_prompt(frame_idx, sizes[0], mask, box)
+        out = self.model(inference_session=self.session, frame=pixels, frame_idx=frame_idx)
+        result = self._mask(out, sizes)
+        sync(self.device)
+        self._prune(frame_idx)
+        return result, time.perf_counter() - t0
+
+    def prompt_now(self, frame_idx: int, frame: np.ndarray, box, hard_reset: bool) -> tuple[np.ndarray, float]:
+        """A fresh detection on the current (not yet tracked) frame becomes a prompted memory entry,
+        and this frame's mask comes out conditioned on it. hard_reset clears recent memory first."""
+        t0 = time.perf_counter()
+        if hard_reset:
+            self.session.output_dict_per_obj[0]["non_cond_frame_outputs"].clear()
+        frame_idx = self._internal(frame_idx)
+        pixels, sizes = self._prep(frame)
+        self._add_prompt(frame_idx, sizes[0], box=box)
         out = self.model(inference_session=self.session, frame=pixels, frame_idx=frame_idx)
         result = self._mask(out, sizes)
         sync(self.device)
@@ -129,9 +164,9 @@ class EdgeTamTracker:
         self._prune(frame_idx)
         return result, time.perf_counter() - t0
 
-    def insert_past(self, frame_idx: int, mask: np.ndarray, hard_reset: bool) -> float:
-        """Insert a late SAM 3 mask for an already-tracked frame as a prompted (kept) memory entry.
-        hard_reset also clears the recent (non-prompted) memory."""
+    def insert_past(self, frame_idx: int, mask=None, hard_reset: bool = False, box=None, size=None) -> float:
+        """Insert a late detection (mask, or box with the frame's (h, w) size) for an already-tracked
+        frame as a prompted (kept) memory entry. hard_reset also clears the recent memory."""
         t0 = time.perf_counter()
         s, obj = self.session, 0
         frame_idx = self.to_internal[frame_idx]
@@ -141,9 +176,7 @@ class EdgeTamTracker:
             s.output_dict_per_obj[obj]["non_cond_frame_outputs"].pop(frame_idx, None)
         # Without this, the library treats the frame as a correction and stores it as recent memory.
         s.frames_tracked_per_obj[obj].pop(frame_idx, None)
-        h, w = mask.shape
-        self.processor.add_inputs_to_inference_session(
-            s, frame_idx=frame_idx, obj_ids=1, input_masks=mask, original_size=(h, w))
+        self._add_prompt(frame_idx, size if box is not None else mask.shape, mask=mask, box=box)
         self.model(inference_session=s, frame_idx=frame_idx)
         sync(self.device)
         self.keep_frames.discard(frame_idx)

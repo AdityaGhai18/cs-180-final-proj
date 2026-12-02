@@ -1,0 +1,62 @@
+{
+ "found": true,
+ "J&F": 0.9277073661402743,
+ "J": 0.8890721457850524,
+ "F": 0.9663425864954961,
+ "fps": 2.9331948729234707,
+ "latency_p50_ms": 387.19941733373463,
+ "latency_p95_ms": 460.8524252676458,
+ "startup_ms": 4676.128458000676,
+ "first_frame": 1,
+ "frames_shown": 6,
+ "frames_total": 52,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.32045563161373136,
+ "tex_jitter_gt": 0.31335386335849763,
+ "tex_jitter_excess": 0.007101768255233731,
+ "detector_calls": 3,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 1,
+   "J": 0.9088172043010753,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 2,
+   "J": 0.8466098555020378,
+   "finish_ms": 148.87912500034872
+  },
+  {
+   "frame": 6,
+   "J": 0.9307692307692308,
+   "finish_ms": 470.80108400041354
+  },
+  {
+   "frame": 16,
+   "J": 0.9085460599334073,
+   "finish_ms": 853.8660840004013
+  },
+  {
+   "frame": 27,
+   "J": 0.8032805429864254,
+   "finish_ms": 1252.4251250006273
+  },
+  {
+   "frame": 39,
+   "J": 0.9364099812181379,
+   "finish_ms": 1704.6259170010671
+  }
+ ],
+ "events": [
+  "object first found on frame 1"
+ ],
+ "video": "drift-chicane",
+ "object": 1,
+ "tier": 3,
+ "prompt": "a white sport car drifting at turns",
+ "method": "C",
+ "device": "mps",
+ "fps_clock": 30.0
+}
