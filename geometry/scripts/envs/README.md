@@ -32,6 +32,14 @@ A missing or partial cache is not an error: the reading method reports `lost` fo
 nothing is interpolated, and `run.json` records `prepass_incomplete: true`.
 Cross-frame alignment (VGGT chunks, FF3D scale) runs in the main environment, not here.
 
+## Video Depth Anything streaming (Task B1, deferred)
+
+Deferred by ruling Q20: spec §8.4 compares Video Depth Anything (`vits`, streaming mode) only if
+depth jitter limits Experiment 4, judged from B3's depth-source rows. Nothing is installed or
+downloaded. `frame_depth(..., "vda_stream_rel" | "vda_stream_metric", ...)` raises
+`NotImplementedError`. A follow-up task (B1b) records here whether it runs in-process or as a
+pre-pass, with the pinned commit, checkpoint, install and run commands, and npz keys.
+
 ## DensePose (Task E2)
 
 Placeholder: Python version, install commands, pinned commit, run command, npz keys.

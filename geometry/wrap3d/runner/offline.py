@@ -67,7 +67,7 @@ import numpy as np
 from ..camera import Intrinsics, transform
 from ..data.clip import Clip
 from ..data.masks import EDGETAM_SOURCE, load_mask_meta
-from ..depth import DepthResult, cached_depth, resolve_depth_model
+from ..depth import DepthResult, FrameDepthProvider, cached_depth, resolve_depth_model
 from ..groundtruth.schema import LandmarkSet
 from ..intrinsics import resolve_intrinsics
 from ..methods.base import InitData, WrapMethod, coord_map, validate_output
@@ -166,10 +166,12 @@ def build_init(clip: Clip, method: WrapMethod, cfg: RunConfig) -> InitData:
         raise ValueError(f"{clip.id}: duplicate source timestamps are ambiguous")
     dense = clip.dense_gt
     placement = dense.placement if dense is not None else Placement.from_mask(mask0)
+    K = resolve_K(clip, cfg, method.needs_K)
     return InitData(frame=clip.frame(0), mask=mask0, timestamp=float(timestamps[0]),
-                    K=resolve_K(clip, cfg, method.needs_K), placement=placement,
+                    K=K, placement=placement,
                     controls=dict(cfg.controls), depth=resolve_depth(clip, cfg),
-                    clip_id=clip.id, _frame_indices=frame_indices)
+                    clip_id=clip.id, _frame_indices=frame_indices,
+                    frame_depth=FrameDepthProvider(clip, mask0, K) if K is not None else None)
 
 
 def update_mask(mask: np.ndarray | None, method: WrapMethod, index: int) -> np.ndarray | None:

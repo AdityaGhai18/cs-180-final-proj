@@ -26,6 +26,12 @@ Downloads: checkpoints load from the local Hugging Face cache only
 (``local_files_only=True``). A missing checkpoint raises; downloading needs the
 user's approval and then an explicit opt-in, ``DepthModel.load(...,
 allow_download=True)`` or ``WRAP3D_ALLOW_DOWNLOAD=1`` in the environment.
+
+Per-frame depth (spec §8.4, Experiment 4): ``frame_depth`` gives a fast model's depth
+for any frame in frame-0 Depth Pro units, rescaled to the run's ``K``. The alignment
+is fitted once, on frame 0, and cached; ``FrameDepthProvider`` is how the runner hands
+it to methods (``InitData.frame_depth``). Video Depth Anything streaming is deferred
+(ruling Q20).
 """
 from __future__ import annotations
 
@@ -45,6 +51,7 @@ from typing import Literal
 import numpy as np
 
 from .camera import Intrinsics
+from .depth_align import apply_inverse_affine, fit_inverse_affine, fit_scale
 
 log = logging.getLogger("wrap3d.depth")
 
@@ -66,6 +73,7 @@ DEPTH_KINDS: dict[str, DepthKind] = {
 }
 DEPTH_SOURCES = ("depthpro", "dav2_metric", "dav2_rel_small")
 DEPTH_CACHE = Path(__file__).parents[1] / "data" / "cache" / "depth"
+DEPTH_ALIGN_CACHE = Path(__file__).parents[1] / "data" / "cache" / "depth_align"
 ALLOW_DOWNLOAD_ENV = "WRAP3D_ALLOW_DOWNLOAD"
 
 
@@ -310,3 +318,167 @@ def cached_depth(clip, model_name: ModelName, t: int = 0, cache_root: Path | Non
     log.info("%s frame %d: %s depth (%s) on %s in %.0f ms -> %s", clip.id, t, r.model_id,
              r.kind, r.device, r.ms, path)
     return r
+
+
+# --- per-frame depth in frame-0 Depth Pro units (spec §8.4) ------------------------
+
+FRAME_DEPTH_SOURCES = ("dav2_rel_small", "dav2_metric")
+DEFERRED_FRAME_DEPTH_SOURCES = ("vda_stream_rel", "vda_stream_metric")
+ALIGN_REF_MODEL: ModelName = "depthpro"
+ALIGN_ERODE_PX = 5    # as masked_cloud's default and the pre-pass exports
+
+
+def align_cache_path(clip_id: str, source: str, align_root: Path | None = None) -> Path:
+    """``<align_root>/<clip id, "/"→"__">/<source>.json`` (default ``data/cache/depth_align``)."""
+    root = Path(align_root) if align_root is not None else DEPTH_ALIGN_CACHE
+    return root / clip_id.replace("/", "__") / f"{source}.json"
+
+
+def _check_frame_source(source: str) -> None:
+    if source in DEFERRED_FRAME_DEPTH_SOURCES:
+        raise NotImplementedError(
+            f"per-frame depth source {source!r} (Video Depth Anything streaming) is deferred "
+            "(ruling Q20): spec §8.4 compares it only if depth jitter limits performance, "
+            "decided from Experiment 4's depth-source rows")
+    if source not in FRAME_DEPTH_SOURCES:
+        raise ValueError(f"unknown per-frame depth source {source!r}; expected one of "
+                         f"{FRAME_DEPTH_SOURCES} (Depth Pro is the frame-0 reference only)")
+
+
+def _eroded(mask: np.ndarray, px: int) -> np.ndarray:
+    import cv2
+    k = np.ones((2 * px + 1, 2 * px + 1), np.uint8)
+    return cv2.erode(np.asarray(mask, np.uint8), k).astype(bool)
+
+
+def _fit_alignment(clip, source: str, model_name: str, mask0: np.ndarray,
+                   cache_root: Path | None) -> dict:
+    """Fit ``model_name``'s frame-0 depth to frame-0 Depth Pro (raw, its own focal)."""
+    ref = cached_depth(clip, ALIGN_REF_MODEL, 0, cache_root)
+    fast = cached_depth(clip, model_name, 0, cache_root)
+    if ref.focal_px is None:
+        raise ValueError(f"{clip.id}: frame-0 {ALIGN_REF_MODEL} depth has no focal length")
+    m = _eroded(mask0, ALIGN_ERODE_PX)
+    n = int((m & np.isfinite(fast.depth) & np.isfinite(ref.depth) & (ref.depth > 0)).sum())
+    try:
+        if fast.kind == "relative_inverse":
+            a, b = fit_inverse_affine(fast.depth, ref.depth, m)
+            fit = {"method": "inverse_affine", "a": a, "b": b, "scale_only": b == 0.0}
+        else:
+            fit = {"method": "scale", "a": fit_scale(fast.depth, ref.depth, m), "b": 0.0,
+                   "scale_only": True}
+    except ValueError as e:
+        raise ValueError(f"{clip.id}: {source} frame-0 alignment to {ALIGN_REF_MODEL} failed on "
+                         f"the mask eroded {ALIGN_ERODE_PX} px ({n} valid pixels): {e}") from e
+    if not (math.isfinite(fit["a"]) and math.isfinite(fit["b"])):
+        raise ValueError(f"{clip.id}: {source} frame-0 alignment gave non-finite {fit}")
+    log.info("%s %s frame-0 alignment to %s: %s a=%.6g b=%.6g%s on %d px", clip.id, source,
+             ALIGN_REF_MODEL, fit["method"], fit["a"], fit["b"],
+             " (scale-only fallback)" if fit["method"] == "inverse_affine" and fit["scale_only"]
+             else "", n)
+    return {**fit, "n_pixels": n, "erode_px": ALIGN_ERODE_PX,
+            "ref_focal_px": float(ref.focal_px), "ref_model_id": ref.model_id,
+            "model_id": fast.model_id}
+
+
+def frame_alignment(clip, source: str, mask0: np.ndarray, cache_root: Path | None = None,
+                    align_root: Path | None = None) -> dict:
+    """The frame-0 fit for ``source`` on ``mask0`` (cached; fitted on first use).
+
+    The file holds one entry per frame-0 mask (keyed by its sha256), so runs with
+    different mask sources share it; an entry for a changed frame 0 is refitted.
+    """
+    _check_frame_source(source)
+    model_name = resolve_depth_model(clip, source)
+    mask0 = np.asarray(mask0, bool)
+    frame0_sha = _frame_sha(clip.frame(0))
+    mask_sha = hashlib.sha256(repr(mask0.shape).encode() + np.packbits(mask0).tobytes()).hexdigest()
+    path = align_cache_path(clip.id, source, align_root)
+    saved = json.loads(path.read_text()) if path.exists() else {}
+    fits = saved.get("fits", {}) if saved.get("model") == model_name else {}
+    entry = fits.get(mask_sha)
+    if entry is not None and entry.get("frame_sha256") == frame0_sha:
+        return entry
+    if entry is not None:
+        log.warning("%s frame 0 changed since %s was fitted; refitting", clip.id, path)
+    entry = {**_fit_alignment(clip, source, model_name, mask0, cache_root),
+             "frame_sha256": frame0_sha}
+    fits[mask_sha] = entry
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp.json")
+    tmp.write_text(json.dumps({"clip_id": clip.id, "source": source, "model": model_name,
+                               "ref_model": ALIGN_REF_MODEL, "fits": fits}, indent=2))
+    tmp.replace(path)
+    return entry
+
+
+def frame_depth(clip, source: str, t: int, K: Intrinsics, *, mask0: np.ndarray,
+                cache_root: Path | None = None, align_root: Path | None = None) -> DepthResult:
+    """``source``'s depth for frame ``t`` in frame-0 Depth Pro units, rescaled to ``K``.
+
+    ``source`` is ``dav2_rel_small`` (``fit_inverse_affine``, then
+    ``apply_inverse_affine``) or ``dav2_metric`` (``fit_scale``; indoor or outdoor
+    checkpoint by scene type). The fit is made once, against ``cached_depth(clip,
+    "depthpro", 0)`` on ``mask0`` (the run's frame-0 input mask) eroded
+    ``ALIGN_ERODE_PX``, and cached (``frame_alignment``). The aligned depth assumes
+    Depth Pro's frame-0 focal and is rescaled by ``K.fx / f_depthpro``. Per-frame model
+    output goes through ``cached_depth``. Pixels without a finite positive depth are
+    NaN. ``ms`` is the model's inference time for frame ``t``. The Video Depth Anything
+    sources raise ``NotImplementedError`` (deferred, ruling Q20).
+    """
+    _check_frame_source(source)
+    h, w = clip.frame(0).shape[:2]
+    if (K.height, K.width) != (h, w):
+        raise ValueError(f"{clip.id}: K is {K.width}x{K.height} but frames are {w}x{h}")
+    if np.shape(mask0) != (h, w):
+        raise ValueError(f"{clip.id}: frame-0 mask is {np.shape(mask0)} but frames are {(h, w)}")
+    fit = frame_alignment(clip, source, mask0, cache_root, align_root)
+    r = cached_depth(clip, resolve_depth_model(clip, source), t, cache_root)
+    with np.errstate(invalid="ignore", over="ignore"):
+        if fit["method"] == "inverse_affine":
+            z = apply_inverse_affine(r.depth, fit["a"], fit["b"])
+        else:
+            z = np.asarray(r.depth, float) * fit["a"]
+        z = np.where(np.isfinite(z) & (z > 0), z, np.nan)
+    depth = rescale_depth_to_focal(z.astype(np.float32), fit["ref_focal_px"], K.fx)
+    how = (f"inverse_affine a={fit['a']:.6g} b={fit['b']:.6g}"
+           + (" (scale-only fallback)" if fit["scale_only"] else "")
+           if fit["method"] == "inverse_affine" else f"scale a={fit['a']:.6g}")
+    note = (f"{source} aligned to frame-0 {ALIGN_REF_MODEL} units by {how} on the frame-0 mask "
+            f"eroded {fit['erode_px']} px; rescaled ×f_run/f_model = "
+            f"{K.fx:g}/{fit['ref_focal_px']:g} (K source {K.source})")
+    return DepthResult(depth=depth, kind="metric_Z", model_id=r.model_id, focal_px=float(K.fx),
+                       device=r.device, ms=r.ms, dtype=r.dtype, note=note)
+
+
+@dataclass(frozen=True)
+class _FramesView:
+    """What per-frame depth needs from a clip: its id, frames and scene type. No ground truth."""
+    id: str
+    frames: object
+    meta: dict
+
+    def frame(self, t: int) -> np.ndarray:
+        return self.frames[t]
+
+
+class FrameDepthProvider:
+    """Non-privileged per-frame depth for one run: ``provider(source, t) -> DepthResult``.
+
+    The runner builds it (``InitData.frame_depth``) from the clip's frames, the run's
+    frame-0 input mask and ``K``; it keeps no reference to the clip, so ground truth
+    (depth, mesh, pose, landmarks, scoring masks) is not reachable through it. Per-frame
+    ground-truth depth stays a control (``controls["gt_depth_frames"]``).
+    """
+
+    def __init__(self, clip, mask0: np.ndarray, K: Intrinsics,
+                 cache_root: Path | None = None, align_root: Path | None = None):
+        self._clip = _FramesView(clip.id, clip.frames,
+                                 {"scene_type": clip.meta.get("scene_type")})
+        self._mask0 = np.array(mask0, bool)
+        self.K = K
+        self._cache_root, self._align_root = cache_root, align_root
+
+    def __call__(self, source: str, t: int) -> DepthResult:
+        return frame_depth(self._clip, source, t, self.K, mask0=self._mask0,
+                           cache_root=self._cache_root, align_root=self._align_root)

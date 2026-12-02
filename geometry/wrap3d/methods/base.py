@@ -15,7 +15,7 @@ from ..camera import Intrinsics
 from ..texture import Placement
 
 if TYPE_CHECKING:
-    from ..depth import DepthResult
+    from ..depth import DepthResult, FrameDepthProvider
 
 
 @dataclass
@@ -29,6 +29,9 @@ class InitData:
     depth: DepthResult | None = None   # method's own depth-model output; not privileged
     clip_id: str | None = None
     _frame_indices: dict[float, int] | None = field(default=None, repr=False)
+    # per-frame depth, ``frame_depth(source, t)``, in frame-0 Depth Pro units at ``K``;
+    # not privileged (no ground truth reachable); None when the run has no ``K``
+    frame_depth: FrameDepthProvider | None = field(default=None, repr=False)
 
     def frame_index(self, timestamp: float) -> int:
         """Source clip index for an update timestamp supplied by the runner."""
