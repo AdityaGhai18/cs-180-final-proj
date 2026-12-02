@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..data.clip import Clip
+from ..data.clip import SCORING_ONLY_MASKS, Clip
 from ..data.davis import davis_clip_id, load_davis
 from ..data.davis_targets import DAVIS_TARGETS
 from ..data.kubric import KUBRIC_ROOT, KUBRIC_SCENES, load_kubric
@@ -41,6 +41,10 @@ class ClipSpec:
     mask_sources: list[str]     # every mask source the clip is run with
     landmark_source: str        # landmarks the runs are scored on
     dev: bool                   # development (tuning) clip
+    # Ground truth the clip must carry for scoring (Q7). Never run inputs: they are not mask_sources.
+    scoring_masks: tuple[str, ...] = ()
+    # Set for rows that cannot run (recordings): iter_clips reports the reason without loading.
+    skip_reason: str | None = None
 
     @property
     def clip_id(self) -> str:
@@ -59,6 +63,8 @@ class ClipSpec:
             return f"pot/{a['seq']}"
         if self.loader == "davis":
             return davis_clip_id(a["name"], a["instance_id"])
+        if self.loader == "recording":
+            return f"recording/{a['name']}"
         return f"{self.loader}/{a}"
 
 
@@ -127,9 +133,67 @@ def _exp2() -> list[ClipSpec]:
     return specs
 
 
+NO_RECORDINGS = "no recordings (decision-log row 10)"
+
+
+def _recording(name: str, mask_sources: list[str] | None = None) -> ClipSpec:
+    """A clip-guide "Rec." row: kept in the matrix, reported as skipped (decision-log row 10)."""
+    return ClipSpec("recording", {"name": name}, mask_sources or ["edgetam_cached"], "recording",
+                    False, skip_reason=NO_RECORDINGS)
+
+
+def _kubric() -> list[ClipSpec]:
+    return [ClipSpec("kubric", {"scene": s}, ["gt"], "kubric", False) for s in KUBRIC_SCENES]
+
+
+def _ycbv() -> list[ClipSpec]:
+    return [ClipSpec("ycbv", {"scene": p["scene"], "obj": p["obj"], "frame_range": p["frame_range"]},
+                     ["gt"], "ycbv_render", False) for p in YCBV_SELECTION]
+
+
+def _davis(name: str, sources: list[str]) -> list[ClipSpec]:
+    return [ClipSpec("davis", {"name": name, "instance_id": i}, list(sources), "tapvid",
+                     name == "car-shadow") for i, _ in DAVIS_TARGETS[name]]
+
+
+def _ext_rows() -> dict[str, list[ClipSpec]]:
+    """Experiments 4-9, one entry per clip-guide row of the "Experiments 4-9" table.
+
+    Mask sources are run inputs only. ``silhouette_gt`` and ``occluder_gt`` are scoring-only
+    (Q7): the occluder sweep runs on the visible ``gt`` and lists them in ``scoring_masks``.
+    """
+    edge = "edgetam_cached"
+    cyl_asym = _synthetic([f"{s}_{t}" for s in ("cylinder", "asymmetric")
+                           for t in ("turntable", "turn_return")])
+    turn_away = _synthetic(["asymmetric_turn_away_return_long"])
+    occ = [ClipSpec(c.loader, c.args, c.mask_sources, c.landmark_source, c.dev,
+                    scoring_masks=("silhouette_gt", "occluder_gt"))
+           for c in _synthetic(["asymmetric_occlude_return_long"])]
+    plane = _synthetic(["plane_translate"])
+    cam_rot = _synthetic(["asymmetric_cam_rot_center"])
+    sheets = _synthetic(["sheet_bend", "sheet_fold"])
+    mug = [ClipSpec("tmt", {"name": "dl_mugIII_s1"}, [edge], "tmt_corners", False)]
+    book3 = [ClipSpec("tmt", {"name": "dl_bookIII_s1"}, [edge], "tmt_corners", False)]
+    garment = _davis("dance-twirl", ["garment_cached"]) + _davis("lab-coat", ["garment_cached"])
+    return {
+        "exp4": cyl_asym + plane + _kubric() + _ycbv() + mug + _davis("car-roundabout", ["gt", edge])
+        + _davis("car-shadow", ["gt", edge]) + [_recording("stationary_lighting")],
+        "exp5": cyl_asym + turn_away + occ + _ycbv() + book3
+        + [_recording("rigid_turn_return"), _recording("rigid_occlude_return")],
+        "exp6": cyl_asym + turn_away + cam_rot + _ycbv() + _davis("car-roundabout", ["gt", edge])
+        + [_recording("rigid_turn_return"), _recording("rigid_occlude_return")],
+        "exp7": sheets + garment + [_recording("cloth_gentle_bend")],
+        "exp8": cyl_asym + turn_away + occ + book3 + _davis("car-roundabout", ["gt", edge])
+        + _davis("car-shadow", ["gt", edge]) + _davis("bmx-trees", ["gt"])
+        + [_recording("rigid_turn_return"), _recording("rigid_occlude_return")],
+        "exp9": cyl_asym + cam_rot + _kubric() + _ycbv() + _davis("car-roundabout", ["gt", edge]),
+    }
+
+
 _EXP1_SPECS = _exp1()
 # Every row in the first evaluation batch is shared by Exp 1 and Exp 3.
-EVAL_MATRIX: dict[str, list[ClipSpec]] = {"exp1": _EXP1_SPECS, "exp2": _exp2(), "exp3": list(_EXP1_SPECS)}
+EVAL_MATRIX: dict[str, list[ClipSpec]] = {"exp1": _EXP1_SPECS, "exp2": _exp2(), "exp3": list(_EXP1_SPECS),
+                                    **_ext_rows()}
 
 
 def load_spec(spec: ClipSpec) -> tuple[Clip, list[str]]:
@@ -147,6 +211,7 @@ def load_spec(spec: ClipSpec) -> tuple[Clip, list[str]]:
             clip.masks[src] = load_masks(clip.id, src, root=MASK_CACHE)
         except FileNotFoundError as e:
             problems.append(f"mask source {src!r}: {e}")
+    problems += [f"scoring mask {m!r} missing" for m in spec.scoring_masks if m not in clip.masks]
     if spec.landmark_source not in clip.landmarks:
         path = Path(ANNOTATIONS_DIR) / clip.id.replace("/", "__") / f"{spec.landmark_source}.json"
         if not path.exists():
@@ -159,8 +224,11 @@ def load_spec(spec: ClipSpec) -> tuple[Clip, list[str]]:
 
 
 def available_mask_sources(clip: Clip, spec: ClipSpec) -> list[str]:
-    """The spec's mask sources that the loaded clip actually has, in spec order."""
-    return [m for m in spec.mask_sources if m in clip.masks]
+    """The spec's run-input mask sources that the loaded clip has, in spec order.
+
+    Scoring-only sources (Q7) are never advertised, even if a custom spec lists them.
+    """
+    return [m for m in spec.mask_sources if m in clip.masks and m not in SCORING_ONLY_MASKS]
 
 
 def iter_clips(exp: str, specs: list[ClipSpec] | None = None,
@@ -169,9 +237,15 @@ def iter_clips(exp: str, specs: list[ClipSpec] | None = None,
 
     A clip whose data is missing is skipped: the reason is printed and appended to
     ``skipped`` as ``(spec, reason)``. A missing mask source is reported the same way, and the
-    clip is still yielded with the sources it has (see ``available_mask_sources``).
+    clip is still yielded with the sources it has (see ``available_mask_sources``). A spec with
+    ``skip_reason`` (the "Rec." rows) is reported as skipped without loading anything.
     """
     for spec in (EVAL_MATRIX[exp] if specs is None else specs):
+        if spec.skip_reason is not None:
+            print(f"skip {spec.clip_id} ({spec.landmark_source}): {spec.skip_reason}")
+            if skipped is not None:
+                skipped.append((spec, spec.skip_reason))
+            continue
         try:
             clip, problems = load_spec(spec)
         except (FileNotFoundError, ValueError) as e:
