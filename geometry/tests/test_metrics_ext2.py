@@ -223,8 +223,9 @@ class _Method:
     name = "a10_method"
     needs_K = False
 
-    def __init__(self, uv=None, mesh=None, fail_at=None):
+    def __init__(self, uv=None, mesh=None, fail_at=None, shown=None, lost_at=(), valid_fn=None):
         self.uv, self.mesh, self.fail_at = uv or {}, mesh or {}, fail_at
+        self.shown, self.lost_at, self.valid_fn = shown or {}, set(lost_at), valid_fn
 
     def initialize(self, init):
         self.init = init
@@ -234,8 +235,13 @@ class _Method:
         if t == self.fail_at:
             raise RuntimeError("method failed")
         valid = np.asarray(mask, bool)
+        if self.valid_fn is not None:
+            valid = valid & self.valid_fn(t)
         uv = np.full(valid.shape + (2,), self.uv.get(t, 0.0), np.float32)
-        out = WrapOutput(uv=np.where(valid[..., None], uv, np.float32(np.nan)), valid=valid)
+        out = WrapOutput(uv=np.where(valid[..., None], uv, np.float32(np.nan)), valid=valid,
+                         lost=t in self.lost_at)
+        if t in self.shown:
+            out.aux["shown_mask"] = self.shown[t]
         if t in self.mesh:
             out.aux["mesh_verts_2d"] = self.mesh[t]
             out.aux["mesh_faces"] = FACES
@@ -280,6 +286,82 @@ def test_runner_jandf_against_gt_mask(tmp_path):
     F = np.mean([boundary_f(s, g) for s, g in zip(shown, gt)])
     assert metrics["jandf"]["J"] == pytest.approx(J) and metrics["jandf"]["F"] == pytest.approx(F)
     assert metrics["jandf"]["JF"] == pytest.approx((J + F) / 2)
+
+
+def test_runner_jandf_scores_input_mask_not_textured_region(tmp_path):
+    gt = [_square(H, W, 8, 8, 20)] * N
+    clip = _clip(gt, shown=gt)
+    half = np.zeros((H, W), bool)
+    half[:, :18] = True                          # the method textures only part of the mask
+    run_dir = run_offline(clip, _Method(valid_fn=lambda t: half), _cfg(mask_source="shown"),
+                          out_root=tmp_path)
+    metrics, _, _ = _load(run_dir)
+    assert metrics["jandf"]["J"] == 1.0 and metrics["jandf"]["JF"] == 1.0
+    assert metrics["jandf_valid_region"]["J"] < 0.9      # secondary key keeps the textured region
+
+
+def test_runner_jandf_aux_shown_mask_overrides(tmp_path):
+    iou, boundary_f = _layer1_funcs()
+    gt = [_square(H, W, 8, 8, 20)] * N
+    own = [_square(H, W, 10, 8, 20)] * N
+    clip = _clip(gt, shown=gt)
+    run_dir = run_offline(clip, _Method(shown=dict(enumerate(own))), _cfg(mask_source="shown"),
+                          out_root=tmp_path)
+    metrics, _, _ = _load(run_dir)
+    assert metrics["jandf"]["J"] == pytest.approx(iou(own[0], gt[0]))
+    assert metrics["jandf"]["F"] == pytest.approx(boundary_f(own[0], gt[0]))
+
+
+def test_runner_jandf_lost_frame_scores_shown_mask(tmp_path):
+    gt = [_square(H, W, 8, 8, 20)] * N
+    clip = _clip(gt, shown=gt)
+    run_dir = run_offline(clip, _Method(lost_at={4, 5}), _cfg(mask_source="shown"),
+                          out_root=tmp_path)
+    metrics, _, _ = _load(run_dir)
+    assert metrics["jandf"]["JF"] == 1.0 and metrics["jandf"]["n_frames"] == N
+    assert metrics["jandf_valid_region"]["J"] < 1.0      # lost frames have an empty region
+
+
+def test_runner_scores_jandf_after_memory_monitor_stops(tmp_path, monkeypatch):
+    import importlib
+
+    jandf_mod = importlib.import_module("wrap3d.metrics.jandf")
+    from wrap3d.metrics.memory import MemoryMonitor
+
+    events = []
+    real_stop, real_layer1 = MemoryMonitor.stop, jandf_mod._layer1
+
+    def stop(self):
+        events.append("stop")
+        real_stop(self)
+
+    def layer1():
+        events.append("layer1")
+        return real_layer1()
+
+    monkeypatch.setattr(MemoryMonitor, "stop", stop)
+    monkeypatch.setattr(jandf_mod, "_layer1", layer1)
+    gt = [_square(H, W, 8, 8, 20)] * N
+    run_offline(_clip(gt, shown=gt), _Method(), _cfg(mask_source="shown"), out_root=tmp_path)
+    assert "layer1" in events and events.index("stop") < events.index("layer1")
+
+
+def test_runner_occlusion_gap_does_not_join_runs(tmp_path):
+    sil = _square(H, W, 8, 8, 20)
+    occ = _square(H, W, 8, 8, 10)
+    gt = sil & ~occ
+    shown = [sil if t in (2, 3, 5, 6) else gt for t in range(N)]
+    occluder = [None if t == 4 else occ for t in range(N)]
+    clip = _clip([gt] * N, shown=shown, silhouette_gt=[sil] * N, occluder_gt=occluder)
+    run_dir = run_offline(clip, _Method(), _cfg(mask_source="shown"), out_root=tmp_path)
+    oc = _load(run_dir)[0]["occlusion_error"]
+    assert oc["max_run"] == 2 and oc["total_frames"] == 4
+
+
+def test_runner_jitter_unit_is_labelled(tmp_path):
+    clip = _clip([np.ones((H, W), bool)] * N, landmarks=_lm())
+    run_dir = run_offline(clip, _Method(), _cfg(landmark_source="synthetic"), out_root=tmp_path)
+    assert _load(run_dir)[0]["jitter"]["unit"] == "tiles"
 
 
 def test_runner_occlusion_duration_uses_scoring_masks_only(tmp_path):

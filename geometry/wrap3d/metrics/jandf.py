@@ -18,7 +18,7 @@ LAYER1_DIR = Path(__file__).resolve().parents[3] / "realtime_tracking"
 def _layer1():
     """Layer 1's ``(iou, boundary_f)``; imported on first use, never written to."""
     if str(LAYER1_DIR) not in sys.path:
-        sys.path.insert(0, str(LAYER1_DIR))
+        sys.path.append(str(LAYER1_DIR))  # appended: never shadows our own packages
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # third-party import-time deprecation noise
         from tracking.evaluate import boundary_f

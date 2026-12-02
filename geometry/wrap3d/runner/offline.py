@@ -37,7 +37,12 @@ Scoring rules decided here (plan, Metric definitions):
     and reads ``async_integrated:*`` events; ``budget`` is foreground plus job ms.
   - ``foldovers`` needs ``aux["mesh_verts_2d"]``/``aux["mesh_faces"]`` (frame 0 is the
     reference); ``jitter`` needs landmarks; ``jandf`` needs ``clip.masks["gt"]`` and scores
-    the shown mask (``valid``, empty when lost); ``occlusion_error`` needs the scoring-only
+    the mask the method SHOWS (Q19): the input mask the runner gave it that frame, or
+    ``out.aux["shown_mask"]`` when a method renders its own silhouette. Lost frames are
+    scored with whatever mask was shown, never an empty one. ``jandf_valid_region`` is a
+    secondary key scoring the textured region (empty when lost). Masks are packed per
+    frame and scored after the memory monitor stops, so layer 1's torch import never
+    counts toward peak memory; ``occlusion_error`` needs the scoring-only
     ``silhouette_gt`` and ``occluder_gt`` masks (Q7); ``memory`` (peak RSS and MPS driver
     memory, ``None`` when MPS is absent) is always recorded.
 - Videos: ``grid.mp4`` (numbered-grid diagnostic) and ``material.mp4``
@@ -383,7 +388,7 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
     obj_diagonal0 = None
     mesh0 = None
     foldover_counts: list[int] = []
-    jf_J, jf_F = [], []
+    jf_packed: list[tuple] = []   # (shown, valid-region, gt) bit-packed per frame
     occ_has, occ_err = [], []
     gt_masks = clip.masks.get("gt")
     occluder_masks, silhouette_masks = clip.masks.get("occluder_gt"), clip.masks.get("silhouette_gt")
@@ -474,15 +479,18 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
                                  np.asarray(out.aux[AUX_MESH_FACES], int))
                     foldover_counts.append(foldover_count(out.aux[AUX_MESH_VERTS], mesh0[0], mesh0[1]))
                 if gt_masks is not None and gt_masks[t] is not None:
-                    r = jandf([cov_valid], [gt_masks[t]])
-                    jf_J.append(r["J"])
-                    jf_F.append(r["F"])
+                    shown = out.aux.get("shown_mask", mask)
+                    jf_packed.append(tuple(np.packbits(np.asarray(m, bool)) for m in
+                                           (shown, cov_valid, gt_masks[t])) + (mask.shape,))
                 if occluder_masks is not None and silhouette_masks is not None:
                     occluder, silhouette = occluder_masks[t], silhouette_masks[t]
                     if occluder is not None and silhouette is not None:
                         has, err = occlusion_frame(cov_valid, occluder, silhouette)
                         occ_has.append(has)
                         occ_err.append(err)
+                    else:
+                        occ_has.append(False)
+                        occ_err.append(False)
                 dense_err = float("nan")
                 if dense is not None:
                     gt = dense.frame(t)
@@ -575,13 +583,20 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
         "budget": compute_budget(foreground_ms, job_ms_series, clip.n_frames),
         "foldovers": (foldover_summary(foldover_counts, len(mesh0[1])) if foldover_counts
                       else None),
-        "jitter": None, "jandf": None,
+        "jitter": None, "jandf": None, "jandf_valid_region": None,
         "occlusion_error": occlusion_summary(occ_has, occ_err) if occ_err else None,
         "memory": memory.result(),
     }
-    if jf_J:
-        j, f = float(np.mean(jf_J)), float(np.mean(jf_F))
-        metrics["jandf"] = {"J": j, "F": f, "JF": (j + f) / 2, "n_frames": len(jf_J)}
+    if jf_packed:
+        def unpack(bits, shape):
+            return np.unpackbits(bits, count=shape[0] * shape[1]).reshape(shape).astype(bool)
+
+        shown_jf = jandf([unpack(r[0], r[3]) for r in jf_packed],
+                         [unpack(r[2], r[3]) for r in jf_packed])
+        region_jf = jandf([unpack(r[1], r[3]) for r in jf_packed],
+                          [unpack(r[2], r[3]) for r in jf_packed])
+        metrics["jandf"] = {**shown_jf, "target": "shown mask (input mask or aux shown_mask)"}
+        metrics["jandf_valid_region"] = region_jf
     if scorer is not None:
         r = slip_from_samples(scorer.samples, landmarks)
         metrics["slip"] = {"median": r.median, "p95": r.p95, "missing_frac": r.missing_frac,
@@ -589,7 +604,8 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
         jitter = coordinate_jitter(
             scorer.samples,
             {t: np.isfinite(scorer.visible_points(t)).all(axis=1) for t in scorer.samples})
-        metrics["jitter"] = jitter if jitter["n_landmarks"] else None
+        unit = "tiles" if coord_kind == "uv" else "world units / tile_world (tiles)"
+        metrics["jitter"] = {**jitter, "unit": unit} if jitter["n_landmarks"] else None
         metrics["reappearance"] = reappearance(
             landmarks, {(o["landmark_id"], o["t"]): o["err"] for o in r.per_obs})
         if scorer.image_slip is not None:
