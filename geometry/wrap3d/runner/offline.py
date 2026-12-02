@@ -58,7 +58,7 @@ import heapq
 import random
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
 import cv2
@@ -392,9 +392,11 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
     write_json(run_dir / "run.json", run)
 
     scorer = None
+    secondary_uv_scorer = None
+    has_secondary_uv = False
     coord_kind = None
     tile_world0 = tile_origin0 = None
-    covs, cov_gts, losts, update_ms, foreground_ms, job_ms_series = [], [], [], [], [], []
+    covs, cov_gts, coverage_uvs, losts, update_ms, foreground_ms, job_ms_series = [], [], [], [], [], [], []
     render_ms, composite_ms = [], []
     distortion_frames, n_excluded = [], 0
     jump_series: list[float] = []
@@ -445,6 +447,8 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
                     if landmarks is not None:
                         scorer = LandmarkScorer(landmarks, with_image_slip=uv_dense,
                                                 coord_dims=2 if coord_kind == "uv" else 3)
+                        if "uv_secondary" in out.aux:
+                            secondary_uv_scorer = LandmarkScorer(landmarks, with_image_slip=False)
                     obj_diagonal0 = _bbox_diagonal(out)
                 elif out.coord_kind != coord_kind:
                     raise ValueError(f"{method.name}: coord_kind changed from {coord_kind!r} "
@@ -465,6 +469,25 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
                 if mask is None:
                     mask = valid if out.silhouette is None else np.asarray(out.silhouette, bool)
                 coords = np.where(valid[..., None], coord_map(out), np.nan)
+                uv_secondary = out.aux.get("uv_secondary")
+                if uv_secondary is not None:
+                    has_secondary_uv = True
+                    uv_secondary = np.asarray(uv_secondary, float)
+                    if uv_secondary.shape != (*valid.shape, 2):
+                        raise ValueError(f"{method.name}: aux['uv_secondary'] shape "
+                                         f"{uv_secondary.shape} != {(*valid.shape, 2)}")
+                    secondary_valid = np.isfinite(uv_secondary).all(axis=-1)
+                    coverage_uv = float((secondary_valid & mask).sum()) / max(int(mask.sum()), 1)
+                    if secondary_uv_scorer is None and landmarks is not None:
+                        secondary_uv_scorer = LandmarkScorer(landmarks, with_image_slip=False)
+                    secondary_slip = (secondary_uv_scorer.observe(t, uv_secondary)
+                                      if secondary_uv_scorer is not None else float("nan"))
+                else:
+                    coverage_uv, secondary_slip = 0.0, float("nan")
+                    if secondary_uv_scorer is not None:
+                        secondary_slip = secondary_uv_scorer.observe(
+                            t, np.full((*valid.shape, 2), np.nan, dtype=np.float32))
+                coverage_uvs.append(coverage_uv)
                 normals = None
                 if coord_kind == "obj":
                     render_coord = np.where(valid[..., None],
@@ -562,7 +585,9 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
                 render_ms.append(r_ms)
                 composite_ms.append(c_ms)
                 rows.write({"t": t, "coverage": cov, "coverage_gt": cov_gt, "lost": bool(out.lost),
+                            "coverage_uv": coverage_uv,
                             "landmark_slip_median": frame_slip,
+                            "landmark_slip_uv_secondary_median": secondary_slip,
                             "update_ms": u_ms, "render_ms": r_ms, "composite_ms": c_ms,
                             "foreground_ms": frame_foreground_ms, "job_ms": frame_job_ms,
                             "events": out.events, "diagnostics": out.diagnostics},
@@ -585,6 +610,7 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
     metrics = {
         "slip": None, "image_slip_px": None, "distortion": None,
         "coverage": coverage_summary(covs), "coverage_gt": None,
+        "coverage_uv": coverage_summary(coverage_uvs) if has_secondary_uv else None,
         "jumps": jump_count(np.asarray(jump_series)) if jump_series else None,
         "pose": None,
         "lost_frac": float(np.mean(losts)) if losts else None,
@@ -628,6 +654,25 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
         if scorer.image_slip is not None:
             metrics["image_slip_px"] = {"median": _pct(scorer.image_slip, 50),
                                         "p95": _pct(scorer.image_slip, 95)}
+    if secondary_uv_scorer is not None:
+        baseline_samples = secondary_uv_scorer.samples
+        eligible = [i for i, lm in enumerate(landmarks.landmarks)
+                    if lm.first_frame in baseline_samples
+                    and np.isfinite(baseline_samples[lm.first_frame][i]).all()]
+        secondary_landmarks = replace(
+            landmarks, landmarks=[landmarks.landmarks[i] for i in eligible])
+        secondary_samples = {t: samples[eligible] for t, samples in baseline_samples.items()}
+        secondary = slip_from_samples(secondary_samples, secondary_landmarks)
+        metrics["slip_uv_secondary"] = {
+            "median": secondary.median, "p95": secondary.p95,
+            "missing_frac": secondary.missing_frac, "n_obs": secondary.n_obs,
+            "n_landmarks": len(eligible),
+            "n_landmarks_excluded": len(landmarks.landmarks) - len(eligible),
+            "region": "original frame-0 surface only; landmarks without a finite baseline excluded"}
+        metrics["coverage_uv"] = coverage_summary(coverage_uvs)
+        metrics["reappearance_uv_secondary"] = reappearance(
+            secondary_landmarks, {(o["landmark_id"], o["t"]): o["err"]
+                                  for o in secondary.per_obs})
     if dense is not None:
         if coord_kind == "uv":
             metrics["distortion"] = {**distortion_summary(distortion_frames), "n_excluded": n_excluded}

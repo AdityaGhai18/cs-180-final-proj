@@ -29,6 +29,19 @@ EXP4_METRIC_COLUMNS = [
     "geometry_stability.median_std_frac", "coverage.mean", "coverage_gt.mean",
     "lost_frac", "slip.median", "slip.p95", "timing_ms.update_p50", "run_id",
 ]
+EXP5_COLUMNS = [
+    "clip", "method", "label", "slip.median", "slip.p95",
+    "slip_uv_secondary.median", "slip_uv_secondary.p95",
+    "slip_uv_secondary.missing_frac", "slip_uv_secondary.n_landmarks",
+    "coverage.mean", "coverage_uv.mean", "coverage_gt.mean",
+    "reappearance.reappear_err_median", "reappearance.recovery_frames_median",
+    "reappearance.frac_not_recovered", "reappearance.n_events",
+    "reappearance_uv_secondary.reappear_err_median", "lost_frac",
+    "update_count", "integrated_update_frames",
+    "budget.ms_per_100_frames", "update_discontinuity.jumps_on_update_frames",
+    "update_discontinuity.jumps_other_frames", "realtime.fps",
+    "realtime.latency_p95_ms", "realtime.budget_ms_per_100", "run_dir",
+]
 
 
 def _replay_paths(root: Path, exp: str, expected: list[tuple[str, str, str]],
@@ -492,6 +505,132 @@ def exp4_report(root: Path) -> tuple[str, int]:
     return "\n\n".join(sections) + "\n", len(all_rows)
 
 
+def exp5_report(root: Path) -> tuple[str, int]:
+    """Experiment 5 report table with memory, recovery, UV and timing metrics."""
+    from run_exp5 import FROZEN_TRIGGER_PARAMETERS, _expected_keys, _expected_specs
+    from wrap3d.runner.matrix import EVAL_MATRIX
+
+    specs = _expected_specs(dev=False)
+    expected = set(_expected_keys(specs))
+    rows = [
+        row for row in collect_runs("exp5", root, expected=sorted(expected))
+        if (row.get("clip"), row.get("method"), row.get("label")) in expected
+    ]
+    enriched = []
+    for row in rows:
+        row = dict(row)
+        run_dir = Path(row.get("run_dir") or "")
+        frame_path = run_dir / "per_frame.jsonl"
+        if frame_path.is_file():
+            frames = [json.loads(line) for line in frame_path.read_text().splitlines()]
+            row["update_count"] = sum(
+                "keyframe_update_started" in f.get("events", []) for f in frames)
+            row["integrated_update_frames"] = sum(
+                any(str(e).startswith("async_integrated:") for e in f.get("events", []))
+                for f in frames)
+        enriched.append(row)
+    manifests = sorted((root / "exp5").glob("manifest_*.json"), reverse=True)
+    expected_match_count = len({(clip, label) for clip, method, label in expected
+                                if method.startswith("memory_keyframes_triggered")})
+    expected_match_keys = {(clip, label) for clip, method, label in expected
+                           if method.startswith("memory_keyframes_triggered")}
+    manifest = None
+    manifest_path = None
+    for path in manifests:
+        try:
+            candidate = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if candidate.get("trigger_parameters") != FROZEN_TRIGGER_PARAMETERS:
+            continue
+        matches = [r for r in candidate.get("runs", []) if r.get("mode") == "matched_budget"]
+        if not matches or candidate.get("mode") not in {"quality", "all"}:
+            continue
+        match_keys = {(r.get("clip"), r.get("label", "")) for r in matches}
+        if (not candidate.get("clips_filter") and candidate.get("n_missing") == 0
+                and candidate.get("n_expected") == len(expected)
+                and candidate.get("n_complete") == len(expected)
+                and len(matches) == expected_match_count
+                and match_keys == expected_match_keys):
+            manifest = candidate
+            manifest_path = path
+            break
+    matched_rows = []
+    unrun_rows = []
+    mismatch_rows = []
+    if manifest:
+        matched_runs = [r for r in manifest.get("runs", [])
+                        if r.get("mode") == "matched_budget"]
+        matched_keys = sorted({(r.get("clip"), r.get("method"), r.get("label", ""))
+                               for r in matched_runs if r.get("run_dir")})
+        matched_quality = collect_runs("exp5", root, expected=matched_keys)
+        matched_lookup = {(r.get("clip"), r.get("method"), r.get("label")): r
+                          for r in matched_quality}
+        for record in matched_runs:
+            key = (record.get("clip"), record.get("method"), record.get("label", ""))
+            row = dict(matched_lookup.get(key, {}))
+            recorded_dir = Path(record.get("run_dir") or "")
+            actual_dir = Path(row.get("run_dir") or "")
+            if (record.get("run_dir") and record.get("run_id")
+                    and (not actual_dir.is_dir()
+                         or actual_dir.resolve() != recorded_dir.resolve()
+                         or actual_dir.name != record.get("run_id"))):
+                row = {"clip": key[0], "method": key[1], "label": key[2],
+                       "run_dir": "", "manifest_run_mismatch": True}
+            row.update({
+                "matched_n": record.get("matched_n"),
+                "status": ("manifest_run_mismatch" if row.get("manifest_run_mismatch")
+                           else record.get("status", "complete")),
+                "triggered_run_id": record.get("triggered_run_id"),
+                "matched_run_id": record.get("run_id"),
+                "triggered_budget_ms_per_100": record.get("triggered_budget_ms_per_100"),
+                "matched_budget_ms_per_100": record.get("matched_budget_ms_per_100"),
+                "budget_delta_pct": record.get("budget_delta_pct"),
+                "reason": record.get("reason", ""),
+            })
+            matched_rows.append(row)
+        unrun_rows = [
+            {"clip": r.get("clip"), "method": r.get("method"),
+             "matched_n": r.get("matched_n"), "mode": r.get("mode"),
+             "reason": r.get("reason")}
+            for r in manifest.get("unrun", [])
+        ]
+        mismatch_rows = manifest.get("mismatches", [])
+    sections = [
+        "# Experiment 5 tables",
+        "This table combines offline quality runs with three-repeat real-time records. "
+        "`coverage` is valid object-coordinate coverage; `coverage_uv` is coverage on the "
+        "original frame-0 surface, where projection UV remains defined. `update_count` counts "
+        "launched depth/keyframe jobs; integrated frames are reported separately.",
+        f"Frozen trigger parameters: `{json.dumps(FROZEN_TRIGGER_PARAMETERS, sort_keys=True)}`. "
+        + (f"Matched-budget details use `{manifest_path.name}`."
+           if manifest_path else "No full matched-budget manifest matches this trigger configuration yet."),
+        markdown_table(enriched, EXP5_COLUMNS),
+        "## Skipped recording rows",
+        markdown_table([{"clip": s.clip_id, "status": "not run", "reason": s.skip_reason}
+                        for s in EVAL_MATRIX["exp5"] if s.skip_reason],
+                       ["clip", "status", "reason"]),
+        "## Missing core conditions",
+        markdown_table([r for r in enriched if not r.get("run_dir")],
+                       ["clip", "method", "label"]),
+        "## Budget-matched schedules",
+        markdown_table(matched_rows,
+                       ["clip", "method", "matched_n", "status", "budget_delta_pct",
+                        "triggered_budget_ms_per_100", "matched_budget_ms_per_100",
+                        "slip.median", "slip.p95", "slip_uv_secondary.median",
+                        "coverage.mean", "coverage_uv.mean", "reappearance.recovery_frames_median",
+                        "realtime.fps", "realtime.latency_p95_ms", "triggered_run_id",
+                        "matched_run_id", "run_dir", "reason"]),
+        "## Budget mismatches",
+        markdown_table(mismatch_rows,
+                       ["clip", "method", "matched_n", "budget_delta_pct",
+                        "triggered_budget_ms_per_100", "matched_budget_ms_per_100"]),
+        "## Matched conditions left unrun",
+        markdown_table(unrun_rows, ["clip", "method", "matched_n", "mode", "reason"]),
+    ]
+    return "\n\n".join(sections) + "\n", len(rows)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--exp", required=True)
@@ -507,6 +646,8 @@ def main() -> None:
         doc, n_rows = exp3_report(args.root, args.columns)
     elif args.exp == "exp4":
         doc, n_rows = exp4_report(args.root)
+    elif args.exp == "exp5":
+        doc, n_rows = exp5_report(args.root)
     else:
         rows = collect_runs(args.exp, args.root, expected=expected)
         columns = DEFAULT_COLUMNS if args.columns is None else args.columns
@@ -531,6 +672,8 @@ def main() -> None:
                 path = args.out / "exp4_tables.md"
         else:
             path = args.out / "exp4_tables.md"
+    elif args.exp == "exp5":
+        path = args.out / "exp5_tables.md"
     else:
         path = args.out / f"{args.exp}_tables.md"
     path.write_text(doc)
