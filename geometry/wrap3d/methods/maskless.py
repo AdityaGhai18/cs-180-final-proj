@@ -8,8 +8,11 @@ frame may be ``mask=None``.
 ``update(frame, mask=None)`` (maskless):
 
 1. Predict the pose with constant velocity, ``T_pred = T_{t-1} (T_{t-2}^-1 T_{t-1})``,
-   from the last two good poses of consecutive frames; otherwise (frame 1, after a
-   lost frame or a re-initialization) the last good pose. Render the model there;
+   from the last two good poses of consecutive updates. Each pose is stored with its
+   source frame index, and the relative motion is scaled to the frame gaps on se(3):
+   ``T1 (T0^-1 T1)^((k - k1) / (k1 - k0))`` (log, scale, exp), so skipped frames are
+   extrapolated rather than treated as one step. Otherwise (frame 1, after a lost frame
+   or a re-initialization) the last good pose. Render the model there;
    its silhouette dilated by 5 px (``GATE_DILATE_PX``, a disc) is the gate that LK
    tracking and re-detection use in place of the mask.
 2. Solve the pose as ``pnp``.
@@ -64,9 +67,16 @@ earlier one), and current silhouette pixels whose object point lies within one v
 (1% of the frame-0 model's bounding-box diagonal, ruling Q32) of one stay invalid
 until the next mask (given or late) arrives; live tracks whose frame-k position
 (from a ``history``-frame per-track history, default 30) lies outside ``mask_k`` are
-dropped; IoU < 0.5 sets ``needs_reinit``. A frame k older than the history is
-skipped and logged (event ``late_mask_too_old:k``). Already returned outputs are
-never modified; the next update's events carry ``late_mask:k``.
+dropped; IoU < 0.5 sets ``needs_reinit``. Already returned outputs are never
+modified; the next update's events carry ``late_mask:k``. A late mask changes nothing
+(``skipped``, with ``reason`` in its summary and an event) when:
+
+- frame k is older than the history: ``too_old``, event ``late_mask_too_old:k``;
+- frame k predates a re-initialization (each stored frame keeps its ``generation``):
+  ``stale_generation``, event ``late_mask_stale:k``, ``stale = True``; the IoU against
+  the old silhouette is reported as ``iou_stale_generation``, for logging only;
+- a mask was given (or ``reinitialize`` ran) at frame k or later: ``superseded``, event
+  ``late_mask_superseded:k``, ``stale = True``; the newer mask is the better evidence.
 A lost frame stores an empty silhouette, so a mask for it has IoU 0.
 
 Frame keys ``k`` are source frame indices (``InitData.frame_index`` of the update's
@@ -75,7 +85,8 @@ timestamp); without that lookup they count updates from 0.
 ``reinitialize(frame, mask, timestamp)`` (ruling Q30, for F2): keeps the model mesh,
 placement, ``uv_ref`` and tile placement; re-seeds the tracks inside ``mask`` at the
 current pose, with 3D from the model render at that pose; clears persisted occlusion
-and the velocity predictor; ``generation += 1``; clears ``needs_reinit``. The next
+and the velocity predictor; keeps the gain field; ``generation += 1``; clears
+``needs_reinit``; counts as a given mask at its frame for late masks. The next
 update tracks from ``frame`` and its events include ``"reinit"``.
 
 Lost frames (``pnp``'s rules) are all invalid with ``silhouette = None`` in both
@@ -93,16 +104,15 @@ silhouette pixels with a frame-0 reference), ``silhouette_iou_last`` (NaN until 
 Thresholds: ``tau_occ`` and ``tau_edge`` (the edge chamfer trigger threshold, used by
 F2's trigger, not by ``update``) default to the frozen
 ``data/cache/exp8_thresholds.json``; construction raises if it is missing and a
-threshold was not given. ``tune_thresholds`` produces it (rulings Q31, Q33) from two
-development clips: the static ``asymmetric_occlude_return_long_seed0`` and the turning
-``asymmetric_turntable_seed0``. ``aux["occluded"]`` holds each non-lost frame's
+threshold was not given. ``wrap3d.runner.exp8_tuning.tune_thresholds`` produces it
+(rulings Q31, Q33) from two development clips: the static
+``asymmetric_occlude_return_long_seed0`` and the turning ``asymmetric_turntable_seed0``. ``aux["occluded"]`` holds each non-lost frame's
 occluded map (appearance and persisted, within the silhouette).
 """
 from __future__ import annotations
 
-import datetime
+import hashlib
 import json
-import math
 import time
 from collections import OrderedDict, deque
 from pathlib import Path
@@ -115,6 +125,7 @@ from ..camera import project
 from ..groundtruth.mesh_projection import REL_TOL, depth_test
 from ..render import RenderOutput
 from .base import InitData, WrapOutput
+from .photometric import exp_se3
 from .pnp import PnPMethod, _bilinear, _positive, fixed_render_output
 
 THRESHOLDS_PATH = Path(__file__).resolve().parents[2] / "data" / "cache" / "exp8_thresholds.json"
@@ -129,18 +140,23 @@ GAIN_SIGMA_PX = 5.0          # Q35: normalised-convolution sigma on the frame-0 
 GAIN_CLIP = (0.2, 5.0)       # Q35: gain field range
 BIG = 1e6   # fill for pixels without a reference in the 3x3 min/max
 CANNY_THRESHOLDS = (50, 150)
-DEV_CLIP = "asymmetric_occlude_return_long_seed0"          # static object, card occluder
-MOVING_DEV_CLIP = "asymmetric_turntable_seed0"             # turning object, no occluder
-TAU_OCC_GRID = (4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 25.0, 30.0, 40.0, 50.0, 60.0, 70.0,
-                80.0, 100.0)
-MAX_FALSE_MOVING = 0.05   # Q33 constraints on the mean false-occluded fraction
-MAX_FALSE_STATIC = 0.01
-EDGE_IOU_MIN = 0.8
-EDGE_PERCENTILE = 95
 
 
 def _disc(radius: int) -> np.ndarray:
     return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+
+
+def log_se3(T: np.ndarray) -> np.ndarray:
+    """``xi = (v, w)`` with ``exp_se3(xi) == T`` (rotation angle < pi)."""
+    R, t = T[:3, :3], T[:3, 3]
+    w = cv2.Rodrigues(np.ascontiguousarray(R))[0].ravel()
+    th = float(np.linalg.norm(w))
+    W = np.array([[0, -w[2], w[1]], [w[2], 0, -w[0]], [-w[1], w[0], 0]], float)
+    if th < 1e-8:
+        V = np.eye(3) + 0.5 * W
+    else:
+        V = np.eye(3) + (1 - np.cos(th)) / th**2 * W + (th - np.sin(th)) / th**3 * (W @ W)
+    return np.concatenate([np.linalg.solve(V, t), w])
 
 
 def mask_iou(a: np.ndarray, b: np.ndarray) -> float:
@@ -167,12 +183,18 @@ def load_thresholds(path: Path | None = None) -> dict:
     if not path.exists():
         raise FileNotFoundError(
             f"{path} not found: pnp_maskless thresholds were never frozen. Run "
-            "`python scripts/tune_exp8.py` (tune_thresholds on "
-            f"{DEV_CLIP} and {MOVING_DEV_CLIP}) or pass tau_occ and tau_edge explicitly.")
-    rec = json.loads(path.read_text())
+            "`python scripts/tune_exp8.py` (wrap3d.runner.exp8_tuning on the seed-0 dev clips) "
+            "or pass tau_occ and tau_edge explicitly.")
+    raw = path.read_bytes()
+    rec = json.loads(raw)
     for key in ("tau_occ", "tau_edge"):
         if not isinstance(rec.get(key), (int, float)):
             raise ValueError(f"{path}: {key!r} missing or not a number")
+    rec["_provenance"] = {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest(),
+                          "git_commit": rec.get("git_commit"), "date": rec.get("date"),
+                          "constraint_unmet": rec.get("constraint_unmet"),
+                          "clips": rec.get("clips"), "depth_source": rec.get("depth_source"),
+                          "selection_rule": rec.get("selection_rule")}
     return rec
 
 
@@ -182,10 +204,12 @@ class PnPMasklessMethod(PnPMethod):
 
     def __init__(self, tau_occ: float | None = None, tau_edge: float | None = None, *,
                  history: int = HISTORY, **pnp_kwargs):
-        source = "explicit"
+        sources = {"tau_occ": "explicit" if tau_occ is not None else "frozen",
+                   "tau_edge": "explicit" if tau_edge is not None else "frozen"}
+        frozen_provenance = None
         if tau_occ is None or tau_edge is None:
             frozen = load_thresholds()
-            source = str(THRESHOLDS_PATH)
+            frozen_provenance = frozen["_provenance"]
             tau_occ = frozen["tau_occ"] if tau_occ is None else tau_occ
             tau_edge = frozen["tau_edge"] if tau_edge is None else tau_edge
         super().__init__(**pnp_kwargs)
@@ -196,7 +220,8 @@ class PnPMasklessMethod(PnPMethod):
         self.generation = 0
         self.needs_reinit = False
         self.run_params = {"tau_occ": self.tau_occ, "tau_edge": self.tau_edge,
-                           "thresholds_source": source, "history": self.history,
+                           "thresholds_source": sources,
+                           "thresholds_frozen": frozen_provenance, "history": self.history,
                            "gate_dilate_px": GATE_DILATE_PX, "cleanup_px": CLEANUP_PX}
 
     # --- initialization -----------------------------------------------------------
@@ -216,6 +241,7 @@ class PnPMasklessMethod(PnPMethod):
         self._clear_persisted()
         self._pending_events: list[str] = []
         self._silhouette_iou_last = float("nan")
+        self._last_given_mask_k = -1   # frame key of the newest given (or reinit) mask
         self._n_updates = 0
         self.generation = 0
         self.needs_reinit = False
@@ -232,11 +258,18 @@ class PnPMasklessMethod(PnPMethod):
 
     # --- per frame ----------------------------------------------------------------
 
-    def _predict(self) -> np.ndarray:
-        if len(self._pose_hist) == 2:
-            T0, T1 = self._pose_hist
-            return T1 @ (np.linalg.inv(T0) @ T1)
-        return self.pose
+    def _predict(self, k: int) -> np.ndarray:
+        """Constant-velocity pose for frame ``k`` from the last two good poses ``(k0, T0)``,
+        ``(k1, T1)`` of consecutive updates: ``T1 (T0^-1 T1)^((k - k1) / (k1 - k0))``, the
+        relative motion scaled to the frame gaps on se(3) (log, scale, exp). With equal gaps
+        this is ``T1 (T0^-1 T1)``. Fewer than two poses: the last good pose."""
+        if len(self._pose_hist) < 2:
+            return self.pose
+        (k0, T0), (k1, T1) = self._pose_hist
+        delta = np.linalg.inv(T0) @ T1
+        if k - k1 == k1 - k0:
+            return T1 @ delta
+        return T1 @ exp_se3(log_se3(delta) * ((k - k1) / (k1 - k0)))
 
     def update(self, frame: np.ndarray, mask: np.ndarray | None, timestamp: float) -> WrapOutput:
         maskless = mask is None
@@ -247,11 +280,12 @@ class PnPMasklessMethod(PnPMethod):
         self._fs = {"gray": gray, "maskless": maskless, "occ": None, "fit": None}
         t = time.perf_counter()
         if maskless:
-            hit = self.renderer.render(self._mesh, self._predict(), self._K).hit
+            hit = self.renderer.render(self._mesh, self._predict(k), self._K).hit
             effective = cv2.dilate(hit.astype(np.uint8), _disc(GATE_DILATE_PX)).astype(bool)
         else:
             effective = np.asarray(mask, bool)
             self._clear_persisted()                       # a mask arrived
+            self._last_given_mask_k = max(self._last_given_mask_k, k)
         predict_ms = (time.perf_counter() - t) * 1e3
         out = super().update(frame, effective, timestamp)
 
@@ -267,7 +301,7 @@ class PnPMasklessMethod(PnPMethod):
             sil = np.zeros(gray.shape, bool)
             xyz = np.zeros((0, 3), np.float32)
         else:
-            self._pose_hist.append(self.pose.copy())
+            self._pose_hist.append((k, self.pose.copy()))
             sil = out.silhouette
             xyz = self._fs["obj_xyz"][sil].astype(np.float32)
             fit = self._fs["fit"]
@@ -276,7 +310,7 @@ class PnPMasklessMethod(PnPMethod):
         if not maskless:
             self._silhouette_iou_last = mask_iou(effective, sil)
 
-        self._stored[k] = (sil, xyz)
+        self._stored[k] = (sil, xyz, self.generation)
         self._track_history[k] = (self.ids.copy(), self.pts.copy())
         for store in (self._stored, self._track_history):
             store.move_to_end(k)
@@ -410,15 +444,29 @@ class PnPMasklessMethod(PnPMethod):
         """Integrate a segmentation mask for past frame ``k`` (spec 8.8); see the module doc."""
         mask_k = np.asarray(mask_k, bool)
         summary = {"k": int(k), "iou": float("nan"), "n_tracks_dropped": 0,
-                   "n_occluded_points": 0, "needs_reinit": self.needs_reinit, "skipped": False}
+                   "n_occluded_points": 0, "needs_reinit": self.needs_reinit, "skipped": False,
+                   "stale": False, "reason": None}
+
+        def skip(reason: str, event: str) -> dict:
+            summary.update(skipped=True, stale=reason != "too_old", reason=reason)
+            self._pending_events.append(f"{event}:{k}")
+            return summary
+
         stored, hist = self._stored.get(k), self._track_history.get(k)
         if stored is None or hist is None:
-            summary["skipped"] = True
-            self._pending_events.append(f"late_mask_too_old:{k}")
-            return summary
-        sil_k, xyz_k = stored
+            return skip("too_old", "late_mask_too_old")
+        sil_k, xyz_k, generation_k = stored
         if mask_k.shape != sil_k.shape:
             raise ValueError(f"late mask shape {mask_k.shape} != frame shape {sil_k.shape}")
+        if generation_k < self.generation:
+            # Frame k predates a re-initialization: its silhouette, tracks and object
+            # points belong to the old generation, so the mask changes nothing. The IoU
+            # against that old silhouette is reported for logging only.
+            summary["iou_stale_generation"] = mask_iou(mask_k, sil_k)
+            return skip("stale_generation", "late_mask_stale")
+        if k <= self._last_given_mask_k:
+            # A mask was given at frame k or later: that newer evidence supersedes this one.
+            return skip("superseded", "late_mask_superseded")
         iou = mask_iou(mask_k, sil_k)
         self._silhouette_iou_last = iou
 
@@ -462,158 +510,12 @@ class PnPMasklessMethod(PnPMethod):
         self._prev_gray = gray
         self._clear_persisted()
         self._pose_hist.clear()
+        k = (self._n_updates - 1 if self._init_data._frame_indices is None
+             else self._init_data.frame_index(timestamp))
+        self._last_given_mask_k = max(self._last_given_mask_k, k)
         self.generation += 1
         self.needs_reinit = False
         self._pending_events.append("reinit")
         return {"generation": self.generation, "n_features": len(self.ids),
                 "n_features_no_3d": int((~ok).sum()), "spacing_used": spacing,
                 "timestamp": float(timestamp)}
-
-
-# --- threshold tuning (rulings Q31, Q33) ----------------------------------------------
-
-def _maskless_pass(clip, method: PnPMasklessMethod, cfg) -> list[dict]:
-    """Run ``method`` maskless after frame 0; per frame the values tuning scores.
-
-    ``false_frac``: occluded and GT-visible pixels over silhouette and GT-mask pixels
-    (Q33). The occlusion error flags need the clip's ``silhouette_gt``/``occluder_gt``.
-    """
-    from ..runner.offline import build_init
-    from ..metrics.occlusion import occlusion_frame
-    method.initialize(build_init(clip, method, cfg))
-    gt = clip.masks["gt"]
-    sil_gt, occluder = clip.masks.get("silhouette_gt"), clip.masks.get("occluder_gt")
-    rows = []
-    for t in range(clip.n_frames):
-        mask = np.asarray(gt[0], bool) if t == 0 else None
-        out = method.update(clip.frame(t), mask, float(clip.timestamps[t]))
-        g = np.asarray(gt[t], bool)
-        row = {"t": t, "lost": out.lost, "has_occluded": False, "in_error": False,
-               "false_frac": float("nan"), "iou_gt": 0.0,
-               "edge_chamfer_px": out.diagnostics["edge_chamfer_px"]}
-        if sil_gt is not None and occluder is not None:
-            cov_valid = np.zeros_like(out.valid) if out.lost else out.valid
-            row["has_occluded"], row["in_error"] = occlusion_frame(
-                cov_valid, np.asarray(occluder[t], bool), np.asarray(sil_gt[t], bool))
-        if not out.lost:
-            sil = out.silhouette
-            visible = sil & g
-            if visible.any():
-                row["false_frac"] = float((out.aux["occluded"] & g).sum() / visible.sum())
-            row["iou_gt"] = mask_iou(sil, g)
-        rows.append(row)
-    return rows
-
-
-def _mean_false(rows, *, occluder_free_only: bool = False) -> tuple[float, int]:
-    vals = [r["false_frac"] for r in rows[1:]
-            if not r["lost"] and np.isfinite(r["false_frac"])
-            and not (occluder_free_only and r["has_occluded"])]
-    return (float(np.mean(vals)) if vals else float("nan")), len(vals)
-
-
-def _healthy_chamfers(rows) -> list[float]:
-    return [r["edge_chamfer_px"] for r in rows[1:]
-            if not r["lost"] and r["iou_gt"] >= EDGE_IOU_MIN and np.isfinite(r["edge_chamfer_px"])]
-
-
-def tune_thresholds(occlude_clip, moving_clip, *, grid=TAU_OCC_GRID, depth_source: str = "depthpro",
-                    controls=None, mapping: str = "projection") -> dict:
-    """Tune ``tau_occ`` and ``tau_edge`` on two development clips (rulings Q31, Q33).
-
-    ``occlude_clip`` (``asymmetric_occlude_return_long_seed0``: static object, card) and
-    ``moving_clip`` (``asymmetric_turntable_seed0``: turning object, no occluder) each run
-    maskless after frame 0 for every ``tau_occ`` in ``grid``. A candidate is feasible when
-    the moving clip's mean false-occluded fraction is <= ``MAX_FALSE_MOVING`` (5%) and the
-    occlude clip's, over its occluder-free frames, is <= ``MAX_FALSE_STATIC`` (1%); false =
-    occluded and GT-visible over silhouette and GT mask, per non-lost frame >= 1, averaged.
-    Among feasible candidates the winner minimises the occlusion error duration (longest
-    run, the runner's ``occlusion_frame`` rule, lost frames counting as empty) on the
-    occlude clip; ties go to the lower moving-clip false fraction, then the lower tau_occ.
-    With no feasible candidate, the lowest moving-clip false fraction wins and the record
-    says ``constraint_unmet: true``. ``tau_edge``: p95 of ``edge_chamfer_px`` over both
-    clips' healthy frames (non-lost, >= 1, silhouette IoU with the GT mask >= 0.8) at the
-    winner. GT masks are used only here (development clips). ``controls``: None or a
-    callable ``clip -> dict`` (e.g. GT depth for tests). Returns the record
-    ``freeze_thresholds`` writes.
-    """
-    from ..metrics.occlusion import occlusion_summary
-    from ..runner.offline import RunConfig
-    from ..runner.runlog import git_info
-
-    def cfg(clip):
-        return RunConfig(experiment="exp8_tune", mask_source="gt", landmark_source=None,
-                         write_videos=False, controls=dict(controls(clip) if controls else {}),
-                         depth_source=None if depth_source in ("gt_depth", "gt_mesh") else depth_source)
-
-    def run(clip, tau):
-        method = PnPMasklessMethod(tau_occ=tau, tau_edge=math.inf, depth_source=depth_source,
-                                   mapping=mapping)
-        return _maskless_pass(clip, method, cfg(clip))
-
-    candidates, runs = [], {}
-    for tau in grid:
-        occ_rows, mov_rows = run(occlude_clip, tau), run(moving_clip, tau)
-        occ = occlusion_summary([r["has_occluded"] for r in occ_rows],
-                                [r["in_error"] for r in occ_rows])
-        static_false, n_static = _mean_false(occ_rows, occluder_free_only=True)
-        moving_false, n_moving = _mean_false(mov_rows)
-        feasible = bool(moving_false <= MAX_FALSE_MOVING and static_false <= MAX_FALSE_STATIC)
-        candidates.append({
-            "tau_occ": float(tau), **occ,
-            "occlude_lost_frames": int(sum(r["lost"] for r in occ_rows)),
-            "occlude_false_frac_free": static_false, "occlude_n_free_frames": n_static,
-            "moving_false_frac": moving_false, "moving_n_frames": n_moving,
-            "moving_lost_frames": int(sum(r["lost"] for r in mov_rows)),
-            "feasible": feasible})
-        runs[float(tau)] = (occ_rows, mov_rows)
-
-    def nan_last(x):
-        return x if np.isfinite(x) else math.inf
-
-    feasible = [c for c in candidates if c["feasible"]]
-    if feasible:
-        best = min(feasible, key=lambda c: (c["max_run"], nan_last(c["moving_false_frac"]),
-                                            c["tau_occ"]))
-    else:
-        best = min(candidates, key=lambda c: (nan_last(c["moving_false_frac"]), c["tau_occ"]))
-    occ_rows, mov_rows = runs[best["tau_occ"]]
-    chamfers = _healthy_chamfers(occ_rows) + _healthy_chamfers(mov_rows)
-    if not chamfers:
-        raise ValueError(f"no frame with silhouette IoU >= {EDGE_IOU_MIN} to set tau_edge")
-    return {
-        "tau_occ": best["tau_occ"],
-        "tau_edge": float(np.percentile(chamfers, EDGE_PERCENTILE)),
-        "constraint_unmet": not feasible,
-        "clips": {"occlude": occlude_clip.id, "moving": moving_clip.id},
-        "depth_source": depth_source,
-        "mapping": mapping,
-        "grid": [float(g) for g in grid],
-        "constraints": {"max_false_moving": MAX_FALSE_MOVING,
-                        "max_false_occlude_free": MAX_FALSE_STATIC},
-        "candidates": candidates,
-        "tau_edge_n_frames": {"occlude": len(_healthy_chamfers(occ_rows)),
-                              "moving": len(_healthy_chamfers(mov_rows))},
-        "occlusion_check": ("|gray - [3x3 min, 3x3 max] of gain-field * frame-0 prediction| > "
-                            f"tau_occ, then close and open with a {CLEANUP_PX} px-radius disc"),
-        "selection_rule": (
-            "feasible: moving-clip mean false-occluded fraction <= "
-            f"{MAX_FALSE_MOVING} and occlude-clip mean over occluder-free frames <= "
-            f"{MAX_FALSE_STATIC} (false = occluded & GT-visible over silhouette & GT mask, per "
-            "non-lost frame >= 1); among feasible, min occlusion error max_run on the occlude "
-            "clip, tie-break lowest moving false fraction, then lower tau_occ; if none feasible, "
-            "lowest moving false fraction (constraint_unmet). tau_edge: p"
-            f"{EDGE_PERCENTILE} edge_chamfer_px pooled over both clips' non-lost frames >= 1 "
-            f"with silhouette IoU vs GT >= {EDGE_IOU_MIN}, at the chosen tau_occ"),
-        **git_info(),
-        "date": datetime.datetime.now().isoformat(timespec="seconds"),
-    }
-
-
-def freeze_thresholds(record: dict, path: Path | None = None) -> Path:
-    """Write a ``tune_thresholds`` record to ``data/cache/exp8_thresholds.json``."""
-    from ..runner.runlog import write_json
-    path = Path(path) if path is not None else THRESHOLDS_PATH
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_json(path, record)
-    return path

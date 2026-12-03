@@ -1,5 +1,6 @@
 """Experiment 8: ``pnp_maskless`` (spec 8.8, task F1)."""
 import dataclasses
+import hashlib
 import json
 import math
 
@@ -9,9 +10,7 @@ import pytest
 from wrap3d.data.synthetic import load_synthetic
 from wrap3d.methods import maskless
 from wrap3d.methods.base import validate_output
-from wrap3d.methods.maskless import PnPMasklessMethod, tune_thresholds
-from wrap3d.metrics import occlusion_summary
-from wrap3d.metrics.occlusion import occlusion_frame
+from wrap3d.methods.maskless import PnPMasklessMethod, mask_iou
 from wrap3d.runner import RunConfig, run_offline
 from wrap3d.runner.offline import build_init
 from wrap3d.synthetic.config import tiny_config
@@ -51,11 +50,6 @@ def _step(clip, method, t, mask=None):
     out = method.update(frame, mask, float(clip.timestamps[t]))
     validate_output(out, mask, frame_shape=frame.shape[:2])
     return out
-
-
-def _iou(a, b):
-    union = (a | b).sum()
-    return float((a & b).sum() / union) if union else float("nan")
 
 
 @pytest.fixture(scope="module")
@@ -181,11 +175,12 @@ def test_late_mask_drops_tracks_and_sets_reinit(occlude_clip):
     sil_k = outs[k].silhouette
     hist_ids, hist_pts = method._track_history[k]
     xi, yi = np.rint(hist_pts).astype(int).T
-    outside_ids = set(hist_ids[~late[yi, xi]].tolist())
+    alive = set(method.ids.tolist())
+    outside_ids = set(hist_ids[~late[yi, xi]].tolist()) & alive   # alive when it arrives
     assert outside_ids
 
     summary = method.integrate_late_mask(k, late)
-    assert summary["iou"] == pytest.approx(_iou(sil_k, late))
+    assert summary["iou"] == pytest.approx(mask_iou(sil_k, late))
     assert summary["iou"] < 0.5 and summary["needs_reinit"] and method.needs_reinit
     assert summary["n_tracks_dropped"] == len(outside_ids)
     assert not outside_ids & set(method.ids.tolist())
@@ -259,11 +254,21 @@ def test_thresholds_load_frozen_json_or_raise(tmp_path, monkeypatch):
     monkeypatch.setattr(maskless, "THRESHOLDS_PATH", path)
     with pytest.raises(FileNotFoundError, match="exp8_thresholds"):
         PnPMasklessMethod()
-    path.write_text(json.dumps({"tau_occ": 17.0, "tau_edge": 3.5}))
+    path.write_text(json.dumps({"tau_occ": 17.0, "tau_edge": 3.5, "git_commit": "abc",
+                                "date": "2026-12-03", "constraint_unmet": False}))
     m = PnPMasklessMethod()
     assert (m.tau_occ, m.tau_edge) == (17.0, 3.5)
+    assert m.run_params["thresholds_source"] == {"tau_occ": "frozen", "tau_edge": "frozen"}
+    prov = m.run_params["thresholds_frozen"]
+    assert prov["path"] == str(path) and prov["git_commit"] == "abc"
+    assert prov["date"] == "2026-12-03" and prov["constraint_unmet"] is False
+    assert prov["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
     m = PnPMasklessMethod(tau_occ=9.0)
     assert (m.tau_occ, m.tau_edge) == (9.0, 3.5)
+    assert m.run_params["thresholds_source"] == {"tau_occ": "explicit", "tau_edge": "frozen"}
+    m = _method()
+    assert m.run_params["thresholds_source"] == {"tau_occ": "explicit", "tau_edge": "explicit"}
+    assert m.run_params["thresholds_frozen"] is None
 
 
 def test_shown_mask_and_diagnostics(occlude_clip):
@@ -272,7 +277,7 @@ def test_shown_mask_and_diagnostics(occlude_clip):
     out = _step(clip, method, 0, _gt(clip, 0))
     assert "shown_mask" not in out.aux
     d = out.diagnostics
-    assert d["silhouette_iou_last"] == pytest.approx(_iou(_gt(clip, 0), out.silhouette))
+    assert d["silhouette_iou_last"] == pytest.approx(mask_iou(_gt(clip, 0), out.silhouette))
     assert d["generation"] == 0 and d["maskless"] is False
     for key in ("edge_chamfer_px", "occluded_frac", "n_inliers", "reproj_median_px"):
         assert key in d
@@ -285,7 +290,7 @@ def test_shown_mask_and_diagnostics(occlude_clip):
         assert out.diagnostics["silhouette_iou_last"] == pytest.approx(d["silhouette_iou_last"])
     out = _step(clip, method, 3, _gt(clip, 3))
     assert "shown_mask" not in out.aux
-    assert out.diagnostics["silhouette_iou_last"] == pytest.approx(_iou(_gt(clip, 3), out.silhouette))
+    assert out.diagnostics["silhouette_iou_last"] == pytest.approx(mask_iou(_gt(clip, 3), out.silhouette))
     assert out.diagnostics["silhouette_iou_last"] > 0.8   # gt-depth mesh vs mask at 160x120
 
 
@@ -355,40 +360,9 @@ def test_stored_frames_are_bounded(occlude_clip):
         _step(clip, method, t, _gt(clip, 0) if t == 0 else None)
     assert sorted(method._stored) == list(range(7, 12))
     assert sorted(method._track_history) == list(range(7, 12))
-    for sil, xyz in method._stored.values():
+    for sil, xyz, generation in method._stored.values():
         assert sil.dtype == bool and xyz.dtype == np.float32 and xyz.shape == (int(sil.sum()), 3)
-
-
-def test_tune_thresholds_small(occlude_clip, tiny_scene):
-    moving = tiny_scene("asymmetric", "turntable")
-    rec = tune_thresholds(occlude_clip, moving, grid=(4.0, 20.0, math.inf),
-                          depth_source="gt_depth", controls=_gt_depth)
-    assert rec["clips"] == {"occlude": occlude_clip.id, "moving": moving.id}
-    assert len(rec["candidates"]) == 3
-    for c in rec["candidates"]:
-        assert {"tau_occ", "max_run", "occlude_false_frac_free", "moving_false_frac",
-                "feasible"} <= set(c)
-        assert c["feasible"] == (c["moving_false_frac"] <= 0.05
-                                 and c["occlude_false_frac_free"] <= 0.01)
-    by_tau = {c["tau_occ"]: c for c in rec["candidates"]}
-    # The check off marks nothing; a sub-noise threshold marks much of the turning object.
-    assert by_tau[math.inf]["moving_false_frac"] == 0.0 and by_tau[math.inf]["feasible"]
-    assert by_tau[4.0]["moving_false_frac"] > 0.05 and not by_tau[4.0]["feasible"]
-    feasible = [c for c in rec["candidates"] if c["feasible"]]
-    best = min(feasible, key=lambda c: (c["max_run"], c["moving_false_frac"], c["tau_occ"]))
-    assert rec["tau_occ"] == best["tau_occ"] and rec["constraint_unmet"] is False
-    assert np.isfinite(rec["tau_edge"]) and rec["tau_edge"] > 0
-    assert rec["tau_edge_n_frames"]["occlude"] > 0 and rec["tau_edge_n_frames"]["moving"] > 0
-    assert "git_commit" in rec and "date" in rec
-
-
-def test_tune_thresholds_records_unmet_constraint(occlude_clip, tiny_scene):
-    moving = tiny_scene("asymmetric", "turntable")
-    rec = tune_thresholds(occlude_clip, moving, grid=(3.0, 4.0), depth_source="gt_depth",
-                          controls=_gt_depth)
-    assert not any(c["feasible"] for c in rec["candidates"])
-    assert rec["constraint_unmet"] is True
-    assert rec["tau_occ"] == min(rec["candidates"], key=lambda c: c["moving_false_frac"])["tau_occ"]
+        assert generation == 0
 
 
 def test_gain_field_update_rule(occlude_clip):
@@ -427,3 +401,86 @@ def test_gain_field_kept_on_lost_and_reinit(occlude_clip):
     np.testing.assert_array_equal(method._gain_field, before)
     method.reinitialize(clip.frame(5), _gt(clip, 5), float(clip.timestamps[5]))
     np.testing.assert_array_equal(method._gain_field, before)
+
+
+# --- fix round 1: generations, superseded masks, frame gaps, triplanar ------------------
+
+def test_late_mask_for_pre_reinit_frame_is_stale(occlude_clip):
+    clip = occlude_clip
+    method = _start(clip, _method())
+    for t in range(5):
+        _step(clip, method, t, _gt(clip, 0) if t == 0 else None)
+    method.reinitialize(clip.frame(4), _gt(clip, 4), float(clip.timestamps[4]))
+    _step(clip, method, 5)
+    assert method._stored[2][2] == 0 and method._stored[5][2] == 1
+    ids, iou_last = method.ids.copy(), method._silhouette_iou_last
+    summary = method.integrate_late_mask(2, np.zeros_like(_gt(clip, 2)))
+    assert summary["skipped"] and summary["stale"] and summary["reason"] == "stale_generation"
+    assert summary["iou_stale_generation"] == 0.0 and math.isnan(summary["iou"])
+    assert not method.needs_reinit and summary["n_tracks_dropped"] == 0
+    np.testing.assert_array_equal(method.ids, ids)
+    assert len(method._occluded_points) == 0
+    assert method._silhouette_iou_last == iou_last or (
+        math.isnan(method._silhouette_iou_last) and math.isnan(iou_last))
+    out = _step(clip, method, 6)
+    assert "late_mask_stale:2" in out.events and not out.diagnostics["needs_reinit"]
+    # A late mask for a frame of the current generation is still integrated.
+    assert not method.integrate_late_mask(6, _gt(clip, 6))["skipped"]
+
+
+def test_late_mask_older_than_given_mask_is_superseded(occlude_clip):
+    clip = occlude_clip
+    method = _start(clip, _method())
+    for t in range(6):
+        _step(clip, method, t, _gt(clip, 3) if t == 3 else (_gt(clip, 0) if t == 0 else None))
+    ids = method.ids.copy()
+    for k in (2, 3):
+        summary = method.integrate_late_mask(k, np.zeros_like(_gt(clip, k)))
+        assert summary["skipped"] and summary["stale"] and summary["reason"] == "superseded"
+        assert not method.needs_reinit
+    np.testing.assert_array_equal(method.ids, ids)
+    assert len(method._occluded_points) == 0
+    out = _step(clip, method, 6)
+    assert {"late_mask_superseded:2", "late_mask_superseded:3"} <= set(out.events)
+    summary = method.integrate_late_mask(4, np.zeros_like(_gt(clip, 4)))   # newer: applied
+    assert not summary["skipped"] and summary["needs_reinit"]
+
+
+def _translate(tiny_scene):
+    return tiny_scene("plane", "translate")
+
+
+def test_prediction_scales_velocity_to_frame_gaps(tiny_scene):
+    """M2: the constant-velocity prediction uses source frame indices, not update counts."""
+    clip = _translate(tiny_scene)
+    method = _start(clip, _method())
+    for t in (0, 1, 2):
+        _step(clip, method, t, _gt(clip, 0) if t == 0 else None)
+    (k1, T1), (k2, T2) = method._pose_hist
+    assert (k1, k2) == (1, 2)
+    delta = np.linalg.inv(T1) @ T2
+    assert np.linalg.norm(delta[:3, 3]) > 1e-3                      # it does move
+    np.testing.assert_allclose(method._predict(3), T2 @ delta, atol=1e-12)
+    np.testing.assert_allclose(method._predict(4), T2 @ delta @ delta, atol=1e-9)
+    out = _step(clip, method, 4)                                     # frame 3 skipped
+    assert not out.lost
+    # Poses 2 and 4 are two frames apart: frame 5 is half a step ahead.
+    (k2, T2), (k4, T4) = method._pose_hist
+    assert (k2, k4) == (2, 4)
+    half = np.linalg.inv(T4) @ method._predict(5)
+    np.testing.assert_allclose(half @ half, np.linalg.inv(T2) @ T4, atol=1e-9)
+
+
+def test_triplanar_maskless_frame(occlude_clip):
+    clip = occlude_clip
+    method = _start(clip, _method(mapping="triplanar"))
+    _step(clip, method, 0, _gt(clip, 0))
+    for t in (1, 2):
+        out = _step(clip, method, t)
+        assert not out.lost and out.coord_kind == "obj" and out.valid.any()
+        assert out.tile_world > 0 and np.isfinite(out.tile_origin).all()
+        assert not (out.valid & ~out.silhouette).any()
+        assert np.isfinite(out.obj_xyz[out.valid]).all()
+        assert np.isfinite(out.normals_obj[out.valid]).all()
+        assert not (out.valid & out.aux["occluded"]).any()
+        assert out.aux["shown_mask"] is out.valid

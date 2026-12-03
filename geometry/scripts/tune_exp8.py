@@ -18,8 +18,9 @@ import json
 from pathlib import Path
 
 from wrap3d.data.synthetic import load_synthetic
-from wrap3d.methods.maskless import (DEV_CLIP, MOVING_DEV_CLIP, THRESHOLDS_PATH, freeze_thresholds,
-                                    tune_thresholds)
+from wrap3d.methods.maskless import THRESHOLDS_PATH
+from wrap3d.runner.exp8_tuning import (DEV_CLIP, MOVING_DEV_CLIP, freeze_thresholds,
+                                       tune_thresholds)
 from wrap3d.runner.runlog import jsonable
 
 SYNTHETIC = Path(__file__).resolve().parents[1] / "data" / "synthetic"
