@@ -1,0 +1,66 @@
+{
+  "median_px": 2.1261323437511175,
+  "p95_px": 24.859210585132733,
+  "n_points": 55,
+  "n_obs": 877,
+  "n_dropped": 1512,
+  "per_clip": {
+    "davis/car-roundabout": {
+      "n_points": 9,
+      "n_obs": 165,
+      "n_dropped": 251,
+      "median_px": 4.154092379206699
+    },
+    "davis/car-shadow": {
+      "n_points": 10,
+      "n_obs": 315,
+      "n_dropped": 0,
+      "median_px": 1.3369987808448895
+    },
+    "davis/bmx-trees#1": {
+      "n_points": 3,
+      "n_obs": 0,
+      "n_dropped": 138,
+      "median_px": null
+    },
+    "davis/bmx-trees#2": {
+      "n_points": 14,
+      "n_obs": 0,
+      "n_dropped": 747,
+      "median_px": null
+    },
+    "davis/dance-twirl": {
+      "n_points": 9,
+      "n_obs": 60,
+      "n_dropped": 376,
+      "median_px": 6.788798754151003
+    },
+    "davis/lab-coat": {
+      "n_points": 10,
+      "n_obs": 337,
+      "n_dropped": 0,
+      "median_px": 2.935253485357523
+    }
+  },
+  "protocol": "TAP-Vid query-first: on-target TAP-Vid tracks queried at their first visible frame, error on later visible frames, original pixels",
+  "window": 60,
+  "overlap": 8,
+  "longest_clip_frames": 90,
+  "model": "cotracker3_offline@82e02e8029753ad4ef13cf06be7f4fc5facdda4d",
+  "device": "mps:0",
+  "single_call": {
+    "median_px": 3.404385922110955,
+    "p95_px": 21.590991493868504,
+    "n_obs": 2389,
+    "n_dropped": 0,
+    "window": null
+  },
+  "anchored_window_20": {
+    "median_px": 2.216330956248484,
+    "p95_px": 8.465337298319705,
+    "n_obs": 1025,
+    "n_dropped": 1364,
+    "window": 20
+  },
+  "coverage": "DAVIS clips have at most 90 frames, so no validation covers an anchor gap longer than 89 frames (the mug's reach 1046)"
+}

@@ -1,0 +1,5 @@
+/data/
+/runs/
+runs/**/*.mp4
+__pycache__/
+*.egg-info/
