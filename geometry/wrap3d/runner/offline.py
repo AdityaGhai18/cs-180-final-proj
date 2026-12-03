@@ -350,6 +350,7 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
         "clip_id": clip.id,
         "n_frames": clip.n_frames,
         "method": method.name,
+        "method_params": getattr(method, "run_params", None),  # e.g. a BA solver budget
         "needs_K": method.needs_K,
         "config": cfg.to_log(),
         **git_info(),

@@ -502,7 +502,10 @@ def test_run_offline_smoke_integrates_bundle_at_launch_plus_delay(tiny_long_cyli
                                                  depth_source="gt_depth")
     run_dir = run_offline(clip, method, _cfg(clip, TINY_NOMINAL), out_root=tmp_path)
 
-    assert json.loads((run_dir / "run.json").read_text())["status"] == "complete"
+    run = json.loads((run_dir / "run.json").read_text())
+    assert run["status"] == "complete"
+    assert run["method_params"]["budget"] == "wall_clock"
+    assert run["method_params"]["time_cap_ms"] == 200 and run["method_params"]["nfev_budget"] is None
     rows = [json.loads(line) for line in (run_dir / "per_frame.jsonl").read_text().splitlines()]
     events = [event for row in rows for event in row["events"]]
     assert not [e for e in events if e.startswith("async_error")]
@@ -659,3 +662,67 @@ def test_joint_reduces_last_frame_drift_long_turntable_catalog():
     t_joint, err_joint = _last_frame_rotation_error(clip, joint)
     assert t_none == t_joint == clip.n_frames - 1
     assert err_joint < err_none, (err_joint, err_none)
+
+
+# --- deterministic deferred budget (ruling Q27) ----------------------------------------
+
+@pytest.mark.parametrize("bad", [0, 1, 2.5, True, "fast", -3])
+def test_nfev_budget_validation(bad):
+    with pytest.raises(ValueError, match="nfev_budget"):
+        BATracker("joint", nfev_budget=bad)
+
+
+def test_nfev_budget_keeps_name_and_is_logged():
+    tracker = BATracker("joint", W=3, time_cap_ms=20, nfev_budget=37,
+                        budget_provenance={"nfev_source_run_id": "rt-1", "nfev_kind": "derived"})
+    assert tracker.name == BATracker("joint", W=3, time_cap_ms=20).name
+    assert tracker.run_params == {
+        "condition": "joint", "W": 3, "every": 1, "time_cap_ms": 20.0, "w_d": 0.0,
+        "max_nfev": 50, "budget": "nfev", "nfev_budget": 37,
+        "nfev_source_run_id": "rt-1", "nfev_kind": "derived"}
+    assert BATracker("joint", nfev_budget="spec_default").run_params["nfev_budget"] == "spec_default"
+
+
+def _ba_rows(outs):
+    return [(t, out.diagnostics["ba"]) for t, out in enumerate(outs) if "ba" in out.diagnostics]
+
+
+@pytest.mark.parametrize("budget", [12, "spec_default"])
+def test_nfev_budget_deferred_runs_repeat(tiny_long_cylinder, budget):
+    """With a budget, a 1 us wall-clock cap is ignored and two runs agree."""
+    clip = tiny_long_cylinder
+    cls = _gt_depth_tracker(BATracker, clip)
+    runs = [_drive(clip, cls("joint", W=3, time_cap_ms=0.001, nfev_budget=budget,
+                             depth_source="gt_depth")) for _ in range(2)]
+
+    first, second = (_ba_rows(outs) for outs in runs)
+    solved = [diag for _, diag in first]
+    assert solved, first
+    assert all(diag["stopped_by"] != "time_cap" for _, diag in first + second)
+    if budget == 12:
+        assert all(diag["nfev"] <= 12 for diag in solved)
+        assert any(diag["stopped_by"] == "nfev_budget" for diag in solved)
+    assert [t for t, _ in first] == [t for t, _ in second]
+    for (_, a), (_, b) in zip(first, second):
+        assert a.keys() == b.keys()
+        assert (a.get("nfev"), a.get("stopped_by"), a.get("reason")) == \
+            (b.get("nfev"), b.get("stopped_by"), b.get("reason"))
+        for key in ("cost_before", "cost_after", "heldout_before_px", "heldout_after_px"):
+            if key in a:
+                np.testing.assert_allclose(a[key], b[key], rtol=0, atol=1e-9)
+    for a, b in zip(*runs):
+        assert a.events == b.events
+        np.testing.assert_allclose(a.pose, b.pose, rtol=0, atol=1e-12)
+
+
+def test_realtime_job_rows_carry_bundle_nfev():
+    from wrap3d.runner.realtime import _result_row
+
+    tracker = _window_tracker("joint")
+    ba = BAResult({1: np.eye(4)}, {}, 2.0, 0.5, 23, 51.0, "time_cap", tracker._K)
+    row = _result_row(_job_result(tracker, BundleUpdate(1, np.eye(4), ba, {}, 1.0, 1.0)))
+
+    assert row["result"] == {"source_frame": 1, "nfev": 23, "stopped_by": "time_cap",
+                             "solver_ms": 51.0}
+    plain = _result_row(JobResult(Job("depth_keyframe", 3, 0.1, None, 0, lambda: 1), 1, 2.0, 4))
+    assert "result" not in plain

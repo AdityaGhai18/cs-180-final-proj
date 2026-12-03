@@ -28,10 +28,14 @@ def _agreed(per_repeat: list[dict], key: str) -> str:
 
 def _result_row(result: JobResult) -> dict:
     job = result.job
-    return {"kind": job.kind, "src_frame": job.src_frame,
-            "src_timestamp": job.src_timestamp, "src_pose": job.src_pose,
-            "generation": job.generation, "released_frame": result.released_frame,
-            "ms": result.ms, "error": result.error}
+    row = {"kind": job.kind, "src_frame": job.src_frame,
+           "src_timestamp": job.src_timestamp, "src_pose": job.src_pose,
+           "generation": job.generation, "released_frame": result.released_frame,
+           "ms": result.ms, "error": result.error}
+    summary = getattr(result.value, "log_summary", None)
+    if callable(summary):
+        row["result"] = summary()   # e.g. a bundle solve's nfev and stopped_by
+    return row
 
 
 def _one_repeat(clip: Clip, method: WrapMethod, cfg: RunConfig,
@@ -184,7 +188,8 @@ def run_realtime(clip: Clip, method: WrapMethod, cfg: RunConfig,
     run_dir = make_run_dir(out_root, cfg.experiment, clip.id, method.name)
     h, w = clip.frame(0).shape[:2]
     doc = {
-        "label": LABEL, "clip_id": clip.id, "method": method.name, "repeats": repeats,
+        "label": LABEL, "clip_id": clip.id, "method": method.name,
+        "method_params": getattr(method, "run_params", None), "repeats": repeats,
         "fps_clock": fps, **summary, "memory": peak_memory, "per_repeat": per_repeat,
         "n_frames_processed": per_repeat[0]["n_frames_processed"],
         "resolution": [w, h],

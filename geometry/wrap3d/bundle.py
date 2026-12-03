@@ -128,6 +128,10 @@ class _TimeCapReached(Exception):
     """Private control flow for returning the latest accepted iterate."""
 
 
+class _NfevBudgetReached(Exception):
+    """Private control flow: the deterministic evaluation budget is spent."""
+
+
 def _camera_point(pose: np.ndarray, point: np.ndarray) -> np.ndarray:
     return pose[:3, :3] @ point + pose[:3, 3]
 
@@ -173,12 +177,22 @@ def _huber_cost(residual: np.ndarray, f_scale: float) -> float:
 
 
 def solve(problem: BAProblem, mode: Literal["pose_only", "joint"], max_nfev: int = 50,
-          time_cap_ms: float | None = None, f_scale: float = 2.0) -> BAResult:
+          time_cap_ms: float | None = None, f_scale: float = 2.0,
+          nfev_cap: int | None = None) -> BAResult:
     """Solve a sparse robust reprojection bundle.
 
     Pose variables use axis-angle plus translation. ``pose_only`` leaves every
     object point fixed; ``joint`` optimizes all points except the fixed inverse-
     depth gauge landmark. Depth priors are residuals on the first observed Z.
+
+    ``max_nfev`` is SciPy's own budget. ``time_cap_ms`` (wall clock) and ``nfev_cap``
+    (deterministic) both stop on the residual-evaluation counter reported as
+    ``BAResult.nfev``, which also counts the baseline and finite-difference Jacobian
+    evaluations: the time cap stops at the first evaluation after its deadline, and
+    ``nfev_cap`` stops at the evaluation that brings the counter to ``nfev_cap``. Either
+    returns the last accepted iterate, with ``stopped_by`` ``"time_cap"`` or
+    ``"nfev_budget"``. A median ``nfev`` of time-capped solves is therefore a budget in
+    the same unit.
     """
     if mode not in {"pose_only", "joint"}:
         raise ValueError("mode must be 'pose_only' or 'joint'")
@@ -188,6 +202,9 @@ def solve(problem: BAProblem, mode: Literal["pose_only", "joint"], max_nfev: int
         raise ValueError("f_scale must be finite and positive")
     if time_cap_ms is not None and (not np.isfinite(time_cap_ms) or time_cap_ms <= 0):
         raise ValueError("time_cap_ms must be finite and positive")
+    if nfev_cap is not None and (isinstance(nfev_cap, bool) or int(nfev_cap) != nfev_cap
+                                 or nfev_cap < 2):
+        raise ValueError("nfev_cap must be an integer >= 2 (the baseline evaluation counts)")
 
     # Keep the original point table for held-out scoring. ``prune`` returns the
     # subset that may influence optimization; omitted points remain unchanged in
@@ -300,6 +317,8 @@ def solve(problem: BAProblem, mode: Literal["pose_only", "joint"], max_nfev: int
     def residual(x: np.ndarray, *, enforce_deadline: bool = True) -> np.ndarray:
         nonlocal nfev
         nfev += 1
+        if enforce_deadline and nfev_cap is not None and nfev >= nfev_cap:
+            raise _NfevBudgetReached
         if enforce_deadline and deadline is not None and time.perf_counter() >= deadline:
             raise _TimeCapReached
         poses, points = decode(x)
@@ -364,6 +383,9 @@ def solve(problem: BAProblem, mode: Literal["pose_only", "joint"], max_nfev: int
         except _TimeCapReached:
             x_final = best_x.copy()
             stopped_by = "time_cap"
+        except _NfevBudgetReached:
+            x_final = best_x.copy()
+            stopped_by = "nfev_budget"
         elapsed_ms = (time.perf_counter() - started) * 1000.0
 
     poses_out, points_out = decode(x_final)

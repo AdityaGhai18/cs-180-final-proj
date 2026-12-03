@@ -134,3 +134,29 @@ def test_time_cap_returns_best_iterate_within_budget_tolerance():
     assert result.stopped_by == "time_cap"
     assert result.ms <= 30
     assert result.cost_after <= result.cost_before
+
+
+def test_nfev_cap_stops_deterministically_in_the_reported_unit():
+    problem, _, _, _ = _problem(n_points=300)
+    full = solve(problem, mode="joint", max_nfev=200)
+    assert full.nfev > 40
+
+    runs = [solve(problem, mode="joint", max_nfev=200, nfev_cap=40) for _ in range(2)]
+
+    for result in runs:
+        assert result.stopped_by == "nfev_budget"
+        assert result.nfev == 40
+        assert result.cost_after <= result.cost_before
+    for frame in runs[0].poses:
+        np.testing.assert_array_equal(runs[0].poses[frame], runs[1].poses[frame])
+    assert runs[0].cost_after == runs[1].cost_after
+
+
+def test_nfev_cap_above_need_does_not_bind():
+    problem, _, _, _ = _problem(n_points=60)
+    free = solve(problem, mode="pose_only", max_nfev=40)
+
+    capped = solve(problem, mode="pose_only", max_nfev=40, nfev_cap=free.nfev + 1)
+
+    assert capped.stopped_by == free.stopped_by != "nfev_budget"
+    assert capped.nfev == free.nfev

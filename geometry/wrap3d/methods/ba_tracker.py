@@ -44,6 +44,15 @@ class BundleUpdate:
     heldout_before: float
     heldout_after: float
 
+    def log_summary(self) -> dict:
+        """Per-job fields the realtime runner logs (budget calibration reads them)."""
+        return {"source_frame": self.source_frame, "nfev": int(self.result.nfev),
+                "stopped_by": self.result.stopped_by, "solver_ms": float(self.result.ms)}
+
+
+SPEC_DEFAULT_NFEV = "spec_default"
+SPEC_MAX_NFEV = 50
+
 
 @dataclass
 class _BundleCall:
@@ -165,11 +174,21 @@ class BATracker(MemoryMethod):
 
     ``time_cap_ms`` caps only the ``least_squares`` call; the whole job's ms (problem
     scoring and held-out checks included) is the worker's measured job time.
+
+    Budget (ruling Q27). By default each solve stops at ``time_cap_ms`` of wall clock
+    (realtime runs). With ``nfev_budget`` set there is no wall-clock cap, so deferred
+    quality runs repeat: an integer stops each solve after that many residual
+    evaluations (the unit of ``BAResult.nfev``, calibrated from the timing run's
+    time-capped solves), and ``"spec_default"`` leaves only SciPy's ``max_nfev = 50``
+    (the cap never bound in timing). The name is unchanged: the cap is the condition
+    and the budget is how a deferred run carries it out. ``budget_provenance`` (e.g.
+    the source run id and kind) is copied into ``run_params`` for ``run.json``.
     """
 
     def __init__(self, condition: Literal["none", "pose_window", "joint"], W: int = 5,
                  every: int = 1, time_cap_ms: float = 50, w_d: float = 0.0,
-                 **memory_kwargs):
+                 nfev_budget: int | str | None = None,
+                 budget_provenance: dict | None = None, **memory_kwargs):
         if condition not in ("none", "pose_window", "joint"):
             raise ValueError("condition must be 'none', 'pose_window', or 'joint'")
         if isinstance(W, bool) or int(W) != W or W < 1:
@@ -182,6 +201,13 @@ class BATracker(MemoryMethod):
             raise ValueError("w_d must be finite and non-negative")
         if w_d > 0 and condition != "joint":
             raise ValueError("the depth prior w_d > 0 only applies to condition='joint'")
+        if not (nfev_budget is None or nfev_budget == SPEC_DEFAULT_NFEV
+                or (not isinstance(nfev_budget, (bool, str)) and int(nfev_budget) == nfev_budget
+                    and nfev_budget >= 2)):
+            raise ValueError("nfev_budget must be None, 'spec_default' or an integer >= 2")
+        self.nfev_budget = (nfev_budget if nfev_budget is None or isinstance(nfev_budget, str)
+                            else int(nfev_budget))
+        self.budget_provenance = dict(budget_provenance or {})
         self.condition = condition
         self.W, self.every = int(W), int(every)
         self.time_cap_ms, self.w_d = float(time_cap_ms), float(w_d)
@@ -197,6 +223,16 @@ class BATracker(MemoryMethod):
         self._last_timestamp: float | None = None
         self._reference_diagonal = float("nan")
         self._geometry_moved = False
+
+    @property
+    def run_params(self) -> dict:
+        """Condition and solver budget, logged in ``run.json`` as ``method_params``."""
+        return {
+            "condition": self.condition, "W": self.W, "every": self.every,
+            "time_cap_ms": self.time_cap_ms, "w_d": self.w_d, "max_nfev": SPEC_MAX_NFEV,
+            "budget": "wall_clock" if self.nfev_budget is None else "nfev",
+            "nfev_budget": self.nfev_budget, **self.budget_provenance,
+        }
 
     def initialize(self, init) -> None:
         super().initialize(init)
@@ -302,8 +338,9 @@ class BATracker(MemoryMethod):
     def _solve_payload(self, payload: _BundlePayload) -> BundleUpdate:
         """Solve one window and score held-out landmarks before and after.
 
-        ``time_cap_ms`` bounds only the ``least_squares`` call (``result.ms``); the
-        whole job, including held-out scoring, is timed by the worker as job ms.
+        ``time_cap_ms`` (or, when set, ``nfev_budget``) bounds only the
+        ``least_squares`` call (``result.ms``); the whole job, including held-out
+        scoring, is timed by the worker as job ms.
         """
         mode = "pose_only" if self.condition == "pose_window" else "joint"
         before = BAResult(
@@ -313,9 +350,13 @@ class BATracker(MemoryMethod):
             stopped_by="baseline", K=payload.problem.K,
         )
         heldout_before = heldout_reproj(before, payload.heldout_observations)
-        result = solve(payload.problem, mode=mode, max_nfev=50,
-                       time_cap_ms=self.time_cap_ms,
-                       f_scale=2.0)
+        if self.nfev_budget is None:
+            budget = {"time_cap_ms": self.time_cap_ms}
+        else:   # deterministic: no wall clock
+            budget = {"nfev_cap": (None if self.nfev_budget == SPEC_DEFAULT_NFEV
+                                   else self.nfev_budget)}
+        result = solve(payload.problem, mode=mode, max_nfev=SPEC_MAX_NFEV, f_scale=2.0,
+                       **budget)
         heldout_after = heldout_reproj(result, payload.heldout_observations)
         return BundleUpdate(payload.source_frame, payload.source_pose.copy(), result,
                             {key: value.copy() for key, value in payload.initial_points.items()},
@@ -417,6 +458,7 @@ class BATracker(MemoryMethod):
             "source_frame": update.source_frame,
             "heldout_before_px": update.heldout_before,
             "heldout_after_px": update.heldout_after,
+            "nfev": update.result.nfev, "stopped_by": update.result.stopped_by,
             "reason": reason, **extra,
         }
         return False
