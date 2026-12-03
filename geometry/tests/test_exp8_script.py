@@ -106,8 +106,14 @@ def harness(tiny, tmp_path, monkeypatch):
     monkeypatch.setattr(exp8, "_load_models", load_models)
     gates = []
     monkeypatch.setattr(exp8, "_assert_timing_host_idle", lambda: gates.append(1))
+    monkeypatch.setattr(exp8, "_model_sources", lambda: _sources())
     return SimpleNamespace(exp8=exp8, root=tmp_path / "runs", tracker=tracker,
                            detector=detector, loads=loads, gates=gates, clip=tiny)
+
+
+def _sources(sam3_rev="rev-sam3-a", edgetam_rev="rev-edgetam-a"):
+    return {"edgetam": {"id": "yonigozlan/EdgeTAM-hf", "revision": edgetam_rev, "cached": True},
+            "sam3": {"id": "facebook/sam3", "revision": sam3_rev, "cached": True}}
 
 
 def _args(root, mode="all", **kw):
@@ -376,3 +382,161 @@ def test_quality_alone_points_rows_at_their_timing_runs(harness):
     rows = _manifest(h.root)["runs"]
     assert {r["mode"]: r["timing_run_dir"] for r in rows} == timing
     assert all(r["timing_status"] == "not started" for r in rows)   # not re-run here
+
+
+# --- fix round 1 ------------------------------------------------------------------------
+
+def _new_dirs(root, before):
+    return sorted(p for p in (root / "exp8").glob("*/*/*") if p.is_dir() and p not in before)
+
+
+def _dirs(root):
+    return set(p for p in (root / "exp8").glob("*/*/*") if p.is_dir())
+
+
+def _rerun_modes(root, before, kind=None):
+    """Modes with a new run dir; kind 'timing'/'quality' restricts to one run type."""
+    out = set()
+    for d in _new_dirs(root, before):
+        timing = (d / "realtime.json").is_file()
+        if kind is not None and timing != (kind == "timing"):
+            continue
+        doc = json.loads((d / ("realtime.json" if timing else "run.json")).read_text())
+        out.add(doc["mask_policy"]["name"])
+    return sorted(out)
+
+
+def test_changed_prompt_forces_every_mode_to_rerun(harness, monkeypatch):
+    h = harness
+    assert h.exp8.run(_args(h.root)) == 0
+    before = _dirs(h.root)
+    monkeypatch.setattr(h.exp8, "SYNTHETIC_PROMPTS", {"asymmetric": "another toy"})
+    assert h.exp8.run(_args(h.root)) == 0
+    assert _rerun_modes(h.root, before) == sorted(m.name for m in h.exp8.MODES)
+    run = json.loads((Path(_manifest(h.root)["runs"][0]["quality_run_dir"]) / "run.json")
+                     .read_text())
+    assert run["mask_policy"]["models"]["sam3_frame0"]["prompt"] == "another toy"
+
+
+def test_changed_policy_or_method_parameter_forces_a_rerun(harness, monkeypatch):
+    h = harness
+    from wrap3d.runner import mask_policy
+    assert h.exp8.run(_args(h.root)) == 0
+    before = _dirs(h.root)
+    nominals = {r["mode"]: r["nominal_ms"] for r in _manifest(h.root)["runs"]}
+    monkeypatch.setattr(mask_policy, "TRIGGER_IOU", 0.7)        # a trigger parameter
+    assert h.exp8.run(_args(h.root)) == 0
+    assert _rerun_modes(h.root, before, "timing") == ["silhouette_plus_triggered"]
+    # a mode whose nominal is derived from the re-timed triggered run (which modes get a
+    # measured job depends on wall-clock timing) re-runs quality because its nominal moved;
+    # every other mode is reused
+    changed = {r["mode"] for r in _manifest(h.root)["runs"]
+               if r["nominal_ms"] != nominals[r["mode"]]}
+    assert _rerun_modes(h.root, before, "quality") == sorted(
+        {"silhouette_plus_triggered"} | changed)
+    assert "seg_every_frame" not in changed and "silhouette_only" not in changed
+    before = _dirs(h.root)
+    original = h.exp8.Mode.method
+
+    def method(self):                                          # history 30 -> 20
+        if self.method_name == "pnp_maskless":
+            return PnPMasklessMethod(depth_source=h.exp8.DEPTH_SOURCE, mapping="projection",
+                                     history=20)
+        return original(self)
+    monkeypatch.setattr(h.exp8.Mode, "method", method)
+    assert h.exp8.run(_args(h.root)) == 0
+    assert _rerun_modes(h.root, before) == sorted(m.name for m in h.exp8.MODES[1:])
+
+
+def test_model_ids_and_revisions_are_recorded_and_part_of_reuse(harness, monkeypatch):
+    h = harness
+    assert h.exp8.run(_args(h.root)) == 0
+    manifest = _manifest(h.root)
+    assert manifest["models"]["model_ids"] == {"edgetam": "yonigozlan/EdgeTAM-hf",
+                                               "sam3": "facebook/sam3"}
+    assert manifest["models"]["sources"]["sam3"]["revision"] == "rev-sam3-a"
+    row = manifest["runs"][2]
+    for path in (Path(row["timing_run_dir"]) / "realtime.json",
+                 Path(row["quality_run_dir"]) / "run.json"):
+        sources = json.loads(path.read_text())["mask_policy"]["models"]["sources"]
+        assert sources == _sources()
+    before = _dirs(h.root)
+    monkeypatch.setattr(h.exp8, "_model_sources", lambda: _sources(edgetam_rev="rev-b"))
+    assert h.exp8.run(_args(h.root)) == 0
+    assert _rerun_modes(h.root, before) == sorted(m.name for m in h.exp8.MODES)
+
+
+def test_model_sources_read_the_local_cache_without_network(monkeypatch):
+    exp8 = _script()
+    calls = []
+
+    def fake(repo, filename):
+        calls.append((repo, filename))
+        return (f"/hub/models--x/snapshots/abc123/{filename}" if repo == "facebook/sam3"
+                else None)
+    monkeypatch.setattr(exp8, "try_to_load_from_cache", fake)
+    assert exp8._model_sources() == {
+        "edgetam": {"id": "yonigozlan/EdgeTAM-hf", "revision": None, "cached": False},
+        "sam3": {"id": "facebook/sam3", "revision": "abc123", "cached": True}}
+
+
+def test_manifest_git_provenance_separates_tracked_changes(harness):
+    h = harness
+    assert h.exp8.run(_args(h.root, mode="timing")) == 0
+    manifest = _manifest(h.root)
+    assert isinstance(manifest["git_commit"], str)
+    assert isinstance(manifest["git_dirty"], bool)
+    assert isinstance(manifest["git_tracked_dirty"], bool)
+    assert manifest["git_dirty"] or not manifest["git_tracked_dirty"]
+
+
+def test_quality_run_json_records_its_nominal_kind(harness):
+    h = harness
+    assert h.exp8.run(_args(h.root)) == 0
+    for row in _manifest(h.root)["runs"]:
+        run = json.loads((Path(row["quality_run_dir"]) / "run.json").read_text())
+        assert run["exp8_nominal"]["nominal_kind"] == row["nominal_kind"]
+        assert run["exp8_nominal"]["nominal_source_run_ids"] == row["nominal_source_run_id"]
+
+
+def test_a_realtime_run_failing_verification_is_not_reused(harness):
+    h = harness
+    assert h.exp8.run(_args(h.root, mode="timing")) == 0
+    row = next(r for r in _manifest(h.root)["runs"] if r["mode"] == "silhouette_plus_triggered")
+    path = Path(row["timing_run_dir"]) / "realtime.json"
+    doc = json.loads(path.read_text())
+    doc["mask_policy"]["trigger"]["tau_edge"] = None
+    path.write_text(json.dumps(doc))
+    before = _dirs(h.root)
+    assert h.exp8.run(_args(h.root, mode="timing")) == 0
+    assert _rerun_modes(h.root, before) == ["silhouette_plus_triggered"]
+
+
+def test_timing_alone_returns_2_when_the_gate_refuses(harness, monkeypatch):
+    h = harness
+
+    def busy():
+        raise RuntimeError("R19 timing gate: another benchmark/test process is active")
+    monkeypatch.setattr(h.exp8, "_assert_timing_host_idle", busy)
+    assert h.exp8.run(_args(h.root, mode="timing")) == 2
+
+
+def test_fully_reused_manifest_records_prompts_and_a_models_note(harness):
+    h = harness
+    assert h.exp8.run(_args(h.root)) == 0
+    assert h.exp8.run(_args(h.root)) == 0
+    manifest = _manifest(h.root)
+    assert manifest["prompts"] == {h.clip.id: {"prompt": "a toy", "source": "explicit"}}
+    assert manifest["models"]["loaded"] is False
+    assert "reused" in manifest["models"]["note"]
+    assert manifest["models"]["model_ids"]["sam3"] == "facebook/sam3"
+
+
+def test_timing_mode_order_rotates_per_clip_and_is_recorded(harness):
+    exp8 = harness.exp8
+    names = [m.name for m in exp8.MODES]
+    assert [m.name for m in exp8._mode_order(0)] == names
+    assert [m.name for m in exp8._mode_order(2)] == names[2:] + names[:2]
+    assert [m.name for m in exp8._mode_order(6)] == names
+    assert exp8.run(_args(harness.root, mode="timing")) == 0
+    assert _manifest(harness.root)["timing_mode_order"] == {harness.clip.id: names}

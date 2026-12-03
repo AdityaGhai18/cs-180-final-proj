@@ -270,3 +270,106 @@ def test_exp8_report_notes_when_layer1_clips_do_not_overlap(tmp_path):
     _car_shadow_dev(root, runner)
     doc, _ = report.exp8_report(root, layer1_dir=_layer1(tmp_path, video="dog", obj=1))
     assert "none of layer 1's published clips overlap" in doc
+
+
+def _edit_json(path, **updates):
+    from pathlib import Path
+
+    doc = json.loads(Path(path).read_text())
+    doc.update(updates)
+    Path(path).write_text(json.dumps(doc))
+
+
+def test_exp8_fallback_nominal_kind_reads_the_stamp_or_says_inferred(tmp_path):
+    from pathlib import Path
+
+    report, runner = _report_script(), _exp8_runner()
+    root = tmp_path / "runs"
+    rows = _car_shadow_dev(root, runner)
+    layer1 = _layer1(tmp_path)
+    for path in (root / "exp8").glob("manifest_*.json"):
+        path.unlink()                                     # force the fallback path
+    doc, _ = report.exp8_report(root, layer1_dir=layer1)
+    dev = doc.split("## Development split")[1].split("## Segmentation calls")[0]
+    plus_line = next(l for l in dev.splitlines() if "| davis/car-shadow | silhouette_plus_5" in l)
+    assert "inferred" in plus_line and "measured" not in plus_line
+    _edit_json(Path(rows[1]["quality_run_dir"]) / "run.json",
+               exp8_nominal={"nominal_kind": "derived: median of siblings",
+                             "source_run_ids": ["x"]})
+    doc, _ = report.exp8_report(root, layer1_dir=layer1)
+    dev = doc.split("## Development split")[1].split("## Segmentation calls")[0]
+    plus_line = next(l for l in dev.splitlines() if "| davis/car-shadow | silhouette_plus_5" in l)
+    assert "derived: median of siblings" in plus_line
+
+
+def test_exp8_frames_processed_is_the_median_over_repeats(tmp_path):
+    from pathlib import Path
+
+    report, runner = _report_script(), _exp8_runner()
+    root = tmp_path / "runs"
+    rows = _car_shadow_dev(root, runner)
+    layer1 = _layer1(tmp_path)
+    _edit_json(Path(rows[0]["timing_run_dir"]) / "realtime.json", n_frames_processed=3,
+               per_repeat=[{"n_frames_processed": 3}, {"n_frames_processed": 17},
+                           {"n_frames_processed": 21}])
+    doc, _ = report.exp8_report(root, layer1_dir=layer1)
+    section = doc.split("## Layer-1 mode B sanity check")[1]
+    line = next(l for l in section.splitlines() if l.startswith("| davis/car-shadow"))
+    assert "| 2500 | 8 | 17 |" in line        # layer-1 frames shown 8, ours median 17
+
+
+def test_exp8_call_and_occlusion_tables_carry_the_split(tmp_path):
+    report, runner = _report_script(), _exp8_runner()
+    root = tmp_path / "runs"
+    _car_shadow_dev(root, runner)
+    layer1 = _layer1(tmp_path)
+    clip = "synthetic/asymmetric_occlude_return_long_seed1"      # an evaluation clip
+    occ = _exp8_write(root, runner, clip, runner.MODES[1], fps=30.0, jf=0.7,
+                      run_id="20261203-120001-o",
+                      metrics_extra={"occlusion_error": {"max_run": 4, "total_frames": 6,
+                                                         "n_occluded_frames": 10}})
+    _exp8_manifest(root, runner, [occ], started="20261203-120001", split="eval")
+    doc, _ = report.exp8_report(root, layer1_dir=layer1)
+    calls = doc.split("## Segmentation calls")[1].split("## Occlusion")[0]
+    assert any("| davis/car-shadow | dev | silhouette_plus_5 |" in l for l in calls.splitlines())
+    assert any(f"| {clip} | eval | silhouette_only |" in l for l in calls.splitlines())
+    occlusion = doc.split("## Occlusion")[1].split("## Layer-1")[0]
+    assert any(f"| {clip} | eval | silhouette_only | 4 |" in l for l in occlusion.splitlines())
+
+
+def test_exp8_missing_pinned_run_dirs_are_a_visible_warning(tmp_path):
+    import shutil
+    from pathlib import Path
+
+    report, runner = _report_script(), _exp8_runner()
+    root = tmp_path / "runs"
+    rows = _car_shadow_dev(root, runner)
+    layer1 = _layer1(tmp_path)
+    doc, _ = report.exp8_report(root, layer1_dir=layer1)
+    assert "None: every pinned run directory was readable." in doc
+    shutil.rmtree(Path(rows[0]["quality_run_dir"]))
+    (Path(rows[1]["timing_run_dir"]) / "realtime.json").unlink()
+    doc, _ = report.exp8_report(root, layer1_dir=layer1)
+    warnings = doc.split("## Warnings")[1].split("## Evaluation split")[0]
+    assert "2 pinned run(s) missing or unreadable" in warnings
+    assert "seg_every_frame" in warnings and rows[0]["quality_run_dir"] in warnings
+    assert "silhouette_plus_5" in warnings and rows[1]["timing_run_dir"] in warnings
+
+
+def test_exp8_reused_manifest_note_names_models_without_nulls(tmp_path):
+    report, runner = _report_script(), _exp8_runner()
+    root = tmp_path / "runs"
+    _car_shadow_dev(root, runner)
+    layer1 = _layer1(tmp_path)
+    path = next((root / "exp8").glob("manifest_*.json"))
+    _edit_json(path, git_commit="abc123", git_tracked_dirty=False, models={
+        "loaded": False, "sam3_in_live_loop": True,
+        "sources": {"sam3": {"id": "facebook/sam3", "revision": "r1", "cached": True},
+                    "edgetam": {"id": "yonigozlan/EdgeTAM-hf", "revision": "r2",
+                                "cached": True}},
+        "note": "no model loaded in this invocation: every needed run was reused"})
+    doc, _ = report.exp8_report(root, layer1_dir=layer1)
+    note = doc.split("## Development split")[1].split("\n\n")[1]
+    assert "no model was loaded" in note and "null" not in note and "None" not in note
+    assert "`facebook/sam3@r1`" in note and "`yonigozlan/EdgeTAM-hf@r2`" in note
+    assert "`abc123`" in note and "tracked files dirty: False" in note

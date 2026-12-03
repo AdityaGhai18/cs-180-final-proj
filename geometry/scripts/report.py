@@ -840,7 +840,7 @@ EXP8_COLUMNS = [
     "realtime.peak_mps_driver_mb", "quality_run_id", "timing_run_id",
 ]
 EXP8_CALL_COLUMNS = [
-    "clip", "mode", "sam3.sync", "sam3.job", "edgetam.sync", "edgetam.job",
+    "clip", "split", "mode", "sam3.sync", "sam3.job", "edgetam.sync", "edgetam.job",
     "jobs.submitted", "jobs.discarded", "jobs.skipped_pending", "late.integrated",
     "late.discarded", "reinits", "reinit_failures", "reinit_skipped_min_gap",
     "realtime.sam3.sync", "realtime.edgetam.sync", "realtime.edgetam.job",
@@ -940,35 +940,55 @@ def _median_counts(summaries: list[dict]) -> dict:
     return out
 
 
-def _exp8_row(record: dict, runner) -> dict:
-    row = {"clip": record.get("clip"), "mode": record.get("mode"),
+def _exp8_row(record: dict, runner, split: str | None = None) -> dict:
+    row = {"clip": record.get("clip"), "split": split, "mode": record.get("mode"),
            "method": record.get("method"), "label": record.get("label"),
            "nominal_kind": record.get("nominal_kind"),
            "nominal_segmentation_ms": (record.get("nominal_ms") or {}).get("segmentation")}
+    warnings = []
     quality_dir = record.get("quality_run_dir")
     if quality_dir:
-        metrics = _load_json(Path(quality_dir) / "metrics.json") or {}
-        run = _load_json(Path(quality_dir) / "run.json") or {}
+        metrics = _load_json(Path(quality_dir) / "metrics.json")
+        run = _load_json(Path(quality_dir) / "run.json")
+        if metrics is None or run is None:
+            warnings.append(f"quality run `{quality_dir}` is missing or unreadable")
+        metrics, run = metrics or {}, run or {}
         row.update(_flatten_metrics(metrics))
         row["quality_run_id"] = Path(quality_dir).name
         row.update(_counts((run.get("mask_policy") or {}).get("summary")))
         if row.get("nominal_kind") is None:
             nominal = (run.get("config") or {}).get("nominal_ms") or {}
             row["nominal_segmentation_ms"] = nominal.get("segmentation")
-            jobs = str(record.get("mode", "")).startswith("silhouette_plus_")
-            row["nominal_kind"] = ("measured" if nominal.get("segmentation") is not None
-                                   else ("unavailable" if jobs else runner.NO_JOBS_NOMINAL))
+            stamped = (run.get("exp8_nominal") or {}).get("nominal_kind")
+            if stamped:                                 # persisted by run_exp8 (M2)
+                row["nominal_kind"] = stamped
+            elif not str(record.get("mode", "")).startswith("silhouette_plus_"):
+                row["nominal_kind"] = runner.NO_JOBS_NOMINAL
+            else:                                       # never claim "measured" unrecorded
+                row["nominal_kind"] = ("inferred: nominal present, kind not recorded"
+                                       if nominal.get("segmentation") is not None
+                                       else "inferred: no nominal (5-frame delay)")
     timing_dir = record.get("timing_run_dir")
     if timing_dir:
-        doc = _load_json(Path(timing_dir) / "realtime.json") or {}
+        doc = _load_json(Path(timing_dir) / "realtime.json")
+        if doc is None:
+            warnings.append(f"timing run `{timing_dir}` is missing or unreadable")
+        doc = doc or {}
         for key in ("fps", "latency_p50_ms", "latency_p95_ms", "startup_ms",
-                    "budget_ms_per_100", "n_frames_processed", "device", "precision"):
+                    "budget_ms_per_100", "device", "precision"):
             row[f"realtime.{key}"] = doc.get(key)
+        # the top-level n_frames_processed is repeat 0's: take the median like the rest
+        per_repeat = doc.get("per_repeat") or []
+        row["realtime.n_frames_processed"] = (
+            _finite_median([r.get("n_frames_processed") for r in per_repeat])
+            if per_repeat else doc.get("n_frames_processed"))
         memory = doc.get("memory") or {}
         row["realtime.peak_rss_mb"] = memory.get("peak_rss_mb")
         row["realtime.peak_mps_driver_mb"] = memory.get("peak_mps_driver_mb")
         row["timing_run_id"] = Path(timing_dir).name
         row.update(_median_counts((doc.get("mask_policy") or {}).get("per_repeat") or []))
+    if warnings:
+        row["warning"] = "; ".join(warnings)
     return row
 
 
@@ -987,12 +1007,23 @@ def _exp8_split_rows(root: Path, runner, split: str) -> tuple[list[dict], str]:
     selected = _exp8_selected_manifest(root, runner, split)
     if selected is not None:
         path, manifest = selected
-        return ([_exp8_row(r, runner) for r in manifest["runs"]],
+        models = manifest.get("models") or {}
+        ids = ", ".join(f"`{v.get('id')}@{v.get('revision')}`"
+                        for _, v in sorted((models.get("sources") or {}).items())
+                        if isinstance(v, dict)) or "unrecorded"
+        if models.get("loaded") is False:
+            model_text = (f"no model was loaded in that invocation (every run reused); "
+                          f"models {ids}")
+        else:
+            model_text = (f"models {ids}, precision "
+                          f"`{json.dumps(models.get('precision'))}` on "
+                          f"`{models.get('device')}`")
+        return ([_exp8_row(r, runner, split) for r in manifest["runs"]],
                 f"Rows are pinned to `{path.name}` (newest complete, unfiltered `--all` "
-                f"manifest of the {split} split, protocol `{runner.PROTOCOL}`; models "
-                f"`{json.dumps(manifest.get('models', {}).get('precision'))}` on "
-                f"`{manifest.get('models', {}).get('device')}`, SAM 3 in live loop: "
-                f"{manifest.get('models', {}).get('sam3_in_live_loop')}).")
+                f"manifest of the {split} split, protocol `{runner.PROTOCOL}`; {model_text}; "
+                f"SAM 3 in live loop: {models.get('sam3_in_live_loop')}; git "
+                f"`{manifest.get('git_commit')}`, tracked files dirty: "
+                f"{manifest.get('git_tracked_dirty')}).")
     rows = []
     for spec in runner._matrix_specs([], dev=split == "dev"):
         if spec.skip_reason:
@@ -1006,7 +1037,7 @@ def _exp8_split_rows(root: Path, runner, split: str) -> tuple[list[dict], str]:
                                  "realtime.json", repeats=runner.REPEATS)
             record.update(quality_run_dir=str(q) if q else None,
                           timing_run_dir=str(t) if t else None)
-            rows.append(_exp8_row(record, runner))
+            rows.append(_exp8_row(record, runner, split))
     return rows, (f"No complete `--all` manifest of the {split} split with protocol "
                   f"`{runner.PROTOCOL}` yet: rows are the newest runs carrying each "
                   "condition's exact label (smoke runs are labelled differently and never "
@@ -1082,7 +1113,9 @@ def exp8_report(root: Path, layer1_dir: Path = LAYER1_OUTPUTS) -> tuple[str, int
                        + (", ".join(sorted(p.parent.name for p in
                                            Path(layer1_dir).glob("*/summary.json")))
                           or "nothing") + "). " + layer1_note)
-    occlusion_cols = ["clip", "mode", "occlusion_error.max_run", "occlusion_error.total_frames",
+    warnings = [{"clip": r.get("clip"), "split": r.get("split"), "mode": r.get("mode"),
+                 "warning": r["warning"]} for r in evaluation + dev if r.get("warning")]
+    occlusion_cols = ["clip", "split", "mode", "occlusion_error.max_run", "occlusion_error.total_frames",
                       "occlusion_error.n_occluded_frames", "jandf.JF", "lost_frac",
                       "late.integrated", "reinits"]
     sections = [
@@ -1091,10 +1124,13 @@ def exp8_report(root: Path, layer1_dir: Path = LAYER1_OUTPUTS) -> tuple[str, int
         "EdgeTAM every frame (layer 1's mode B); the silhouette modes wrap `pnp_maskless` with "
         "frame-0 SAM 3 and, for `silhouette_plus_N` / `silhouette_plus_triggered`, EdgeTAM "
         "`\"segmentation\"` jobs integrated on arrival. All use projection mapping and cached "
-        "Depth Pro depth. `realtime.*` is the median of three ThreadWorker repeats at 30 fps "
+        "Depth Pro depth. `realtime.*` (frames processed included) is the median of three "
+        "ThreadWorker repeats at 30 fps "
         "with live models (segmentation included in fps, latency and budget); the other "
         "metrics come from the offline DeferredWorker run with live model calls, whose "
-        "segmentation nominal (`nominal_segmentation_ms`) is measured from that realtime run. "
+        "segmentation nominal (`nominal_segmentation_ms`) comes from that realtime run; "
+        "`nominal_kind` says whether it was measured there, derived from sibling modes' "
+        "timing runs, or (fallback path, kind not recorded) inferred. "
         "`jandf.*` scores the shown mask of every frame (given mask on segmentation frames, "
         "the displayed valid region otherwise; never back-filled).",
         "Budget caveat: under ThreadWorker a synchronous EdgeTAM call waiting for a running "
@@ -1103,6 +1139,11 @@ def exp8_report(root: Path, layer1_dir: Path = LAYER1_OUTPUTS) -> tuple[str, int
         markdown_table(summaries, ["manifest", "protocol", "mode", "split", "smoke",
                                    "clips_filter", "n_complete_timing", "n_complete_quality",
                                    "n_errors", "n_skipped", "timing_gate_passed"]),
+        "## Warnings",
+        (f"{len(warnings)} pinned run(s) missing or unreadable: their cells are blank "
+         "because the data is gone, not because the condition was not run."
+         if warnings else "None: every pinned run directory was readable."),
+        markdown_table(warnings, ["clip", "split", "mode", "warning"]) if warnings else "",
         "## Evaluation split",
         eval_note,
         markdown_table(evaluation, EXP8_COLUMNS),

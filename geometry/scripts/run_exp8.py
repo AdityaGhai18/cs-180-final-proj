@@ -37,16 +37,19 @@ directory, so smoke runs never enter the report.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
+import subprocess
 import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import psutil
+from huggingface_hub import try_to_load_from_cache
 
-from wrap3d.data.masks import layer1_models
+from wrap3d.data.masks import LAYER1_MODEL_KEYS, layer1_models
 from wrap3d.depth import ALLOW_DOWNLOAD_ENV
 from wrap3d.methods.maskless import PnPMasklessMethod, load_thresholds
 from wrap3d.methods.pnp import PnPMethod
@@ -57,7 +60,7 @@ from wrap3d.runner.mask_policy import (POLICY_MASK_SOURCE, SEGMENTATION, SegEver
 from wrap3d.runner.matrix import EVAL_MATRIX, ClipSpec, load_spec
 from wrap3d.runner.offline import RunConfig, run_offline
 from wrap3d.runner.realtime import measure_nominal_ms, run_realtime
-from wrap3d.runner.runlog import RUNS_DIR, write_json
+from wrap3d.runner.runlog import REPO_DIR, RUNS_DIR, git_info, jsonable, write_json
 from wrap3d.segmentation import LiveEdgeTam, LiveSam3
 
 EXPERIMENT = "exp8"
@@ -95,17 +98,26 @@ class Mode:
         return PnPMasklessMethod(depth_source=DEPTH_SOURCE, mapping=MAPPING)
 
     def policy(self, models: "LiveModels", prompt: str, *, sam3_in_loop: bool = True):
-        """A new policy for one run, with a fresh EdgeTAM session wrapper."""
+        """A new policy for one run, with a fresh EdgeTAM session wrapper; its
+        ``run_params()["models"]["sources"]`` carries the model ids and local revisions."""
         sam3 = models.sam3(prompt)
         if self.name == "seg_every_frame":
-            return SegEveryFrame(models.edgetam(), sam3)
-        if self.name == "silhouette_only":
-            return SilhouetteOnly(sam3)
-        if self.name == "silhouette_plus_triggered":
-            if sam3_in_loop:
-                return SilhouettePlusTriggered(models.edgetam(), sam3)
-            return SilhouettePlusTriggered(models.edgetam(), None, frame0_sam3=sam3)
-        return SilhouettePlusN(self.n, models.edgetam(), sam3)
+            policy = SegEveryFrame(models.edgetam(), sam3)
+        elif self.name == "silhouette_only":
+            policy = SilhouetteOnly(sam3)
+        elif self.name == "silhouette_plus_triggered":
+            policy = (SilhouettePlusTriggered(models.edgetam(), sam3) if sam3_in_loop else
+                      SilhouettePlusTriggered(models.edgetam(), None, frame0_sam3=sam3))
+        else:
+            policy = SilhouettePlusN(self.n, models.edgetam(), sam3)
+        base, sources = policy.run_params, copy.deepcopy(models.sources)
+
+        def run_params() -> dict:
+            params = base()
+            params["models"]["sources"] = copy.deepcopy(sources)
+            return params
+        policy.run_params = run_params
+        return policy
 
 
 MODES = (
@@ -124,6 +136,7 @@ class LiveModels:
     device: str
     precision: dict
     load: dict = field(default_factory=dict)
+    sources: dict = field(default_factory=dict)     # model ids and local HF revisions
 
     def sam3(self, prompt: str) -> LiveSam3:
         return LiveSam3(prompt=prompt, detector=self.detector, device=self.device)
@@ -133,7 +146,9 @@ class LiveModels:
         return LiveEdgeTam(tracker=self.tracker, device=self.device)
 
     def log(self, sam3_in_loop: bool) -> dict:
-        return {"device": self.device, "precision": dict(self.precision), "load": self.load,
+        return {"loaded": True, "device": self.device, "precision": dict(self.precision),
+                "load": self.load, "sources": copy.deepcopy(self.sources),
+                "model_ids": {k: v.get("id") for k, v in self.sources.items()},
                 "sam3_in_live_loop": sam3_in_loop,
                 "sam3_note": None if sam3_in_loop else
                 "spec 10 fallback: SAM 3 only at frame 0; triggered re-init uses EdgeTAM "
@@ -145,6 +160,18 @@ def _dtype(model_owner) -> str:
         return str(next(model_owner.model.parameters()).dtype).replace("torch.", "")
     except (AttributeError, StopIteration, TypeError):
         return "unreported"
+
+
+def _model_sources() -> dict:
+    """Layer-1 model ids (``LAYER1_MODEL_KEYS``) and the local HF snapshot revision of each
+    one's weights, read from the cache directory (no network)."""
+    out = {}
+    for key, repo in sorted(LAYER1_MODEL_KEYS.items()):
+        path = try_to_load_from_cache(repo, "model.safetensors")
+        cached = isinstance(path, str)
+        out[key] = {"id": repo, "revision": Path(path).parent.name if cached else None,
+                    "cached": cached}
+    return out
 
 
 def _load_models(sam3_in_loop: bool = True) -> LiveModels:
@@ -166,15 +193,56 @@ def _load_models(sam3_in_loop: bool = True) -> LiveModels:
 class _ModelHolder:
     """Loads the models on first use only, so a fully reused sweep loads nothing."""
 
-    def __init__(self, sam3_in_loop: bool):
+    def __init__(self, sam3_in_loop: bool, sources: dict):
         self.sam3_in_loop = sam3_in_loop
+        self.sources = sources
         self.models: LiveModels | None = None
 
     def get(self, manifest: dict) -> LiveModels:
         if self.models is None:
             self.models = _load_models(self.sam3_in_loop)
+            self.models.sources = copy.deepcopy(self.sources)
             manifest["models"] = self.models.log(self.sam3_in_loop)
         return self.models
+
+    def expected(self, mode: Mode, prompt: str) -> dict:
+        """What a run of ``mode`` with ``prompt`` would record, built without loading any
+        model: the comparable policy and method parameters that reuse must match."""
+        stub = LiveModels(detector=_STUB, tracker=_STUB, device="unloaded", precision={},
+                          sources=self.sources)
+        policy = mode.policy(stub, prompt, sam3_in_loop=self.sam3_in_loop)
+        return {"policy": _comparable_policy(policy.run_params()),
+                "method": _comparable_method(getattr(mode.method(), "run_params", None))}
+
+
+_STUB = object()
+
+
+def _normalized(value):
+    return json.loads(json.dumps(jsonable(value)))
+
+
+def _comparable_policy(params: dict | None) -> dict:
+    """Policy parameters minus run outputs (``summary``, ``per_repeat``), devices (checked
+    by the run itself) and ``trigger.tau_edge`` (set at attach; compared via the method)."""
+    p = copy.deepcopy(params or {})
+    for key in ("summary", "per_repeat"):
+        p.pop(key, None)
+    if isinstance(p.get("trigger"), dict):
+        p["trigger"].pop("tau_edge", None)
+    for model in (p.get("models") or {}).values():
+        if isinstance(model, dict):
+            model.pop("device", None)
+    return _normalized(p)
+
+
+def _comparable_method(params: dict | None) -> dict | None:
+    """Method parameters minus the frozen-file provenance (path, hash, date)."""
+    if params is None:
+        return None
+    p = copy.deepcopy(params)
+    p.pop("thresholds_frozen", None)
+    return _normalized(p)
 
 
 # --- thresholds (ruling Q41) ------------------------------------------------------------
@@ -263,19 +331,17 @@ def _run_dirs(root: Path, clip_id: str, mode: Mode) -> Path:
     return Path(root) / EXPERIMENT / clip_id.replace("/", "__") / mode.method_name
 
 
-def _params_match(doc: dict, mode: Mode, thresholds: dict) -> bool:
+def _params_match(doc: dict, mode: Mode, expected: dict) -> bool:
+    """Same policy (name, prompt, models and their revisions, schedule/trigger parameters)
+    and same method parameters (thresholds, history, gate and cleanup sizes)."""
     policy = doc.get("mask_policy") or {}
-    if policy.get("name") != mode.name:
-        return False
-    if mode.method_name == "pnp":
-        return True
-    params = doc.get("method_params") or {}
-    return (params.get("tau_occ") == thresholds.get("tau_occ")
-            and params.get("tau_edge") == thresholds.get("tau_edge"))
+    return (policy.get("name") == mode.name
+            and _comparable_policy(policy) == expected["policy"]
+            and _comparable_method(doc.get("method_params")) == expected["method"])
 
 
 def _latest_realtime_record(root: Path, clip_id: str, mode: Mode, label: str, repeats: int,
-                            thresholds: dict) -> tuple[dict, Path] | None:
+                            expected: dict) -> tuple[dict, Path] | None:
     folder = _run_dirs(root, clip_id, mode)
     for run_dir in sorted((p for p in folder.glob("*") if p.is_dir()),
                           key=lambda p: p.name, reverse=True):
@@ -287,13 +353,17 @@ def _latest_realtime_record(root: Path, clip_id: str, mode: Mode, label: str, re
                 and doc.get("repeats") == repeats and doc.get("worker_kind") == "thread"
                 and doc.get("fps_clock") == FPS
                 and (doc.get("config") or {}).get("label") == label
-                and _params_match(doc, mode, thresholds)):
+                and _params_match(doc, mode, expected)):
+            try:
+                _verify_realtime(doc, mode)       # a run that failed verification is not reused
+            except RuntimeError:
+                continue
             return doc, run_dir
     return None
 
 
 def _latest_quality(root: Path, clip_id: str, mode: Mode, label: str, nominal_ms: dict,
-                    thresholds: dict) -> Path | None:
+                    expected: dict) -> Path | None:
     """Newest complete quality run with exactly this label, policy, thresholds and nominal."""
     folder = _run_dirs(root, clip_id, mode)
     for run_dir in sorted((p for p in folder.glob("*") if p.is_dir()),
@@ -306,7 +376,7 @@ def _latest_quality(root: Path, clip_id: str, mode: Mode, label: str, nominal_ms
                 and run.get("method") == mode.method_name and run.get("clip_id") == clip_id
                 and (run.get("config") or {}).get("label") == label
                 and ((run.get("config") or {}).get("nominal_ms") or {}) == (nominal_ms or {})
-                and _params_match(run, mode, thresholds)):
+                and _params_match(run, mode, expected)):
             return run_dir
     return None
 
@@ -358,8 +428,26 @@ def _save_manifest(path: Path, manifest: dict) -> None:
     write_json(path, manifest)
 
 
+def _git_provenance() -> dict:
+    """``runlog.git_info()`` plus ``git_tracked_dirty``: changes to tracked files only, so a
+    tree that is dirty only through untracked files (notes, results) is distinguishable."""
+    info = git_info()
+    result = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"],
+                            cwd=REPO_DIR, capture_output=True, text=True, check=False)
+    info["git_tracked_dirty"] = (bool(result.stdout.strip()) if result.returncode == 0
+                                 else None)
+    return info
+
+
+def _mode_order(clip_index: int) -> list[Mode]:
+    """Timing order for the ``clip_index``-th clip: ``MODES`` rotated by the index, so no
+    mode always runs first (warm-up) or last (heat) in the serialized batch."""
+    k = clip_index % len(MODES)
+    return list(MODES[k:] + MODES[:k])
+
+
 def _new_manifest(root: Path, specs: list[ClipSpec], args, thresholds: dict,
-                  repeats: int) -> tuple[Path, dict]:
+                  repeats: int, sources: dict) -> tuple[Path, dict]:
     started = time.strftime("%Y%m%d-%H%M%S")
     out = Path(root) / EXPERIMENT
     out.mkdir(parents=True, exist_ok=True)
@@ -383,7 +471,11 @@ def _new_manifest(root: Path, specs: list[ClipSpec], args, thresholds: dict,
         "fps_clock": FPS, "worker_kind": "thread", "mapping": MAPPING,
         "depth_source": DEPTH_SOURCE, "modes": [m.name for m in MODES],
         "thresholds": _thresholds_log(thresholds),
-        "models": {"loaded": False, "sam3_in_live_loop": sam3_in_loop},
+        "models": {"loaded": False, "sam3_in_live_loop": sam3_in_loop,
+                   "sources": copy.deepcopy(sources),
+                   "model_ids": {k: v.get("id") for k, v in sources.items()},
+                   "note": "no model loaded in this invocation: every needed run was reused"},
+        **_git_provenance(), "timing_mode_order": {},
         "synthetic_prompts": dict(SYNTHETIC_PROMPTS), "prompts": {},
         "runs": records, "errors": [], "skipped": [],
         "recording_skips": [{"clip": s.clip_id, "reason": s.skip_reason}
@@ -458,19 +550,45 @@ def _verify_realtime(doc: dict, mode: Mode) -> None:
 
 # --- phases -------------------------------------------------------------------------------
 
+def _clip_plan(specs: list[ClipSpec], manifest: dict, holder: _ModelHolder):
+    """Yield ``(clip, spec, prompt, expected_by_mode)`` for each loadable clip, with its
+    prompt recorded in the manifest (also when every run is reused)."""
+    for clip, spec in _iter_loaded(specs, manifest):
+        try:
+            prompt, source = _prompt(clip)
+            manifest["prompts"][clip.id] = {"prompt": prompt, "source": source}
+        except Exception as exc:
+            for mode in MODES:
+                row = _row(manifest, clip.id, mode)
+                row.update(timing_status="error", quality_status="error",
+                           timing_error=f"{type(exc).__name__}: {exc}",
+                           quality_error=f"{type(exc).__name__}: {exc}")
+            _record_error(manifest, "plan", clip.id, "*", "", exc)
+            continue
+        expected = {}
+        for mode in MODES:       # a failure belongs to its mode and is raised at its turn
+            try:
+                expected[mode.name] = holder.expected(mode, prompt)
+            except Exception as exc:
+                expected[mode.name] = exc
+        yield clip, spec, prompt, expected
+
+
 def _run_timing(root: Path, specs: list[ClipSpec], manifest: dict, manifest_path: Path, *,
                 holder: _ModelHolder, thresholds: dict, repeats: int, skip_done: bool) -> None:
-    by_name = {m.name: m for m in MODES}
     pending = []
-    for row in manifest["runs"]:
-        mode = by_name[row["mode"]]
-        found = (_latest_realtime_record(root, row["clip"], mode, row["label"], repeats,
-                                         thresholds) if skip_done else None)
-        if found is not None:
-            doc, run_path = found
-            row.update(_timing_summary(doc, run_path), timing_reused=True)
-            continue
-        pending.append(row)
+    for clip, _, _, expected in _clip_plan(specs, manifest, holder):
+        for mode in MODES:
+            row = _row(manifest, clip.id, mode)
+            found = (_latest_realtime_record(root, clip.id, mode, row["label"], repeats,
+                                             expected[mode.name])
+                     if skip_done and not isinstance(expected[mode.name], Exception) else None)
+            if found is not None:
+                doc, run_path = found
+                row.update(_timing_summary(doc, run_path), timing_reused=True)
+                continue
+            pending.append(row)
+    _save_manifest(manifest_path, manifest)
     if not pending:
         manifest["timing_gate_passed"] = True
         manifest["timing_gate_note"] = "all required timing artifacts reused"
@@ -496,14 +614,18 @@ def _run_timing(root: Path, specs: list[ClipSpec], manifest: dict, manifest_path
 
     pending_keys = {(row["clip"], row["mode"]) for row in pending}
     loaded_specs = [s for s in specs if any(k[0] == s.clip_id for k in pending_keys)]
-    for clip, spec in _iter_loaded(loaded_specs, manifest):
-        for mode in MODES:
+    # the index counts the whole split (not only pending clips), so resuming keeps the order
+    split_index = {x.clip_id: i for i, x in enumerate(x for x in specs if not x.skip_reason)}
+    for clip, spec, prompt, expected in _clip_plan(loaded_specs, manifest, holder):
+        order = _mode_order(split_index[spec.clip_id])
+        manifest["timing_mode_order"][clip.id] = [m.name for m in order]
+        for mode in order:
             if (clip.id, mode.name) not in pending_keys:
                 continue
             row = _row(manifest, clip.id, mode)
             try:
-                prompt, source = _prompt(clip)
-                manifest["prompts"][clip.id] = {"prompt": prompt, "source": source}
+                if isinstance(expected[mode.name], Exception):
+                    raise expected[mode.name]
                 models = holder.get(manifest)
                 method = mode.method()
                 _check_method(method, thresholds)
@@ -524,7 +646,7 @@ def _run_timing(root: Path, specs: list[ClipSpec], manifest: dict, manifest_path
 
 
 def _clip_nominals(root: Path, manifest: dict, clip_id: str, repeats: int,
-                   thresholds: dict) -> dict[str, tuple[dict, str, str | None, Path | None]]:
+                   expected: dict) -> dict[str, tuple[dict, str, str | None, Path | None]]:
     """Per mode ``(nominal_ms, kind, source_run_id, own timing run dir)``. All jobs modes submit the same
     EdgeTAM ``"segmentation"`` job, so one whose timing run completed none (e.g. a trigger
     that never fired) borrows the median of the clip's measured ones, labelled ``derived``
@@ -532,7 +654,9 @@ def _clip_nominals(root: Path, manifest: dict, clip_id: str, repeats: int,
     out = {}
     for mode in MODES:
         row = _row(manifest, clip_id, mode)
-        timing = _latest_realtime_record(root, clip_id, mode, row["label"], repeats, thresholds)
+        timing = (None if isinstance(expected[mode.name], Exception) else
+                  _latest_realtime_record(root, clip_id, mode, row["label"], repeats,
+                                          expected[mode.name]))
         nominal, kind = _quality_nominal(mode, None if timing is None else timing[0])
         out[mode.name] = (nominal, kind, None if timing is None else timing[1].name,
                           None if timing is None else timing[1])
@@ -551,14 +675,25 @@ def _clip_nominals(root: Path, manifest: dict, clip_id: str, repeats: int,
     return out
 
 
+def _stamp_nominal(run_dir: Path, kind: str, source_run_ids: str | None) -> None:
+    """Record the nominal's provenance in the quality run's own run.json (``exp8_nominal``),
+    so the report can label it without the manifest."""
+    path = run_dir / "run.json"
+    run = json.loads(path.read_text())
+    run["exp8_nominal"] = {"nominal_kind": kind, "nominal_source_run_ids": source_run_ids}
+    write_json(path, run)
+
+
 def _run_quality(root: Path, specs: list[ClipSpec], manifest: dict, manifest_path: Path, *,
                  holder: _ModelHolder, thresholds: dict, repeats: int,
                  skip_done: bool) -> None:
-    for clip, spec in _iter_loaded(specs, manifest):
-        nominals = _clip_nominals(root, manifest, clip.id, repeats, thresholds)
+    for clip, spec, prompt, expected in _clip_plan(specs, manifest, holder):
+        nominals = _clip_nominals(root, manifest, clip.id, repeats, expected)
         for mode in MODES:
             row = _row(manifest, clip.id, mode)
             try:
+                if isinstance(expected[mode.name], Exception):
+                    raise expected[mode.name]
                 nominal_ms, kind, source_run_id, own_timing = nominals[mode.name]
                 row.update(nominal_ms=nominal_ms, nominal_kind=kind,
                            nominal_source_run_id=source_run_id)
@@ -566,17 +701,16 @@ def _run_quality(root: Path, specs: list[ClipSpec], manifest: dict, manifest_pat
                     # --quality alone: point the row at the timing run it was paired with
                     row.update(timing_run_dir=str(own_timing), timing_run_id=own_timing.name)
                 path = (_latest_quality(root, clip.id, mode, row["label"], nominal_ms,
-                                        thresholds) if skip_done else None)
+                                        expected[mode.name]) if skip_done else None)
                 reused = path is not None
                 if path is None:
-                    prompt, source = _prompt(clip)
-                    manifest["prompts"][clip.id] = {"prompt": prompt, "source": source}
                     models = holder.get(manifest)
                     method = mode.method()
                     _check_method(method, thresholds)
                     policy = mode.policy(models, prompt, sam3_in_loop=holder.sam3_in_loop)
                     cfg = _config(spec, row["label"], _intrinsics(spec), nominal_ms)
                     path = run_offline(clip, method, cfg, out_root=root, mask_policy=policy)
+                    _stamp_nominal(path, kind, source_run_id)
                 run = json.loads((path / "run.json").read_text())
                 metrics = json.loads((path / "metrics.json").read_text())
                 row.update(quality_status="complete", quality_run_id=path.name,
@@ -601,11 +735,14 @@ def run(args) -> int:
     _check_thresholds(thresholds)
     repeats = 1 if args.smoke else REPEATS
     specs = _matrix_specs(args.clips, args.dev)
-    manifest_path, manifest = _new_manifest(args.root, specs, args, thresholds, repeats)
-    holder = _ModelHolder(sam3_in_loop=not args.sam3_out_of_loop)
+    sources = _model_sources()
+    manifest_path, manifest = _new_manifest(args.root, specs, args, thresholds, repeats, sources)
+    holder = _ModelHolder(sam3_in_loop=not args.sam3_out_of_loop, sources=sources)
     if args.mode in {"timing", "all"}:
         _run_timing(args.root, specs, manifest, manifest_path, holder=holder,
                     thresholds=thresholds, repeats=repeats, skip_done=args.skip_done)
+    if args.mode == "timing" and manifest.get("timing_gate_passed") is False:
+        return 2
     if args.mode == "all" and manifest.get("timing_gate_passed") is False:
         print("Quality sweep not started because the R19 timing gate did not pass.", flush=True)
         return 2
