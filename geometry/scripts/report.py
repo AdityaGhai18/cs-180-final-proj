@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
+import math
 import statistics
 from pathlib import Path
 
@@ -41,6 +42,17 @@ EXP5_COLUMNS = [
     "budget.ms_per_100_frames", "update_discontinuity.jumps_on_update_frames",
     "update_discontinuity.jumps_other_frames", "realtime.fps",
     "realtime.latency_p95_ms", "realtime.budget_ms_per_100", "run_dir",
+]
+EXP6_COLUMNS = [
+    "clip", "method", "condition", "nominal_kind", "nominal_source", "nfev_budget",
+    "nfev_kind", "nfev_source_run_id", "label", "pose.rot_deg_p95", "pose.trans_frac_median", "slip.median", "slip.p95",
+    "reappearance.reappear_err_median", "reappearance.recovery_frames_median",
+    "heldout_reproj_before_px.median", "heldout_reproj_after_px.median",
+    "ba_solver_ms.median", "ba_updates", "timing_ms.update_p50",
+    "update_discontinuity.jumps_on_update_frames",
+    "update_discontinuity.jumps_other_frames", "lost_frac", "coverage.mean",
+    "realtime.fps", "realtime.latency_p95_ms", "realtime.budget_ms_per_100",
+    "run_id", "run_dir",
 ]
 
 
@@ -631,6 +643,192 @@ def exp5_report(root: Path) -> tuple[str, int]:
     return "\n\n".join(sections) + "\n", len(rows)
 
 
+def _finite_median(values: list) -> float | None:
+    clean = []
+    for value in values:
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(number):
+            clean.append(number)
+    return float(statistics.median(clean)) if clean else None
+
+
+def _exp6_ba_summary(run_dir: Path) -> dict:
+    path = run_dir / "per_frame.jsonl"
+    if not path.is_file():
+        return {"ba_updates": None}
+    diagnostics, updates = [], 0
+    for line in path.read_text().splitlines():
+        try:
+            frame = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        events = frame.get("events") or []
+        updates += sum(str(event).startswith("async_integrated:bundle@") for event in events)
+        ba = (frame.get("diagnostics") or {}).get("ba")
+        if isinstance(ba, dict):
+            diagnostics.append(ba)
+    return {
+        "ba_updates": updates,
+        "heldout_reproj_before_px.median": _finite_median(
+            [d.get("heldout_before_px") for d in diagnostics]),
+        "heldout_reproj_after_px.median": _finite_median(
+            [d.get("heldout_after_px") for d in diagnostics]),
+        "ba_solver_ms.median": _finite_median([d.get("solver_ms") for d in diagnostics]),
+    }
+
+
+def exp6_report(root: Path) -> tuple[str, int]:
+    """Q17 full quality matrix, measured/derived timing provenance and offline references."""
+    import importlib.util
+    import sys
+    from wrap3d.runner.matrix import EVAL_MATRIX
+
+    runner_path = Path(__file__).with_name("run_exp6.py")
+    runner_spec = importlib.util.spec_from_file_location("wrap3d_exp6_report_runner", runner_path)
+    if runner_spec is None or runner_spec.loader is None:
+        raise RuntimeError(f"cannot import Experiment 6 runner at {runner_path}")
+    runner = importlib.util.module_from_spec(runner_spec)
+    sys.modules[runner_spec.name] = runner
+    runner_spec.loader.exec_module(runner)
+    _label, quality_conditions = runner._label, runner.quality_conditions
+
+    specs = EVAL_MATRIX["exp6"]
+    conditions = quality_conditions()
+    expected = []
+    for spec in specs:
+        if spec.skip_reason:
+            continue
+        intrinsics = "dataset" if spec.loader in {"synthetic", "kubric", "ycbv"} else "estimated"
+        for mask in spec.mask_sources:
+            label = _label(mask, spec, intrinsics)
+            expected.extend((spec.clip_id, condition.method_name, label)
+                            for condition in conditions)
+    rows = [row for row in collect_runs("exp6", root, expected=expected)
+            if (row.get("clip"), row.get("method"), row.get("label")) in set(expected)]
+
+    provenance = {}
+    manifests = sorted((Path(root) / "exp6").glob("manifest_*.json"))
+    for path in manifests:
+        try:
+            manifest = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        for record in manifest.get("runs", []):
+            key = (record.get("clip"), record.get("method"), record.get("label", ""))
+            current = provenance.setdefault(key, {})
+            if record.get("timing_status") == "complete":
+                current["timing_status"] = "complete"
+            if record.get("quality_status") == "complete":
+                current.update(nominal_kind=record.get("nominal_kind"),
+                               nominal_source=record.get("nominal_source"),
+                               nfev_budget=record.get("nfev_budget"),
+                               nfev_kind=record.get("nfev_kind"),
+                               nfev_source_run_id=record.get("nfev_source_run_id"),
+                               quality_run_id=record.get("quality_run_id"))
+
+    condition_by_name = {condition.method_name: condition for condition in conditions}
+    enriched = []
+    for original in rows:
+        row = dict(original)
+        key = (row.get("clip"), row.get("method"), row.get("label", ""))
+        condition = condition_by_name.get(row.get("method"))
+        info = provenance.get(key, {})
+        row.update(condition=condition.condition if condition else "unknown",
+                   nominal_kind=info.get("nominal_kind"),
+                   nominal_source=info.get("nominal_source"))
+        # Q27 budget provenance: the displayed run's own run.json first; the manifest
+        # only fills keys the run did not record.
+        params = {}
+        if row.get("run_dir"):
+            try:
+                params = json.loads((Path(row["run_dir"]) / "run.json").read_text()).get(
+                    "method_params") or {}
+            except (OSError, json.JSONDecodeError):
+                params = {}
+        for key in ("nfev_budget", "nfev_kind", "nfev_source_run_id"):
+            row[key] = params[key] if params.get(key) is not None else info.get(key)
+        row.update(_exp6_ba_summary(Path(row["run_dir"])) if row.get("run_dir") else {})
+        row["run_id"] = Path(row["run_dir"]).name if row.get("run_dir") else None
+        enriched.append(row)
+
+    # Only references built from a displayed (current-protocol) `none` run; references
+    # from superseded protocol runs stay on disk but are not reported.
+    shown_run_ids = {row["run_id"] for row in enriched if row.get("run_id")}
+    offline_rows = []
+    for run_path in sorted((Path(root) / "exp6").glob("*/ba_offline_reference/*")):
+        try:
+            run = json.loads((run_path / "run.json").read_text())
+            metrics = json.loads((run_path / "metrics.json").read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if run.get("status") != "complete" or run.get("source_run_id") not in shown_run_ids:
+            continue
+        source = run.get("source_run")
+        source_mask = None
+        try:
+            source_mask = json.loads((Path(source) / "run.json").read_text()).get("mask_source")
+        except (OSError, json.JSONDecodeError, TypeError):
+            pass
+        offline_rows.append({
+            "clip": run.get("clip_id"), "method": "ba_offline_reference",
+            "label": f"offline reference, not live / mask={source_mask or 'unknown'}",
+            "source_run_id": run.get("source_run_id"), "run_id": run_path.name,
+            "heldout_reproj_px": metrics.get("heldout_reproj_px"),
+            "solver_ms": metrics.get("solver_ms"), "n_poses": metrics.get("n_poses"),
+            "n_points": metrics.get("n_points"), "run_dir": str(run_path),
+        })
+
+    recording_skips = [{"clip": spec.clip_id, "status": "not run", "reason": spec.skip_reason}
+                       for spec in specs if spec.skip_reason]
+    summaries = []
+    for path in sorted((Path(root) / "exp6").glob("manifest_*.json"), reverse=True):
+        try:
+            manifest = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        summaries.append({"manifest": path.name, "protocol": manifest.get("protocol"),
+                          "mode": manifest.get("mode"),
+                          "n_complete_timing": manifest.get("n_complete_timing"),
+                          "n_complete_quality": manifest.get("n_complete_quality"),
+                          "n_errors": manifest.get("n_errors"),
+                          "n_skipped": len(manifest.get("skipped", [])),
+                          "n_timing_skips": len(manifest.get("timing_skips", []))})
+
+    sections = [
+        "# Experiment 6 tables",
+        f"The quality matrix has {len(conditions)} configurations per clip and mask input. "
+        "Realtime timing is measured for the seven Q17 conditions; other rows identify the "
+        "measured source whose nominal job durations were borrowed. Quality runs replace the "
+        "wall-clock solver cap with a deterministic evaluation budget (`nfev_budget`, Q27) "
+        "calibrated from the same source; `nfev_kind` says measured, derived or unavailable "
+        "(spec default). Blank cells mean no "
+        "corresponding run metric was recorded. The optical-center rotation is included as a "
+        "degenerate-motion control.",
+        markdown_table(summaries, ["manifest", "protocol", "mode", "n_complete_timing",
+                                   "n_complete_quality", "n_errors", "n_skipped",
+                                   "n_timing_skips"]),
+        "## Online quality and timing",
+        markdown_table(enriched, EXP6_COLUMNS),
+        "## Full-clip offline references",
+        "These post-hoc joint BA rows are separate from live tracking and are labelled as such.",
+        markdown_table(offline_rows, ["clip", "method", "label", "source_run_id", "run_id",
+                                      "heldout_reproj_px", "solver_ms", "n_poses", "n_points",
+                                      "run_dir"]),
+        "## Skipped recording rows",
+        markdown_table(recording_skips, ["clip", "status", "reason"]),
+        "## Timing provenance",
+        "A `measured` nominal comes from that method's three-repeat thread-worker run. "
+        "A `derived` nominal is borrowed from the matching W=5, every=1 timing row at the "
+        "same cap (joint rows use w_d=0). If timing was unavailable, DeferredWorker's default "
+        "five-frame delay was used and the row is marked `unavailable`; it is not presented as "
+        "measured latency evidence.",
+    ]
+    return "\n\n".join(sections) + "\n", len(enriched)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--exp", required=True)
@@ -648,6 +846,8 @@ def main() -> None:
         doc, n_rows = exp4_report(args.root)
     elif args.exp == "exp5":
         doc, n_rows = exp5_report(args.root)
+    elif args.exp == "exp6":
+        doc, n_rows = exp6_report(args.root)
     else:
         rows = collect_runs(args.exp, args.root, expected=expected)
         columns = DEFAULT_COLUMNS if args.columns is None else args.columns
@@ -674,6 +874,8 @@ def main() -> None:
             path = args.out / "exp4_tables.md"
     elif args.exp == "exp5":
         path = args.out / "exp5_tables.md"
+    elif args.exp == "exp6":
+        path = args.out / "exp6_tables.md"
     else:
         path = args.out / f"{args.exp}_tables.md"
     path.write_text(doc)
