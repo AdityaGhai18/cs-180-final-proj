@@ -18,7 +18,7 @@ frame may be ``mask=None``.
    (the 1% depth test against the frame-0 render, ``pnp``'s visibility rule; frame 0
    is the identity pose, ``O = C_0``, so its frame-0 projection is ``project(K, X)``,
    the projection ``uv_ref`` is built from), the predicted gray is the frame-0 gray
-   bilinearly sampled there times the luminance gain. Pixels with no frame-0
+   bilinearly sampled there times the gain field (below). Pixels with no frame-0
    reference cannot be checked and are never marked. Misregistration tolerance
    (ruling Q33): the prediction image's 3x3 minimum and maximum (grey erosion and
    dilation over the pixels that have a reference) bound each pixel's expected gray,
@@ -34,11 +34,17 @@ frame may be ``mask=None``.
    speckled and an opening first erases it. Measured on the dev clip (before Q33):
    open-then-close left the card shown for ~126 consecutive frames at every tau_occ in
    5-10; close-then-open, 5-28.
-   Gain (ruling Q29): the gain applied at frame t is the median ratio of the gray to
-   the frame-0 prediction at frame t-1, over pixels that were valid at t-1
-   (silhouette, not occluded, not persisted-occluded, with a reference, inside the
-   mask when one was given, prediction >= ``MIN_REF_GRAY``). Frame 1 uses 1.0; a
-   lost frame keeps the previous gain.
+   Gain field (ruling Q35, replacing Q29's global gain): a per-surface-point gain
+   stored on the frame-0 image grid, sampled (bilinearly, like the frame-0 gray) at
+   each pixel's frame-0 projection; initially 1. After each non-lost frame t >= 1, the
+   pixels valid at t (silhouette, not occluded, not persisted-occluded, inside the mask
+   when one was given) with frame-0 gray >= ``MIN_REF_GRAY`` write gray_t / frame-0
+   gray to their nearest frame-0 cell (averaged per cell); that update is smoothed by
+   normalised convolution (Gaussian sigma ``GAIN_SIGMA_PX`` = 5 px: blur(r w) /
+   blur(w)), written to the observed cells only, and clipped to ``GAIN_CLIP``
+   [0.2, 5]. Cells never observed keep their value; occluded pixels never write, so an
+   occluder is not absorbed. Frame t uses the field from t-1. Lost frames and
+   ``reinitialize`` keep the field.
 5. ``valid = silhouette ∧ ¬occluded ∧ ¬persisted_occluded`` (plus ``pnp``'s finite
    normal rule, and in projection mode its frame-0 visibility rule).
    ``aux["shown_mask"] = valid`` (ruling Q32): the shown frame's mask for J&F.
@@ -48,7 +54,7 @@ occluded pixels, so features are never seeded on an occluder.
 
 With a mask, ``update`` returns exactly ``pnp``'s output (valid, uv, pose), plus
 ``silhouette``, and records ``silhouette_iou_last = iou(mask, silhouette)``. The
-occlusion map is still computed (for the diagnostics and the gain), never applied.
+occlusion map is still computed (for the diagnostics and the gain field), never applied.
 A given mask also clears persisted occlusion (it is the "next mask").
 
 Late masks (``integrate_late_mask(k, mask_k)``, spec 8.8): the IoU with the stored
@@ -79,7 +85,8 @@ Diagnostics on top of ``pnp``'s: ``maskless``, ``edge_chamfer_px`` (mean distanc
 from the silhouette's boundary pixels to Canny edges of the frame, via a distance
 transform; NaN when lost or with no edges), ``occluded_frac`` ((occluded ∪ persisted)
 ∩ silhouette over silhouette pixels; NaN when lost), ``persisted_occluded_px``,
-``gain`` (applied), ``silhouette_iou_last`` (NaN until a mask is compared),
+``gain_field_median`` / ``gain_field_p5`` / ``gain_field_p95`` (the applied field over the
+silhouette pixels with a frame-0 reference), ``silhouette_iou_last`` (NaN until a mask is compared),
 ``needs_reinit``, ``generation``, ``timings_ms["predict"]`` and
 ``timings_ms["occlusion"]``.
 
@@ -118,6 +125,8 @@ REINIT_IOU = 0.5
 HISTORY = 30
 VOXEL_FRAC = 0.01
 MIN_REF_GRAY = 5.0
+GAIN_SIGMA_PX = 5.0          # Q35: normalised-convolution sigma on the frame-0 grid
+GAIN_CLIP = (0.2, 5.0)       # Q35: gain field range
 BIG = 1e6   # fill for pixels without a reference in the 3x3 min/max
 CANNY_THRESHOLDS = (50, 150)
 DEV_CLIP = "asymmetric_occlude_return_long_seed0"          # static object, card occluder
@@ -200,7 +209,7 @@ class PnPMasklessMethod(PnPMethod):
         v = v[np.isfinite(v).all(1)]
         diag = float(np.linalg.norm(v.max(0) - v.min(0))) if len(v) else 0.0
         self._voxel = VOXEL_FRAC * diag
-        self._gain = 1.0
+        self._gain_field = np.ones(self._gray0.shape, np.float32)   # Q35, frame-0 grid
         self._pose_hist: deque = deque(maxlen=2)
         self._stored: OrderedDict[int, tuple[np.ndarray, np.ndarray]] = OrderedDict()
         self._track_history: OrderedDict[int, tuple[np.ndarray, np.ndarray]] = OrderedDict()
@@ -244,8 +253,6 @@ class PnPMasklessMethod(PnPMethod):
             effective = np.asarray(mask, bool)
             self._clear_persisted()                       # a mask arrived
         predict_ms = (time.perf_counter() - t) * 1e3
-        gain = self._gain
-
         out = super().update(frame, effective, timestamp)
 
         d = out.diagnostics
@@ -255,7 +262,8 @@ class PnPMasklessMethod(PnPMethod):
             self._pose_hist.clear()
             out.silhouette = None
             d.update(edge_chamfer_px=float("nan"), occluded_frac=float("nan"),
-                     persisted_occluded_px=0)
+                     persisted_occluded_px=0, gain_field_median=float("nan"),
+                     gain_field_p5=float("nan"), gain_field_p95=float("nan"))
             sil = np.zeros(gray.shape, bool)
             xyz = np.zeros((0, 3), np.float32)
         else:
@@ -263,8 +271,8 @@ class PnPMasklessMethod(PnPMethod):
             sil = out.silhouette
             xyz = self._fs["obj_xyz"][sil].astype(np.float32)
             fit = self._fs["fit"]
-            if self._n_updates > 0 and fit is not None and len(fit):
-                self._gain = float(np.median(fit))
+            if self._n_updates > 0 and fit is not None and len(fit[0]):
+                self._update_gain_field(*fit)
         if not maskless:
             self._silhouette_iou_last = mask_iou(effective, sil)
 
@@ -275,7 +283,7 @@ class PnPMasklessMethod(PnPMethod):
             while len(store) > self.history:
                 store.popitem(last=False)
 
-        d.update(maskless=maskless, gain=gain, silhouette_iou_last=self._silhouette_iou_last,
+        d.update(maskless=maskless, silhouette_iou_last=self._silhouette_iou_last,
                  needs_reinit=self.needs_reinit, generation=self.generation)
         out.events.extend(self._pending_events)
         self._pending_events = []
@@ -295,16 +303,22 @@ class PnPMasklessMethod(PnPMethod):
         P = r.obj_xyz[sil]
         _, _, vis0 = depth_test(self._K, P, self._depth0, REL_TOL)
         ref = np.full(len(P), np.nan)
+        gain = np.full(len(P), np.nan)
+        uv0 = np.full((len(P), 2), np.nan)
         if vis0.any():
-            ref[vis0] = _bilinear(self._gray0[..., None], project(self._K, P[vis0]))[:, 0]
-        has_ref = np.isfinite(ref)
+            uv0[vis0] = project(self._K, P[vis0])
+            ref[vis0] = _bilinear(self._gray0[..., None], uv0[vis0])[:, 0]
+            gain[vis0] = _bilinear(self._gain_field[..., None], uv0[vis0])[:, 0]
+        has_ref = np.isfinite(ref) & np.isfinite(gain)
         cur = fs["gray"][sil].astype(np.float64)
+        fs["gain_stats"] = (np.percentile(gain[has_ref], [50, 5, 95]) if has_ref.any()
+                            else np.full(3, np.nan))
         # Misregistration tolerance (Q33): the gain-scaled prediction's 3x3 min and max;
         # a pixel's difference is its distance from that range (0 inside it). Pixels with
         # no reference take no part in their neighbours' range.
         pred = np.zeros(sil.shape, np.float32)
         ref_map = np.zeros(sil.shape, bool)
-        pred[sil] = np.where(has_ref, self._gain * ref, 0.0)
+        pred[sil] = np.where(has_ref, gain * ref, 0.0)
         ref_map[sil] = has_ref
         box = np.ones((3, 3), np.uint8)
         lo = cv2.erode(np.where(ref_map, pred, np.float32(BIG)), box)[sil].astype(np.float64)
@@ -321,12 +335,34 @@ class PnPMasklessMethod(PnPMethod):
         if self._occ_tree is not None and len(P):
             dist, _ = self._occ_tree.query(P, distance_upper_bound=self._voxel)
             persisted[sil] = np.isfinite(dist) & (dist <= self._voxel)
-        # gain-fit samples: pixels valid at this frame with a usable reference
+        # gain-field samples (Q35): pixels valid at this frame with frame-0 gray >= 5
         ok = has_ref & ~occ[sil] & ~persisted[sil] & (ref >= MIN_REF_GRAY)
-        fs["ratio"] = (cur[ok] / ref[ok], ok)
+        fs["ratio"] = (uv0[ok], cur[ok] / ref[ok], ok)
         fs["occ"] = (occ, persisted)
         fs["occlusion_ms"] = (time.perf_counter() - t) * 1e3
         return fs["occ"]
+
+    def _update_gain_field(self, uv0: np.ndarray, ratio: np.ndarray) -> None:
+        """Q35: write this frame's ratios into the gain field at their frame-0 positions.
+
+        Nearest cell, averaged per cell; the observed-ratio update is smoothed by
+        normalised convolution (Gaussian sigma ``GAIN_SIGMA_PX``: blur(r w) / blur(w),
+        w = 1 on observed cells), written to observed cells only and clipped to
+        ``GAIN_CLIP``. Cells never observed keep their value.
+        """
+        H, W = self._gain_field.shape
+        xi = np.clip(np.rint(uv0[:, 0]).astype(int), 0, W - 1)
+        yi = np.clip(np.rint(uv0[:, 1]).astype(int), 0, H - 1)
+        flat = yi * W + xi
+        count = np.bincount(flat, minlength=H * W).reshape(H, W).astype(np.float32)
+        total = np.bincount(flat, weights=ratio, minlength=H * W).reshape(H, W).astype(np.float32)
+        observed = count > 0
+        w = observed.astype(np.float32)
+        r = np.where(observed, total / np.maximum(count, 1), 0).astype(np.float32)
+        num = cv2.GaussianBlur(r * w, (0, 0), GAIN_SIGMA_PX)
+        den = cv2.GaussianBlur(w, (0, 0), GAIN_SIGMA_PX)
+        smoothed = num[observed] / np.maximum(den[observed], 1e-12)
+        self._gain_field[observed] = np.clip(smoothed, *GAIN_CLIP)
 
     def _redetect_mask(self, mask: np.ndarray, r: RenderOutput) -> np.ndarray:
         if not self._fs["maskless"]:
@@ -350,10 +386,13 @@ class PnPMasklessMethod(PnPMethod):
             out.uv[drop] = np.nan
             out.obj_xyz[drop] = np.nan
             out.normals_obj[drop] = np.nan
-        ratio, ok = fs["ratio"]
+        uv0, ratio, ok = fs["ratio"]
         if not maskless:
-            ratio = ratio[mask[sil][ok]]
-        fs["fit"] = ratio
+            inside = mask[sil][ok]
+            uv0, ratio = uv0[inside], ratio[inside]
+        fs["fit"] = (uv0, ratio)
+        diag["gain_field_median"], diag["gain_field_p5"], diag["gain_field_p95"] = (
+            float(v) for v in fs["gain_stats"])
         fs["obj_xyz"] = r.obj_xyz
         n_sil = int(sil.sum())
         diag["occluded_frac"] = float(((occ | persisted) & sil).sum() / n_sil) if n_sil else float("nan")
@@ -555,7 +594,7 @@ def tune_thresholds(occlude_clip, moving_clip, *, grid=TAU_OCC_GRID, depth_sourc
         "candidates": candidates,
         "tau_edge_n_frames": {"occlude": len(_healthy_chamfers(occ_rows)),
                               "moving": len(_healthy_chamfers(mov_rows))},
-        "occlusion_check": ("|gray - [3x3 min, 3x3 max] of gain * frame-0 prediction| > "
+        "occlusion_check": ("|gray - [3x3 min, 3x3 max] of gain-field * frame-0 prediction| > "
                             f"tau_occ, then close and open with a {CLEANUP_PX} px-radius disc"),
         "selection_rule": (
             "feasible: moving-clip mean false-occluded fraction <= "

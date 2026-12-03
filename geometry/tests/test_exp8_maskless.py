@@ -17,7 +17,7 @@ from wrap3d.runner.offline import build_init
 from wrap3d.synthetic.config import tiny_config
 from wrap3d.synthetic.generate import generate_scene
 
-TAU_OCC = 70.0     # the frozen tau_occ (rulings Q31/Q33), passed explicitly: the frozen JSON
+TAU_OCC = 100.0    # the frozen tau_occ (rulings Q31/Q33/Q35), passed explicitly: the frozen JSON
                    # lives in data/, which is not committed
 TAU_OCC_CARD = 4.0  # a threshold that catches the card but fails Q33's moving-clip constraint
 TAU_EDGE = 5.0
@@ -111,7 +111,7 @@ def plane_turntable_320(tmp_path_factory):
 
 
 def test_shown_region_covers_turning_object(plane_turntable_320):
-    """At the frozen tau_occ the misregistration-tolerant check (Q33) leaves a turning
+    """At the frozen tau_occ the check (Q33 tolerance, Q35 gain field) leaves a turning
     textured plane shown: measured min valid coverage 0.931 (the silhouette's is 0.934)
     and no false occlusion. Before Q33 (plain difference, tau_occ = 6) it fell to 0.02."""
     _, valid_cov, false = _turntable_coverage(plane_turntable_320)
@@ -137,13 +137,13 @@ def _occlusion_error(clip, method, tmp_path):
 
 def test_occlusion_check_marks_card(occlude_clip_320, tmp_path):
     """The check can catch the card: at TAU_OCC_CARD the occlusion error lasts < 10 frames
-    (measured 5); with the check off the card stays shown for 41."""
+    (measured 8); with the check off the card stays shown for 41."""
     clip = occlude_clip_320
     occ, rows = _occlusion_error(clip, _method(tau_occ=TAU_OCC_CARD), tmp_path / "check")
     assert occ["n_occluded_frames"] > 30
     assert occ["max_run"] < 10, occ
     # The check really runs: partly covered frames are tracked and mark occluded pixels.
-    for t in range(23, 31):
+    for t in range(24, 31):
         assert not rows[t]["lost"], t
         assert rows[t]["diagnostics"]["occluded_frac"] > 0.05, t
     off, _ = _occlusion_error(clip, _method(tau_occ=math.inf), tmp_path / "off")
@@ -151,11 +151,11 @@ def test_occlusion_check_marks_card(occlude_clip_320, tmp_path):
 
 
 @pytest.mark.xfail(strict=True, reason=(
-    "Q33 finding: the frozen tau_occ (70) is the lowest value meeting the moving-clip "
-    "constraint (asymmetric_turntable false-occluded <= 5%: shading under the fixed light "
-    "changes with the turn, 0.20 at tau 40, 0.06 at 60, 0.03 at 70), but it no longer "
-    "separates the card from the texture: here max_run 40 vs 41 with the check off (dev "
-    "clip: 111 frames). Catching the card needs tau_occ <= ~4-6 (max_run 5-10)."))
+    "Exp 8 finding (Q33/Q35 stopping rule): with the per-point gain field, tau_occ >= 40 "
+    "meets the moving-clip constraint (asymmetric_turntable false-occluded 0.029 at 40, 0 "
+    "at 100), but no feasible tau_occ separates the card from the texture on the dev clip "
+    "(card shown 119-127 frames vs 124 with the check off); the frozen 100 gives max_run 41 "
+    "here, as with the check off. Catching the card needs tau_occ <= ~4 (max_run 8)."))
 def test_occlusion_check_marks_card_at_frozen_tau(occlude_clip_320, tmp_path):
     occ, _ = _occlusion_error(occlude_clip_320, _method(), tmp_path / "frozen")
     assert occ["max_run"] < 10, occ
@@ -389,3 +389,41 @@ def test_tune_thresholds_records_unmet_constraint(occlude_clip, tiny_scene):
     assert not any(c["feasible"] for c in rec["candidates"])
     assert rec["constraint_unmet"] is True
     assert rec["tau_occ"] == min(rec["candidates"], key=lambda c: c["moving_false_frac"])["tau_occ"]
+
+
+def test_gain_field_update_rule(occlude_clip):
+    """Q35: observed cells take the normalised-convolution smoothed ratio (a constant ratio
+    stays constant), unobserved cells keep their value, and the field is clipped."""
+    method = _start(occlude_clip, _method())
+    field = method._gain_field
+    assert field.shape == _gt(occlude_clip, 0).shape and (field == 1).all()
+    ys, xs = np.mgrid[40:50, 60:70]
+    uv0 = np.stack([xs.ravel(), ys.ravel()], 1).astype(float)
+    method._update_gain_field(uv0, np.full(len(uv0), 2.0))
+    np.testing.assert_allclose(field[40:50, 60:70], 2.0, rtol=1e-5)
+    assert (field[:40] == 1).all() and (field[:, :60] == 1).all()
+    # Several samples in one cell are averaged; out-of-range ratios are clipped.
+    method._update_gain_field(np.array([[10.2, 10.0], [9.8, 10.1]]), np.array([1.5, 2.5]))
+    assert field[10, 10] == pytest.approx(2.0)
+    method._update_gain_field(np.array([[100.0, 100.0]]), np.array([50.0]))
+    method._update_gain_field(np.array([[110.0, 100.0]]), np.array([0.01]))
+    assert field[100, 100] == pytest.approx(5.0) and field[100, 110] == pytest.approx(0.2)
+
+
+def test_gain_field_kept_on_lost_and_reinit(occlude_clip):
+    clip = occlude_clip
+    method = _start(clip, _method())
+    for t in range(4):
+        out = _step(clip, method, t, _gt(clip, 0) if t == 0 else None)
+    d = out.diagnostics
+    assert "gain" not in d
+    assert d["gain_field_p5"] <= d["gain_field_median"] <= d["gain_field_p95"]
+    assert 0.2 <= d["gain_field_p5"] and d["gain_field_p95"] <= 5.0
+    before = method._gain_field.copy()
+    assert not np.array_equal(before, np.ones_like(before))     # frames 1-3 wrote ratios
+    blank = np.zeros_like(clip.frame(4))
+    out = method.update(blank, None, float(clip.timestamps[4]))
+    assert out.lost and math.isnan(out.diagnostics["gain_field_median"])
+    np.testing.assert_array_equal(method._gain_field, before)
+    method.reinitialize(clip.frame(5), _gt(clip, 5), float(clip.timestamps[5]))
+    np.testing.assert_array_equal(method._gain_field, before)
