@@ -4,6 +4,7 @@ from .bbox import BBoxMethod
 from .flow import FlowMethod
 from .homography import HomographyMethod
 from .icp import IcpMethod
+from .maskless import PnPMasklessMethod
 from .memory import MemoryMethod
 from .mesh2d import Mesh2DMethod
 from .photometric import PnPPhotometricMethod
@@ -13,6 +14,7 @@ from .schedules import (FROZEN_TRIGGER_PARAMETERS, FixedN, Schedule, Triggered,
 
 __all__ = ["BATracker", "BBoxMethod", "FixedN", "FlowMethod", "HomographyMethod", "IcpMethod",
            "InitData", "MemoryMethod", "Mesh2DMethod", "OracleMethod", "PnPMethod",
-           "PnPPhotometricMethod", "FROZEN_TRIGGER_PARAMETERS", "Schedule", "Triggered",
+           "PnPMasklessMethod", "PnPPhotometricMethod", "FROZEN_TRIGGER_PARAMETERS", "Schedule",
+           "Triggered",
            "WrapMethod", "WrapOutput", "offline_full_ba",
            "make_schedule", "match_budget", "reproj_rising", "validate_output"]

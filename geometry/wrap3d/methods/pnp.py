@@ -370,9 +370,10 @@ class PnPMethod:
     def _on_lost(self, frame: np.ndarray, mask: np.ndarray, timestamp: float,
                  diagnostics: dict) -> WrapOutput:
         """Hook for variants to attempt recovery before emitting a lost frame."""
-        out = WrapOutput.invalid(*mask.shape, diagnostics=diagnostics, lost=True)
+        shape = frame.shape[:2]
+        out = WrapOutput.invalid(*shape, diagnostics=diagnostics, lost=True)
         if self.mapping == "triplanar":
-            out.obj_xyz = np.full((*mask.shape, 3), np.nan)
+            out.obj_xyz = np.full((*shape, 3), np.nan)
             out.normals_obj = np.full_like(out.obj_xyz, np.nan)
         return self._with_object_placement(out)
 
@@ -435,7 +436,7 @@ class PnPMethod:
 
         if len(self.ids) < self.redetect_frac * self._n_init:
             t = time.perf_counter()
-            fresh, spacing = self._detect(gray, mask, self.pts)
+            fresh, spacing = self._detect(gray, self._redetect_mask(mask, r), self.pts)
             P = _bilinear(r.obj_xyz, fresh)
             Z = _bilinear(_positive(r.depth)[..., None], fresh)[:, 0]
             ok = np.isfinite(P).all(1) & np.isfinite(Z)
@@ -445,6 +446,10 @@ class PnPMethod:
             timings["track"] += (time.perf_counter() - t) * 1e3
 
         return self._render_output(r, mask, T, diag)
+
+    def _redetect_mask(self, mask: np.ndarray, r: RenderOutput) -> np.ndarray:
+        """Hook for variants: the region step 5 re-detects features in (the mask here)."""
+        return mask
 
     def _render_output(self, r: RenderOutput, mask: np.ndarray, T: np.ndarray,
                        diag: dict) -> WrapOutput:
