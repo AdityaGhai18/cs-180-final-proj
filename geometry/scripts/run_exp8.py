@@ -19,7 +19,9 @@ Per (clip, mode): ``run_realtime`` with a ThreadWorker, three repeats at 30 fps,
 on an idle host (R19) before the timing batch; then the offline DeferredWorker quality run
 with live model calls, its ``"segmentation"`` nominal measured from that realtime run
 (``measure_nominal_ms``). ``seg_every_frame`` and ``silhouette_only`` submit no jobs, so
-their quality runs use no nominal. Completed runs are reused when the label, repeats,
+their quality runs use no nominal; a jobs mode whose timing run completed no job (a
+trigger that never fired) borrows the median of the clip's measured plus_N nominals,
+labelled ``derived``. Completed runs are reused when the label, repeats,
 policy and thresholds match exactly; ``--no-skip-done`` re-runs them.
 
 SAM 3 and EdgeTAM are loaded once per process (local weights only; downloads stay off)
@@ -388,7 +390,10 @@ def _new_manifest(root: Path, specs: list[ClipSpec], args, thresholds: dict,
                             for s in specs if s.skip_reason],
         "timing_gate": "R19 idle host; three-repeat thread worker; serialized per clip",
         "quality_nominal_note": ("seg_every_frame and silhouette_only submit no segmentation "
-                                 "jobs: their DeferredWorker quality runs use no nominal"),
+                                 "jobs: their DeferredWorker quality runs use no nominal. A jobs mode "
+                                 "whose timing run completed no segmentation job borrows the "
+                                 "median measured nominal of the clip's other jobs modes "
+                                 "(derived; same EdgeTAM job)"),
     }
     _save_manifest(path, manifest)
     return path, manifest
@@ -518,18 +523,48 @@ def _run_timing(root: Path, specs: list[ClipSpec], manifest: dict, manifest_path
             _save_manifest(manifest_path, manifest)
 
 
+def _clip_nominals(root: Path, manifest: dict, clip_id: str, repeats: int,
+                   thresholds: dict) -> dict[str, tuple[dict, str, str | None, Path | None]]:
+    """Per mode ``(nominal_ms, kind, source_run_id, own timing run dir)``. All jobs modes submit the same
+    EdgeTAM ``"segmentation"`` job, so one whose timing run completed none (e.g. a trigger
+    that never fired) borrows the median of the clip's measured ones, labelled ``derived``
+    (as Experiment 6 borrows a matching timing row)."""
+    out = {}
+    for mode in MODES:
+        row = _row(manifest, clip_id, mode)
+        timing = _latest_realtime_record(root, clip_id, mode, row["label"], repeats, thresholds)
+        nominal, kind = _quality_nominal(mode, None if timing is None else timing[0])
+        out[mode.name] = (nominal, kind, None if timing is None else timing[1].name,
+                          None if timing is None else timing[1])
+    measured = {name: value[0][SEGMENTATION] for name, value in out.items()
+                if value[1] == "measured"}
+    for mode in MODES:
+        nominal, kind, source, own = out[mode.name]
+        if mode.jobs and kind != "measured" and measured:
+            values = sorted(measured.values())
+            mid = len(values) // 2
+            median = values[mid] if len(values) % 2 else (values[mid - 1] + values[mid]) / 2
+            out[mode.name] = ({SEGMENTATION: float(median)},
+                              f"derived: median of {', '.join(sorted(measured))} timing runs "
+                              f"(same EdgeTAM segmentation job); own run {kind}",
+                              ",".join(out[name][2] for name in sorted(measured)), own)
+    return out
+
+
 def _run_quality(root: Path, specs: list[ClipSpec], manifest: dict, manifest_path: Path, *,
                  holder: _ModelHolder, thresholds: dict, repeats: int,
                  skip_done: bool) -> None:
     for clip, spec in _iter_loaded(specs, manifest):
+        nominals = _clip_nominals(root, manifest, clip.id, repeats, thresholds)
         for mode in MODES:
             row = _row(manifest, clip.id, mode)
             try:
-                timing = _latest_realtime_record(root, clip.id, mode, row["label"], repeats,
-                                                 thresholds)
-                nominal_ms, kind = _quality_nominal(mode, None if timing is None else timing[0])
+                nominal_ms, kind, source_run_id, own_timing = nominals[mode.name]
                 row.update(nominal_ms=nominal_ms, nominal_kind=kind,
-                           nominal_source_run_id=None if timing is None else timing[1].name)
+                           nominal_source_run_id=source_run_id)
+                if own_timing is not None and not row.get("timing_run_dir"):
+                    # --quality alone: point the row at the timing run it was paired with
+                    row.update(timing_run_dir=str(own_timing), timing_run_id=own_timing.name)
                 path = (_latest_quality(root, clip.id, mode, row["label"], nominal_ms,
                                         thresholds) if skip_done else None)
                 reused = path is not None

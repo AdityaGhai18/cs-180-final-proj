@@ -341,3 +341,38 @@ def test_failed_run_is_recorded_and_the_sweep_continues(harness, monkeypatch):
     assert rows["silhouette_plus_10"]["quality_status"] == "error"
     assert rows["silhouette_plus_30"]["quality_status"] == "complete"
     assert {e["phase"] for e in manifest["errors"]} == {"timing", "quality"}
+
+
+def test_jobs_mode_without_a_measured_job_borrows_a_derived_nominal(harness, monkeypatch):
+    """A jobs mode whose timing run completed no segmentation job (e.g. triggered never
+    fired) takes the median of the same clip's measured plus_N nominals, labelled derived."""
+    h = harness
+    original = h.exp8.measure_nominal_ms
+
+    def measure(doc):
+        if (doc.get("mask_policy") or {}).get("name") == "silhouette_plus_triggered":
+            return {}
+        return original(doc)
+    monkeypatch.setattr(h.exp8, "measure_nominal_ms", measure)
+    assert h.exp8.run(_args(h.root)) == 0
+    rows = {r["mode"]: r for r in _manifest(h.root)["runs"]}
+    trig = rows["silhouette_plus_triggered"]
+    measured = [rows[f"silhouette_plus_{n}"]["nominal_ms"].get("segmentation")
+                for n in (5, 10, 30)]
+    measured = sorted(v for v in measured if v is not None)
+    assert measured, "the fake plus_N runs should have measured a nominal"
+    assert trig["nominal_kind"].startswith("derived")
+    assert trig["nominal_ms"]["segmentation"] == pytest.approx(
+        float(np.median(measured)))
+    run = json.loads((Path(trig["quality_run_dir"]) / "run.json").read_text())
+    assert run["config"]["nominal_ms"] == trig["nominal_ms"]
+
+
+def test_quality_alone_points_rows_at_their_timing_runs(harness):
+    h = harness
+    assert h.exp8.run(_args(h.root, mode="timing")) == 0
+    timing = {r["mode"]: r["timing_run_dir"] for r in _manifest(h.root)["runs"]}
+    assert h.exp8.run(_args(h.root, mode="quality")) == 0
+    rows = _manifest(h.root)["runs"]
+    assert {r["mode"]: r["timing_run_dir"] for r in rows} == timing
+    assert all(r["timing_status"] == "not started" for r in rows)   # not re-run here
