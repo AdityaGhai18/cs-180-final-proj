@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -12,8 +12,9 @@ from scipy.spatial import cKDTree
 from ..async_worker import Job, JobResult, stale
 from ..bundle import BAProblem, BAResult, heldout_reproj, solve
 from ..camera import Intrinsics, invert_pose
-from ..keyframes import Keyframe, KeyframeStore
-from ..mesh import Mesh
+from ..keyframes import Keyframe
+from ..mesh import reference_diagonal
+from ..render import RenderOutput
 from .base import WrapOutput
 from .memory import MemoryMethod
 
@@ -44,18 +45,27 @@ class BundleUpdate:
     heldout_after: float
 
 
+@dataclass
+class _BundleCall:
+    """A bundle job's callable; it carries the payload so integration can check it."""
+    payload: _BundlePayload
+    solve: Callable[[_BundlePayload], "BundleUpdate"]
+
+    def __call__(self) -> "BundleUpdate":
+        return self.solve(self.payload)
+
+
 def _pose_dict(poses: dict[int, np.ndarray]) -> dict[int, np.ndarray]:
     return {int(frame): np.asarray(pose, float).copy() for frame, pose in poses.items()}
 
 
-def _heldout_worse(before: float, after: float) -> bool:
-    if np.isnan(before) or np.isnan(after):
-        return False
-    if np.isfinite(before) and np.isinf(after):
-        return True
-    if np.isinf(before):
-        return False
-    return bool(after > 2.0 * before + 1e-12)
+def _heldout_check(before: float, after: float) -> str:
+    """``"passed"``, ``"grew_over_2x"`` or ``"heldout_unavailable"`` (no usable baseline)."""
+    if np.isnan(before) or np.isnan(after) or np.isinf(before):
+        return "heldout_unavailable"
+    if np.isinf(after) or after > 2.0 * before + 1e-12:
+        return "grew_over_2x"
+    return "passed"
 
 
 def _assemble_problem(K: Intrinsics, poses: dict[int, np.ndarray],
@@ -90,9 +100,9 @@ def _assemble_problem(K: Intrinsics, poses: dict[int, np.ndarray],
     # Keep landmarks seen in training rows, including weak tracks that D1 will
     # prune. Their initial coordinates remain available for held-out scoring.
     point_table = {landmark: points[landmark].copy() for landmark in selected_ids}
+    frame0_landmarks = {row[1] for row in observations if row[0] == 0}
     gauge_candidates = sorted(landmark for landmark, count in train_count.items()
-                              if count >= 2 and any(row[0] == 0 and row[1] == landmark
-                                                    for row in observations))
+                              if count >= 2 and landmark in frame0_landmarks)
     gauge_candidates = [landmark for landmark in gauge_candidates
                         if all((selected_poses[frame][:3, :3] @ point_table[landmark]
                                 + selected_poses[frame][:3, 3])[2] > 1e-8
@@ -130,7 +140,32 @@ def _assemble_problem(K: Intrinsics, poses: dict[int, np.ndarray],
 
 
 class BATracker(MemoryMethod):
-    """Memory keyframes with no BA, pose-window BA, or joint pose/shape BA."""
+    """Memory keyframes with no BA, pose-window BA, or joint pose/shape BA (spec §8.6).
+
+    Every ``every``-th keyframe added launches a ``"bundle"`` job over keyframe 0
+    (fixed), the last ``W`` keyframes and the launch frame. The job's ``src_frame`` is
+    the launch frame, so ``DeferredWorker`` releases it ``ceil(nominal_ms · fps / 1000)``
+    frames after launch; the correction and the ``async_integrated:bundle@k`` event use
+    the solved keyframe ``k``.
+
+    On integration the displayed pose becomes ``T_now · T_k,old⁻¹ · T_k,new``.
+
+    - ``pose_window`` (ruling Q24): landmarks stay fixed and PnP is absolute per frame,
+      so the correction applies only on the frame where the result is integrated. The
+      next PnP solve replaces it, so later frames show the plain PnP pose. These rows
+      therefore measure a one-frame discontinuity, not drift reduction; carrying the
+      offset forward would bias an absolute estimate with an old delta.
+    - ``joint``: updated landmark points also feed later PnP solves, and mesh vertices
+      move by interpolated landmark displacements (σ and the 5% clamp use the frame-0
+      reference diagonal). Once any vertex has moved, displayed ``obj_xyz`` and
+      ``normals_obj`` come from each vertex's creation-time ``obj_ref`` (spec §6.8), so
+      the texture stays on its surface point. Until a vertex moves, output takes the
+      plain ray-hit path that ``none`` uses (on an unmoved mesh the two paths agree
+      bit for bit).
+
+    ``time_cap_ms`` caps only the ``least_squares`` call; the whole job's ms (problem
+    scoring and held-out checks included) is the worker's measured job time.
+    """
 
     def __init__(self, condition: Literal["none", "pose_window", "joint"], W: int = 5,
                  every: int = 1, time_cap_ms: float = 50, w_d: float = 0.0,
@@ -145,6 +180,8 @@ class BATracker(MemoryMethod):
             raise ValueError("time_cap_ms must be finite and positive")
         if not np.isfinite(w_d) or w_d < 0:
             raise ValueError("w_d must be finite and non-negative")
+        if w_d > 0 and condition != "joint":
+            raise ValueError("the depth prior w_d > 0 only applies to condition='joint'")
         self.condition = condition
         self.W, self.every = int(W), int(every)
         self.time_cap_ms, self.w_d = float(time_cap_ms), float(w_d)
@@ -158,6 +195,8 @@ class BATracker(MemoryMethod):
         self._bundle_landmarks = 0
         self._bundle_submitted = 0
         self._last_timestamp: float | None = None
+        self._reference_diagonal = float("nan")
+        self._geometry_moved = False
 
     def initialize(self, init) -> None:
         super().initialize(init)
@@ -167,6 +206,53 @@ class BATracker(MemoryMethod):
         self._bundle_landmarks = 0
         self._bundle_submitted = 0
         self._last_timestamp = None
+        self._set_reference_geometry()
+
+    def _set_reference_geometry(self) -> None:
+        """Fix the frame-0 reference diagonal; no vertex has moved yet."""
+        self._reference_diagonal = float(reference_diagonal(self._mesh))
+        self._geometry_moved = False
+
+    def _render_output(self, r: RenderOutput, mask: np.ndarray, T: np.ndarray,
+                       diag: dict) -> WrapOutput:
+        out = super()._render_output(r, mask, T, diag)
+        if self._geometry_moved:
+            self._display_reference_coordinates(r, out, diag)
+        return out
+
+    def _display_reference_coordinates(self, r: RenderOutput, out: WrapOutput,
+                                       diag: dict) -> None:
+        """Replace ray-hit object points and normals with ``obj_ref`` interpolation.
+
+        The hit face and barycentric weights come from the moved mesh; the coordinates
+        come from the vertices' creation-time positions. Pixels whose face has no
+        finite reference keep the ray-hit values and are counted.
+        """
+        obj_ref = self._mesh.attributes.get("obj_ref")
+        valid = np.asarray(out.valid, bool)
+        if out.obj_xyz is None or not valid.any():
+            return
+        if obj_ref is None:
+            diag["obj_ref_fallback_px"] = int(valid.sum())
+            return
+        pixels = np.flatnonzero(valid.reshape(-1))
+        tri = np.asarray(r.tri_id, int).reshape(-1)[pixels]
+        corners = np.asarray(obj_ref, float)[self._mesh.faces[tri]]          # (n, 3, 3)
+        bary = np.asarray(r.bary, float).reshape(-1, 2)[pixels]
+        weights = np.column_stack((1.0 - bary[:, 0] - bary[:, 1], bary))
+        points = np.einsum("nk,nkc->nc", weights, corners)
+        normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+        with np.errstate(invalid="ignore", divide="ignore"):
+            normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+        rendered_normals = np.asarray(out.normals_obj, float).reshape(-1, 3)[pixels]
+        normals[np.sum(normals * rendered_normals, axis=1) < 0] *= -1   # face the ray
+        ok = np.isfinite(points).all(axis=1) & np.isfinite(normals).all(axis=1)
+        obj_xyz = np.array(out.obj_xyz, float, copy=True)
+        normals_obj = np.array(out.normals_obj, float, copy=True)
+        obj_xyz.reshape(-1, 3)[pixels[ok]] = points[ok]
+        normals_obj.reshape(-1, 3)[pixels[ok]] = normals[ok]
+        out.obj_xyz, out.normals_obj = obj_xyz, normals_obj
+        diag["obj_ref_fallback_px"] = int((~ok).sum())
 
     def _record_frame(self, frame: int, out: WrapOutput) -> None:
         n = min(len(self.ids), len(self.points3d), len(self.heldout), len(self.pts))
@@ -214,6 +300,11 @@ class BATracker(MemoryMethod):
         )
 
     def _solve_payload(self, payload: _BundlePayload) -> BundleUpdate:
+        """Solve one window and score held-out landmarks before and after.
+
+        ``time_cap_ms`` bounds only the ``least_squares`` call (``result.ms``); the
+        whole job, including held-out scoring, is timed by the worker as job ms.
+        """
         mode = "pose_only" if self.condition == "pose_window" else "joint"
         before = BAResult(
             poses=_pose_dict(payload.problem.poses),
@@ -243,16 +334,19 @@ class BATracker(MemoryMethod):
             out.diagnostics["ba_skip"] = "insufficient_window_tracks"
             return
         generation = int(getattr(self.worker, "generation", self._generation))
+        # src_frame is the launch frame: the deferred release delay counts from launch,
+        # and a job launched before a loss is stale. The correction still uses frame k.
         bundle_job = Job(
-            kind="bundle", src_frame=keyframe.frame, src_timestamp=float(timestamp),
-            src_pose=payload.source_pose.copy(), generation=generation,
-            fn=lambda payload=payload: self._solve_payload(payload),
+            kind="bundle", src_frame=int(current_frame), src_timestamp=float(timestamp),
+            src_pose=self._pose_history[current_frame].copy(), generation=generation,
+            fn=_BundleCall(payload, self._solve_payload),
         )
         if self.worker.submit(bundle_job):
             self._bundle_submitted += 1
             out.events.append("bundle_update_started")
             out.diagnostics["ba_submitted"] = {
-                "source_frame": keyframe.frame, "window": list(payload.problem.poses),
+                "source_frame": keyframe.frame, "launch_frame": int(current_frame),
+                "window": list(payload.problem.poses),
                 "condition": self.condition, "count": self._bundle_submitted,
             }
         else:
@@ -274,22 +368,20 @@ class BATracker(MemoryMethod):
             out.events.append(f"async_discarded:{reason}")
             return False
         update: BundleUpdate = result.value
-        if update.source_frame != result.job.src_frame or out.pose is None:
-            out.events.append("ba_rejected")
-            return False
-        if _heldout_worse(update.heldout_before, update.heldout_after):
-            out.events.append("ba_rejected")
-            out.diagnostics["ba"] = {
-                "source_frame": update.source_frame,
-                "heldout_before_px": update.heldout_before,
-                "heldout_after_px": update.heldout_after,
-                "reason": "heldout_reprojection_grew_over_2x",
-            }
-            return False
+        call = result.job.fn
+        expected_source = (call.payload.source_frame if isinstance(call, _BundleCall)
+                           else None)
+        if expected_source is None or update.source_frame != expected_source:
+            return self._reject(out, update, "source_frame_mismatch",
+                                expected_source_frame=expected_source)
+        if out.pose is None:
+            return self._reject(out, update, "no_display_pose")
+        heldout_check = _heldout_check(update.heldout_before, update.heldout_after)
+        if heldout_check == "grew_over_2x":
+            return self._reject(out, update, "heldout_reprojection_grew_over_2x")
         optimized_source = update.result.poses.get(update.source_frame)
         if optimized_source is None:
-            out.events.append("ba_rejected")
-            return False
+            return self._reject(out, update, "source_pose_not_solved")
         correction = invert_pose(update.source_pose) @ optimized_source
         now = np.asarray(out.pose, float) @ correction
         self.pose = now.copy()
@@ -314,8 +406,20 @@ class BATracker(MemoryMethod):
             "heldout_after_px": update.heldout_after,
             "solver_ms": update.result.ms, "nfev": update.result.nfev,
             "stopped_by": update.result.stopped_by, "mesh_clamped": clamped,
+            "heldout_check": heldout_check,
         }
         return True
+
+    @staticmethod
+    def _reject(out: WrapOutput, update: BundleUpdate, reason: str, **extra) -> bool:
+        out.events.append("ba_rejected")
+        out.diagnostics["ba"] = {
+            "source_frame": update.source_frame,
+            "heldout_before_px": update.heldout_before,
+            "heldout_after_px": update.heldout_after,
+            "reason": reason, **extra,
+        }
+        return False
 
     def _apply_point_updates(self, update: BundleUpdate) -> None:
         for landmark, point in update.result.points.items():
@@ -342,7 +446,7 @@ class BATracker(MemoryMethod):
         if not deltas:
             return False
         reference = np.asarray(self._mesh.vertices, float)
-        diagonal = float(np.linalg.norm(np.ptp(reference, axis=0)))
+        diagonal = self._reference_diagonal
         if not np.isfinite(diagonal) or diagonal <= 1e-9:
             return False
         tree = cKDTree(np.stack([update.initial_points[i] for i in ids]))
@@ -369,6 +473,7 @@ class BATracker(MemoryMethod):
             scale = np.minimum(1.0, limit / np.maximum(norms, 1e-12))
             interpolated *= scale[:, None]
         self._mesh = self._mesh.with_vertices(reference + interpolated)
+        self._geometry_moved = True
         return clamped
 
     def _integrate_ready(self, timestamp: float, out: WrapOutput) -> bool:
@@ -411,7 +516,7 @@ class BATracker(MemoryMethod):
 
 def offline_full_ba(run_dir: str | Path) -> Path:
     """Solve a separate offline joint reference from a completed BATracker run."""
-    from ..runner.runlog import make_run_dir, write_json
+    from ..runner.runlog import git_info, make_run_dir, package_versions, write_json
 
     source_dir = Path(run_dir)
     try:
@@ -421,10 +526,14 @@ def offline_full_ba(run_dir: str | Path) -> Path:
     tracks_path = source_dir / "ba_tracks.npz"
     if not tracks_path.is_file():
         raise ValueError(f"source run has no BA track archive: {tracks_path}")
+    source_K = source_run.get("K") if isinstance(source_run.get("K"), dict) else {}
+    K_source = source_run.get("K_source") or source_K.get("source")
     with np.load(tracks_path, allow_pickle=False) as archive:
         K = Intrinsics(float(archive["fx"]), float(archive["fy"]),
                        float(archive["cx"]), float(archive["cy"]),
-                       int(archive["width"]), int(archive["height"]))
+                       int(archive["width"]), int(archive["height"]),
+                       **({"source": K_source} if K_source else {}),
+                       **({"note": source_K["note"]} if source_K.get("note") else {}))
         pose_frames = archive["pose_frames"].astype(int)
         pose_matrices = archive["pose_matrices"].astype(float)
         poses = {int(frame): pose.copy() for frame, pose in zip(pose_frames, pose_matrices)}
@@ -473,8 +582,18 @@ def offline_full_ba(run_dir: str | Path) -> Path:
         "method": "ba_offline_reference",
         "label": "offline reference, not live", "reference_kind": "post-hoc joint BA",
         "source_run": str(source_dir), "source_run_id": source_run.get("run_id"),
-        "K": K, "config": {"experiment": experiment, "label": "offline reference, not live",
-                              "live": False},
-        **{key: source_run.get(key) for key in ("git_commit", "git_dirty", "versions")},
+        "source_method": source_run.get("method"),
+        "K": K, "K_source": K.source,
+        "config": {"experiment": experiment, "label": "offline reference, not live",
+                   "live": False},
+        # Inputs inherited from the source run (Plan 1 provenance rule).
+        **{key: source_run.get(key) for key in ("seed", "mask_source", "landmark_source",
+                                                "landmark_strength")},
+        # The solve itself runs here, in scipy on the CPU, at this commit.
+        "device": "cpu", **git_info(), "versions": package_versions(),
+        "source_git_commit": source_run.get("git_commit"),
+        "source_git_dirty": source_run.get("git_dirty"),
+        "source_versions": source_run.get("versions"),
+        "source_device": source_run.get("device"),
     })
     return destination

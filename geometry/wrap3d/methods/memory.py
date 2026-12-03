@@ -11,7 +11,7 @@ import numpy as np
 from ..async_worker import Job, JobResult
 from ..camera import invert_pose, transform
 from ..keyframes import Keyframe, KeyframeStore, relocalize, sift_features
-from ..mesh import Mesh, mesh_from_depth
+from ..mesh import Mesh, attach_obj_ref, mesh_from_depth
 from ..pointcloud import estimate_normals, masked_cloud, voxel_downsample
 from ..registration import register
 from ..render import Open3DRaycastRenderer, RenderOutput
@@ -75,6 +75,7 @@ def _new_surface_mesh(depth: np.ndarray, uncovered: np.ndarray, K, pose: np.ndar
             vertices = transform(T_obj_cam, camera_mesh.vertices)
             attrs = dict(camera_mesh.attributes)
             attrs["uv_ref"] = np.full((len(vertices), 2), np.nan, dtype=float)
+            attrs["obj_ref"] = vertices.copy()
             return Mesh(vertices, camera_mesh.faces, attrs), stride > 1
         stride += 1
     return None, True
@@ -125,6 +126,8 @@ class MemoryMethod(PnPMethod):
 
     def initialize(self, init: InitData) -> None:
         super().initialize(init)
+        # Creation-time object coordinates; only methods that move vertices read them.
+        self._mesh = attach_obj_ref(self._mesh)
         self.keyframes = KeyframeStore(max_keyframes=1 if self.variant == "anchor0" else 8)
         if self.variant != "prev_only":
             gray = cv2.cvtColor(init.frame, cv2.COLOR_RGB2GRAY)

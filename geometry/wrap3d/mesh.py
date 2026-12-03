@@ -69,6 +69,18 @@ def attach_uv_ref(mesh: Mesh, placement: Placement, K: Intrinsics) -> Mesh:
     return Mesh(vertices, mesh.faces, {**mesh.attributes, "uv_ref": uv_ref})
 
 
+def attach_obj_ref(mesh: Mesh) -> Mesh:
+    """Store each vertex's creation-time object coordinate as ``obj_ref``.
+
+    Methods that later move vertices (bundle adjustment) display texture coordinates
+    interpolated from ``obj_ref``, so a surface point keeps its coordinate (spec §6.8).
+    """
+    if "obj_ref" in mesh.attributes:
+        return mesh
+    return Mesh(mesh.vertices, mesh.faces,
+                {**mesh.attributes, "obj_ref": mesh.vertices.copy()})
+
+
 def reference_diagonal(mesh: Mesh) -> float:
     """Return the reference mesh's axis-aligned bounding-box diagonal."""
     _, diagonal = triplanar_placement(mesh.vertices, repeats=1)
