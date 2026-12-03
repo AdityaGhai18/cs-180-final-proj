@@ -92,7 +92,8 @@ class FakeMaskless:
     supports_maskless = True
     needs_K = False
 
-    def __init__(self, iou=0.9):
+    def __init__(self, iou=0.9, skip_reason=None):
+        self.skip_reason = skip_reason
         self.tau_edge = 5.0
         self.needs_reinit = False
         self.generation = 0
@@ -102,6 +103,9 @@ class FakeMaskless:
 
     def integrate_late_mask(self, k, mask_k):
         self.late.append((k, np.asarray(mask_k, bool)))
+        if self.skip_reason is not None:
+            return {"k": k, "iou": float("nan"), "skipped": True, "stale": True,
+                    "reason": self.skip_reason, "needs_reinit": False}
         if self.iou < 0.5:
             self.needs_reinit = True
         return {"k": k, "iou": self.iou, "n_tracks_dropped": 0, "n_occluded_points": 0,
@@ -259,7 +263,8 @@ def test_reinit_path_without_sam3_logged():
     assert rec[7]["reinit"]["reason"] == "needs_reinit"
     assert "reinit_source:edgetam_last_good" in rec[7]["events"]
     assert rec[7]["sync_calls"] == [{"model": "edgetam", "purpose": "reinit", "frame": 7,
-                                     "ms": 2.0}]
+                                     "ms": 2.0, "lock_wait_ms": pytest.approx(0.0, abs=5.0)}]
+    assert rec[7]["lock_wait_ms"] == rec[7]["sync_calls"][0]["lock_wait_ms"]
     assert policy.summary()["reinits"] == {"edgetam_last_good": 1}
     assert policy.run_params()["reinit_model"] == "edgetam_last_good (sam3 is None, spec 10)"
 
@@ -273,7 +278,8 @@ def test_triggered_reinit_uses_sam3_with_last_good_reference():
     # lost at 4: re-initialized immediately, at 5, with SAM 3 picked by overlap with the
     # last good mask (frame 0's SAM 3 mask here)
     assert rec[5]["reinit"]["source"] == "sam3" and rec[5]["reinit"]["reason"] == "lost"
-    assert np.array_equal(sam3.detector.references[-1], TARGET)
+    assert rec[5]["reinit"]["pick_iou"] == 1.0 and rec[5]["reinit"]["picked"] == 1
+    assert np.array_equal(method.reinits[0][1], TARGET)
     assert len(method.reinits) == 1 and method.reinits[0][0] == float(clip.timestamps[5])
     assert rec[5]["sync_calls"][0]["model"] == "sam3"
 
@@ -283,7 +289,12 @@ def test_plus_n_recovers_from_loss_at_next_scheduled_call():
     seg, sam3 = _models()
     method = FakeMaskless()
     policy = SilhouettePlusN(5, seg, sam3)
-    _, rec, _ = _drive(policy, method, clip, range(13), lambda t, m: _out(t, lost=t in (7, 8, 9)))
+    _, rec, worker = _drive(policy, method, clip, range(13),
+                            lambda t, m: _out(t, lost=t in (7, 8, 9)))
+    # the job for frame 5 (released at 10) predates the loss at 7: discarded by the adapter
+    assert rec[10]["jobs_discarded"] == [5] and method.late == []
+    assert "seg_job_discarded@5" in rec[10]["events"]
+    assert "async_discarded:lost" in worker.drain_events()
     assert [r["reinit"] for t, r in rec.items() if t != 10] == [None] * 12
     assert rec[10]["reinit"]["source"] == "edgetam_last_good"
     assert rec[10]["reinit"]["reason"] == "lost"
@@ -308,14 +319,127 @@ def test_seg_every_frame_starts_then_steps():
     seg, sam3 = _models(masks=lambda idx, prompt: _box(5, 17, 8, 20 + idx % 3))
     policy = SegEveryFrame(seg, sam3)
     mask0, rec, _ = _drive(policy, FakeMaskless(), clip, range(6), lambda t, m: _out(t))
-    assert np.array_equal(mask0, TARGET)                 # InitData mask: frame-0 SAM 3
+    # Q40: mask0 (InitData and update(0)) is EdgeTAM's start mask, prompted with SAM 3's
+    assert np.array_equal(mask0, _box(5, 17, 8, 20))
     assert [(k, i) for k, i, _ in seg.tracker.calls] == [("start", 0), ("step", 1), ("step", 2),
                                                          ("step", 3), ("step", 4), ("step", 5)]
-    assert np.array_equal(seg.tracker.calls[0][2], mask0)  # start prompted with SAM 3's mask
+    assert np.array_equal(seg.tracker.calls[0][2], TARGET)  # start prompted with SAM 3's mask
     for t in range(6):                                     # EdgeTAM's mask, synchronously
         assert np.array_equal(rec[t]["given"], _box(5, 17, 8, 20 + t % 3))
-        assert rec[t]["sync_ms"] == pytest.approx(2.0)     # frame-0 SAM 3 is startup work
-    assert policy.summary()["frame0"]["ms"] == pytest.approx(10.0)
+        # frame 0's SAM 3 and EdgeTAM start are startup work
+        assert rec[t]["sync_ms"] == pytest.approx(0.0 if t == 0 else 2.0)
+    frame0 = policy.summary()["frame0"]
+    assert frame0["ms"] == pytest.approx(10.0) and frame0["edgetam_start_ms"] == pytest.approx(2.0)
+    assert policy.summary()["calls"]["edgetam"] == {"sync": 6, "job": 0}
+
+
+def _jobs_balance(policy):
+    jobs = policy.summary()["jobs"]
+    return jobs["submitted"] == jobs["completed"] + jobs["discarded"] + jobs["pending_at_end"]
+
+
+def test_adapter_discards_masks_from_before_a_loss():
+    clip = _toy_clip()
+    seg, sam3 = _models()
+    method = FakeMaskless()
+    policy = SilhouettePlusN(10, seg, sam3)
+    worker = WorkerAdapter(DeferredWorker({"segmentation": 3000 / 30}))     # 3-frame delay
+    _, rec, worker = _drive(policy, method, clip, range(15),
+                            lambda t, m: _out(t, lost=t == 12), worker)
+    assert rec[10]["job_submitted"] == 10
+    # released at 13; the method was lost at 12: stale ("lost") at the adapter
+    assert rec[13]["jobs_discarded"] == [10] and rec[13]["late_masks"] == []
+    assert "seg_job_discarded@10" in rec[13]["events"]
+    assert "async_discarded:lost" in worker.drain_events()
+    assert method.late == []
+    assert worker.generation == 1 and worker.lost_since is None   # clear_lost() at 13
+    assert _jobs_balance(policy) and policy.summary()["jobs"]["discarded"] == 1
+
+
+def test_adapter_discards_masks_from_before_a_reinit():
+    clip = _toy_clip()
+    seg, sam3 = _models()
+    method = FakeMaskless()
+    policy = SilhouettePlusTriggered(seg, sam3)
+    worker = WorkerAdapter(DeferredWorker({"segmentation": 7000 / 30}))     # 7-frame delay
+
+    def outs(t, given):
+        if t == 5:
+            method.needs_reinit = True
+        return _out(t, n_inliers=10 if t == 3 else 100)
+
+    _, rec, worker = _drive(policy, method, clip, range(12), outs, worker)
+    assert rec[3]["job_submitted"] == 3
+    assert rec[6]["reinit"]["reason"] == "needs_reinit"
+    assert rec[6]["reinit"]["adapter_generation"] == 1
+    assert rec[10]["jobs_discarded"] == [3] and method.late == []
+    assert "async_discarded:generation" in worker.drain_events()
+    assert _jobs_balance(policy)
+
+
+def test_method_side_stale_guard_is_surfaced():
+    clip = _toy_clip()
+    seg, sam3 = _models()
+    method = FakeMaskless(skip_reason="superseded")
+    policy = SilhouettePlusN(5, seg, sam3)
+    _, rec, _ = _drive(policy, method, clip, range(13), lambda t, m: _out(t))
+    assert "late_mask_discarded:superseded@5" in rec[10]["events"]
+    assert rec[10]["late_masks"][0]["reason"] == "superseded"
+    summary = policy.summary()
+    assert summary["late_masks"]["superseded"] == 1 and summary["late_masks"]["integrated"] == 0
+    assert summary["jobs"]["pending_at_end"] == 1 and _jobs_balance(policy)
+
+
+def test_sam3_reinit_without_overlap_fails_and_is_rate_limited():
+    clip = _toy_clip()
+    seg, sam3 = _models()
+    far = _box(18, 24, 0, 6)                     # overlaps neither TARGET nor the decoy
+    reinit_sam3 = LiveSam3(prompt="a toy", detector=FakeDetector(far, DECOY), device="fake")
+    method = FakeMaskless()
+    policy = SilhouettePlusTriggered(seg, reinit_sam3, frame0_sam3=sam3)
+    _, rec, _ = _drive(policy, method, clip, range(12), lambda t, m: _out(t, lost=t >= 4))
+    assert method.reinits == []                   # never re-initialized from instance 0
+    for t in (5, 10):
+        assert rec[t]["reinit"]["failed"] and rec[t]["reinit"]["pick_iou"] == 0.0
+        assert f"reinit_failed:sam3_no_overlap@{t}" in rec[t]["events"]
+        assert rec[t]["given"] is None
+    for t in (6, 7, 8, 9, 11):                    # Q39: failed attempts count too
+        assert f"reinit_skipped:min_gap@{t}" in rec[t]["events"]
+    assert policy.summary()["reinit_failures"] == 2
+
+
+def test_sam3_reinit_weak_pick_logged():
+    clip = _toy_clip()
+    seg, sam3 = _models()
+    weak = _box(6, 18, 8, 12)                     # IoU 1/3 with the last good mask
+    reinit_sam3 = LiveSam3(prompt="a toy", detector=FakeDetector(weak, DECOY), device="fake")
+    method = FakeMaskless()
+    policy = SilhouettePlusTriggered(seg, reinit_sam3, frame0_sam3=sam3)
+    _, rec, _ = _drive(policy, method, clip, range(7), lambda t, m: _out(t, lost=t == 4))
+    assert "reinit_weak_pick:sam3@5" in rec[5]["events"]
+    assert rec[5]["reinit"]["weak_pick"] and rec[5]["reinit"]["pick_iou"] == pytest.approx(1 / 3)
+    assert len(method.reinits) == 1 and np.array_equal(method.reinits[0][1], weak)
+
+
+def test_triggered_reinit_rate_limited():
+    """Q39: re-init attempts (loss or needs_reinit) at least 5 frames apart."""
+    clip = _toy_clip()
+    seg, sam3 = _models()
+    method = FakeMaskless()
+    policy = SilhouettePlusTriggered(seg, sam3)
+
+    def outs(t, given):
+        if t == 6:
+            method.needs_reinit = True            # blocked at 7-9, done at 10
+        return _out(t, lost=4 <= t <= 7)
+
+    _, rec, _ = _drive(policy, method, clip, range(17), outs)
+    assert [t for t in rec if rec[t]["reinit"] is not None] == [5, 10]
+    assert [rec[t]["reinit"]["reason"] for t in (5, 10)] == ["lost", "needs_reinit"]
+    skipped = {t: rec[t]["reinit_skipped"]["reason"] for t in rec if rec[t]["reinit_skipped"]}
+    assert skipped == {6: "lost", 7: "needs_reinit", 8: "needs_reinit", 9: "needs_reinit"}
+    assert "reinit_skipped:min_gap@6" in rec[6]["events"]
+    assert policy.summary()["reinit_skipped_min_gap"] == 4
 
 
 # --- frame-0 SAM 3 rule (the A8 cache's) ------------------------------------------------
@@ -397,7 +521,8 @@ def _load(run_dir):
 def test_plus_n_pattern_through_run_offline(turntable, tmp_path):
     """Frame 0 given, then late masks only; a blank frame 8 kills every track, the method is
     re-initialized at the next scheduled call (10), and the job for frame 5 (7-frame delay,
-    still pending at 10) arrives at 12 as a stale pre-reinit mask and is discarded."""
+    still pending at 10) arrives at 12 as a stale pre-reinit mask: the adapter discards it
+    (generation bumped by the re-init) and the policy surfaces it."""
     frames = [turntable.frame(t) for t in range(turntable.n_frames)]
     frames[8] = np.full_like(frames[8], 128)
     clip = dataclasses.replace(turntable, frames=frames)
@@ -417,11 +542,11 @@ def test_plus_n_pattern_through_run_offline(turntable, tmp_path):
     assert seg_rows[10]["given_mask"] is True
     assert "reinit" in ev[10] and "reinit_source:edgetam_last_good" in ev[10]
     assert not rows[10]["lost"]
-    # stale pre-reinit mask: discarded by the method (generation), surfaced as an event
-    assert [s["reason"] for s in seg_rows[12]["late_masks"]] == ["stale_generation"]
-    assert "late_mask_stale:5" in ev[12]
-    assert "late_mask_discarded:stale_generation@5" in ev[12]
-    assert not any(e.startswith("async_integrated") for e in ev[12])
+    # stale pre-reinit mask: discarded at the adapter, never integrated
+    assert seg_rows[10]["reinit"]["adapter_generation"] == 1
+    assert seg_rows[12]["late_masks"] == [] and seg_rows[12]["jobs_discarded"] == [5]
+    assert "async_discarded:generation" in ev[12] and "seg_job_discarded@5" in ev[12]
+    assert not any(e.startswith(("async_integrated", "late_mask")) for e in ev[12])
     assert seg_rows[15]["job_submitted"] == 15
     assert seg_rows[20]["job_skipped"] == "pending"
     assert "async_integrated:segmentation@15" in ev[22] and "late_mask:15" in ev[22]
@@ -431,8 +556,11 @@ def test_plus_n_pattern_through_run_offline(turntable, tmp_path):
     assert policy_log["name"] == "silhouette_plus_5" and policy_log["n"] == 5
     assert policy_log["summary"]["frame0"]["pick_rule"] == "max IoU to gt frame 0"
     assert policy_log["summary"]["reinits"] == {"edgetam_last_good": 1}
-    assert policy_log["summary"]["late_masks"] == {"integrated": 1, "stale_generation": 1,
+    assert policy_log["summary"]["late_masks"] == {"integrated": 1, "stale_generation": 0,
                                                    "superseded": 0, "too_old": 0, "errors": 0}
+    jobs = policy_log["summary"]["jobs"]
+    assert jobs["submitted"] == 2 and jobs["discarded"] == 1 and jobs["completed"] == 1
+    assert jobs["submitted"] == jobs["completed"] + jobs["discarded"] + jobs["pending_at_end"]
     assert policy_log["summary"]["calls"] == {"sam3": {"sync": 1, "job": 0},
                                               "edgetam": {"sync": 1, "job": 2}}
 
@@ -494,6 +622,61 @@ def test_no_policy_run_unchanged(turntable, tmp_path):
                     mask_policy=SilhouetteOnly(sam3))
 
 
+class GivenGtPolicy:
+    """Hands out the clip's gt masks through the policy code path (no segmentation)."""
+
+    name = "given_gt"
+
+    def run_params(self):
+        return {"name": self.name}
+
+    def start(self, clip):
+        self.masks = clip.masks["gt"]
+        return np.asarray(self.masks[0], bool)
+
+    def attach(self, method, worker):
+        pass
+
+    def mask_for(self, t, frame, method):
+        return np.asarray(self.masks[t], bool)
+
+    def on_result(self, t, frame, out):
+        return {}
+
+    def summary(self):
+        return {}
+
+
+TIMING = ("_ms", "timing", "memory", "budget")
+
+
+def _strip(obj):
+    if isinstance(obj, dict):
+        return {k: _strip(v) for k, v in obj.items()
+                if k != "segmentation" and not any(s in k for s in TIMING)}
+    if isinstance(obj, list):
+        return [_strip(v) for v in obj]
+    return obj
+
+
+def test_policy_code_path_leaves_outputs_unchanged(turntable, tmp_path):
+    """The same masks through no policy and through the policy path give identical rows
+    and metrics, timing fields aside."""
+    controls = {"gt_depth": turntable.dense_gt.frame(0).depth}
+    plain = RunConfig(experiment="plain", mask_source="gt", landmark_source=None,
+                      write_videos=False, controls=controls)
+    a = run_offline(turntable, _maskless(), plain, out_root=tmp_path)
+    b = run_offline(turntable, _maskless(), _policy_cfg(turntable), out_root=tmp_path,
+                    mask_policy=GivenGtPolicy())
+    for name in ("metrics.json",):
+        assert _strip(json.loads((a / name).read_text())) == _strip(json.loads((b / name).read_text()))
+    rows_a, rows_b = (_load(d)[1] for d in (a, b))
+    assert _strip(rows_a) == _strip(rows_b)
+    assert all("segmentation" not in r for r in rows_a)
+    assert all(r["segmentation"] == {"method_update_ms": r["segmentation"]["method_update_ms"]}
+               for r in rows_b)
+
+
 def test_segmentation_ms_and_call_counts_recorded(turntable, tmp_path):
     seg, sam3 = _gt_models(turntable, seconds=0.004)
     policy = SegEveryFrame(seg, sam3)
@@ -501,13 +684,15 @@ def test_segmentation_ms_and_call_counts_recorded(turntable, tmp_path):
     run, rows = _load(run_offline(turntable, method, _policy_cfg(turntable), out_root=tmp_path,
                                   mask_policy=policy))
     n = turntable.n_frames
-    assert [r["segmentation"]["sync_ms"] for r in rows] == pytest.approx([4.0] * n)
+    assert [r["segmentation"]["sync_ms"] for r in rows] == pytest.approx([0.0] + [4.0] * (n - 1))
     assert all(r["segmentation"]["given_mask"] for r in rows)
     assert all(r["update_ms"] >= r["segmentation"]["method_update_ms"] for r in rows)
     summary = run["mask_policy"]["summary"]
     assert summary["calls"] == {"sam3": {"sync": 1, "job": 0}, "edgetam": {"sync": n, "job": 0}}
-    assert summary["sync_ms_total"] == pytest.approx(4.0 * n)
+    assert summary["sync_ms_total"] == pytest.approx(4.0 * (n - 1))
     assert summary["frame0"]["ms"] == pytest.approx(10.0)
+    assert summary["frame0"]["edgetam_start_ms"] == pytest.approx(4.0)
+    assert all(r["segmentation"]["lock_wait_ms"] >= 0 for r in rows)
 
 
 def test_run_realtime_with_policy_smoke(turntable, tmp_path):

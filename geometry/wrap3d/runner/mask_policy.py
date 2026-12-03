@@ -13,11 +13,13 @@ The runner protocol, per run (``run_realtime``: per repeat):
    or the corner quad for TMT/POT), labelled ``"max IoU to <iou_ref> frame 0"``, else
    the highest score (``"max score"``). That ground-truth mask is used for this pick
    only, exactly as the cache uses it, and never reaches the method. ``mask0`` is the
-   ``InitData`` mask. The call is startup work: the runners add it to ``startup_ms``,
-   and it is logged in ``summary()["frame0"]``, not in frame 0's ``sync_ms``.
-2. ``policy.attach(method, worker)``: the run's ``WorkerAdapter`` (``method.worker``);
-   the policy ``reserve``s ``"segmentation"``, so its released results reach only the
-   policy (``take``), never a method's ``poll``.
+   ``InitData`` mask and frame 0's given mask (``SegEveryFrame``: EdgeTAM's ``start``
+   output, below). Startup calls are added to ``startup_ms`` by the runners and logged
+   in ``summary()["frame0"]``, not in frame 0's ``sync_ms``.
+2. ``policy.attach(method, worker)``: the run's ``WorkerAdapter`` (``method.worker``).
+   Every mode ``reserve``s ``"segmentation"`` (harmless for modes that submit none), so
+   a method's ``poll`` can never consume a segmentation result submitted in this run;
+   only the policy ``take``s them.
 3. Per frame ``t``, inside the runner's timed region: the runner first ``prefetch``es
    released jobs; ``mask = policy.mask_for(t, frame, method)``;
    ``out = method.update(frame, mask, timestamp)``;
@@ -34,14 +36,15 @@ becomes the "last good mask" (initially the frame-0 mask).
 
 Modes:
 
-- ``SegEveryFrame(seg, sam3)``: layer 1's mode B, wrapping ``pnp``: EdgeTAM ``start``
-  on frame 0 prompted with SAM 3's mask, then ``step`` every frame; each mask is given to
-  ``update`` synchronously and is the shown mask.
+- ``SegEveryFrame(seg, sam3)``: layer 1's mode B, wrapping ``pnp`` (ruling Q40):
+  ``start`` runs SAM 3, then EdgeTAM ``start(0, frame0, sam3_mask)``, and returns
+  EdgeTAM's start mask as ``mask0`` (the ``InitData`` mask and ``update(0)``'s mask, as
+  in the A8 cache); then ``step`` every frame, each mask given synchronously and shown.
 - ``SilhouetteOnly(sam3)``: ``None`` after frame 0; a lost method never recovers.
-- ``SilhouettePlusN(n, seg, sam3)``: on the first frame at or after each multiple of
-  ``n`` (frames n, 2n, ... offline; ``run_realtime`` may skip frames) a ``"segmentation"``
-  job runs ``seg.segment(k, frame_k, prompt_mask=silhouette_k)`` (a fresh one-frame
-  prompted session). If one is still pending the call is skipped and logged
+- ``SilhouettePlusN(n, seg, sam3)``: on the first processed frame at or after each
+  multiple of ``n`` (frames n, 2n, ... offline) a ``"segmentation"`` job runs
+  ``seg.segment(k, frame_k, prompt_mask=silhouette_k)`` (a fresh one-frame prompted
+  session). If one is still pending the call is skipped and logged
   (``seg_job_skipped_pending@t``). Re-initialization (``needs_reinit``, at once; or lost,
   at the next scheduled call, which it replaces): EdgeTAM prompted with the last good
   mask on the current frame, synchronously, ``reinit_source: edgetam_last_good``.
@@ -50,29 +53,51 @@ Modes:
   0.75: Experiment 5's frozen ``FROZEN_TRIGGER_PARAMETERS``), ``edge_chamfer_px >
   method.tau_edge``, or the IoU at the last segmentation < 0.8; launches >= 5 frames
   apart (Experiment 5's ``min_gap``) and at most one pending. Re-initialization
-  (``needs_reinit`` or the previous frame lost, at once): SAM 3 on the current frame,
-  the instance chosen by overlap with the last good mask; with ``sam3=None`` (SAM 3 out
-  of the live loop, spec 10) EdgeTAM prompted with the last good mask, logged
-  ``reinit_source: edgetam_last_good``. ``frame0_sam3`` (default ``sam3``) is the
-  frame-0 model; one of them is required.
+  (``needs_reinit`` or the previous frame lost): SAM 3 on the current frame, the instance
+  chosen by overlap with the last good mask; with ``sam3=None`` (SAM 3 out of the live
+  loop, spec 10) EdgeTAM prompted with the last good mask, logged ``reinit_source:
+  edgetam_last_good``. Attempts (successful or failed, for either cause) are at least
+  ``min_gap`` = 5 frames apart (ruling Q39); a blocked one is logged
+  ``reinit_skipped:min_gap@t`` and the method stays as it is. ``frame0_sam3`` (default
+  ``sam3``) is the frame-0 model; one of them is required.
+
+Frame counts: trigger history windows (``reproj_rising``'s 10 entries), launch and
+re-init gaps and plus_N schedules count source frame indices of processed frames; under
+``run_realtime``'s frame skipping the history window spans more clip frames than its
+entry count, and a scheduled call falls on the first processed frame at or after it.
 
 Re-initialization calls ``method.reinitialize(frame, mask, clip timestamp)`` and then
 returns ``mask`` from ``mask_for``, so ``update(t)`` runs on the same frame with that
 mask: the shown mask of a re-initialized frame is the re-initialization mask (given, not
-back-filled). A SAM 3 call that finds no instance is logged (``reinit_failed:sam3@t``)
-and retried on the next frame; it never falls back silently.
+back-filled). The SAM 3 re-init pick is the layer-1 rule (max IoU to the reference);
+no instance (``reinit_failed:sam3@t``) or zero overlap with the last good mask
+(``reinit_failed:sam3_no_overlap@t``) fails the attempt, never falling back silently;
+a best IoU below ``WEAK_PICK_IOU`` (0.5, the frame-0 rule's) is logged
+``reinit_weak_pick:sam3@t`` and used.
 
-Jobs carry ``generation = worker.generation``; the method's own generation (bumped by
-``reinitialize``) makes pre-reinit masks stale in ``integrate_late_mask``, and the
-policy surfaces each skipped late mask as ``late_mask_discarded:<reason>@k``. EdgeTAM
-calls are serialized by a lock: a synchronous re-initialization waits for a running job
-(real contention, inside the timed region).
+Stale late masks, two guards. (1) The adapter (``WorkerAdapter.stale``): jobs carry
+``worker.generation``; every successful re-init calls ``worker.bump_generation()``, a
+lost output calls ``worker.mark_lost(t)`` and the next non-lost one ``clear_lost()``
+(which also bumps the generation), so a mask from before a re-init or a loss is
+discarded at ``prefetch`` (event ``async_discarded:<reason>``) and reaches the policy
+only through ``take``'s ``discarded`` (``seg_job_discarded@k``). Moving the adapter's
+generation is safe because the policies that do it require maskless methods with late
+masks (``pnp_maskless``), which, like ``pnp``, submit no jobs of their own. (2) The
+method's own generation and supersession checks in ``integrate_late_mask``, surfaced as
+``late_mask_discarded:<reason>@k``.
+
+EdgeTAM calls are serialized by a lock: a synchronous call waits for a running job (real
+contention, inside the timed region). The wait is recorded as ``lock_wait_ms`` per
+sync call, per frame and per late mask. Caveat: under ``ThreadWorker`` the job's time is
+counted in ``job_ms`` and the foreground wait for it in ``update_ms`` too, so a budget
+summing both counts the overlap twice; subtract ``lock_wait_ms`` to separate it.
 
 Events (on ``out.events``): ``seg_job@k``, ``seg_job_skipped_pending@t``,
-``async_integrated:segmentation@k`` (spec 6.8 naming, so ``update_discontinuity``
-counts integration frames), ``late_mask_discarded:<reason>@k``, ``late_mask_error@k``,
-``seg_job_discarded@k`` (stale at the adapter), ``reinit_source:<source>``,
-``reinit_failed:sam3@t``.
+``seg_job_skipped_worker_busy@t``, ``async_integrated:segmentation@k`` (spec 6.8
+naming, so ``update_discontinuity`` counts integration frames),
+``late_mask_discarded:<reason>@k``, ``late_mask_error@k``, ``seg_job_discarded@k``,
+``reinit_source:<source>``, ``reinit_failed:sam3@t``, ``reinit_failed:sam3_no_overlap@t``,
+``reinit_weak_pick:sam3@t``, ``reinit_skipped:min_gap@t``.
 """
 from __future__ import annotations
 
@@ -86,7 +111,7 @@ import numpy as np
 from ..async_worker import Job, WorkerAdapter
 from ..data.clip import Clip
 from ..data.davis_targets import DAVIS_TARGETS
-from ..data.masks import QUAD_REF, select_sam3_instance
+from ..data.masks import QUAD_REF, WEAK_PICK_IOU, select_sam3_instance
 from ..data.pot280 import POT_PROMPT
 from ..data.tmt import TMT_CLIPS
 from ..methods.base import WrapOutput
@@ -164,6 +189,12 @@ def _finite(value) -> float:
     return value
 
 
+def _overlap(a: np.ndarray, b: np.ndarray) -> float:
+    """IoU, 0 (not NaN) when both are empty."""
+    iou = mask_iou(a, b)
+    return 0.0 if not np.isfinite(iou) else iou
+
+
 class _Policy:
     """Shared state and bookkeeping; subclasses implement ``_mask_for`` / ``_on_result``."""
 
@@ -194,11 +225,16 @@ class _Policy:
                 "reinit_iou": REINIT_IOU, "models": models}
 
     def summary(self) -> dict:
+        """Call counts and bookkeeping; ``jobs`` satisfies
+        ``submitted == completed + discarded + pending_at_end``."""
         return {"frame0": self._frame0,
                 "calls": {model: dict(self._calls[model]) for model in ("sam3", "edgetam")},
                 "sync_ms_total": self._sync_ms_total,
-                "jobs": dict(self._jobs), "late_masks": dict(self._late),
-                "reinits": dict(self._reinits), "reinit_failures": self._reinit_failures}
+                "lock_wait_ms_total": self._lock_wait_ms_total,
+                "jobs": {**self._jobs, "pending_at_end": len(self._outstanding)},
+                "late_masks": dict(self._late),
+                "reinits": dict(self._reinits), "reinit_failures": self._reinit_failures,
+                "reinit_skipped_min_gap": self._reinit_skipped}
 
     # --- run protocol ---------------------------------------------------------------
 
@@ -207,11 +243,13 @@ class _Policy:
         self._worker = None
         self._calls = {"sam3": {"sync": 0, "job": 0}, "edgetam": {"sync": 0, "job": 0}}
         self._sync_ms_total = 0.0
-        self._jobs = {"submitted": 0, "skipped_pending": 0, "skipped_worker_busy": 0,
-                      "discarded": 0}
+        self._lock_wait_ms_total = 0.0
+        self._jobs = {"submitted": 0, "completed": 0, "discarded": 0, "skipped_pending": 0,
+                      "skipped_worker_busy": 0}
         self._late = {key: 0 for key in LATE_MASK_KEYS}
         self._reinits: Counter = Counter()
         self._reinit_failures = 0
+        self._reinit_skipped = 0
         self._outstanding: set[int] = set()
         self._lost = False
         self._iou_last_seg = float("nan")
@@ -239,15 +277,18 @@ class _Policy:
                                  f"integrate_late_mask/reinitialize (e.g. pnp_maskless); "
                                  f"{getattr(method, 'name', method)!r} lacks {missing or 'supports_maskless'}")
         self._worker = worker
+        # Reserved in every mode, including those that submit no segmentation jobs, so no
+        # method polling this adapter can ever consume a segmentation result.
         worker.reserve(SEGMENTATION)
 
     def mask_for(self, t: int, frame: np.ndarray, method_state) -> np.ndarray | None:
         if self._worker is None:
             raise RuntimeError("mask_for() needs attach() first")
         started = time.perf_counter()
-        self._rec = {"given_mask": False, "sync_ms": 0.0, "sync_calls": [], "late_masks": [],
-                     "jobs_discarded": [], "job_submitted": None, "job_skipped": None,
-                     "trigger_reasons": [], "reinit": None}
+        self._rec = {"given_mask": False, "sync_ms": 0.0, "lock_wait_ms": 0.0,
+                     "sync_calls": [], "late_masks": [], "jobs_discarded": [],
+                     "job_submitted": None, "job_skipped": None, "trigger_reasons": [],
+                     "reinit": None, "reinit_skipped": None}
         self._events: list[str] = []
         mask = self._mask_for(int(t), frame, method_state)
         self._given = None if mask is None else np.asarray(mask, bool)
@@ -263,13 +304,23 @@ class _Policy:
                 self._iou_last_seg = iou
                 if iou >= REINIT_IOU:
                     self._last_good = self._given
+        if self.uses_late_masks:
+            # Before any submission this frame, so a job from a recovery frame carries the
+            # generation that clear_lost() moves to.
+            if out.lost:
+                self._worker.mark_lost(int(t))
+            else:
+                self._worker.clear_lost()
         self._on_result(int(t), frame, out)
         self._lost = bool(out.lost)
         out.events.extend(self._events)
         rec = self._rec
         rec["events"] = list(self._events)
-        rec["sync_ms"] = float(sum(c["ms"] for c in rec["sync_calls"] if c["ms"] is not None))
+        calls = rec["sync_calls"]
+        rec["sync_ms"] = float(sum(c["ms"] for c in calls if c["ms"] is not None))
+        rec["lock_wait_ms"] = float(sum(c["lock_wait_ms"] for c in calls))
         self._sync_ms_total += rec["sync_ms"]
+        self._lock_wait_ms_total += rec["lock_wait_ms"]
         rec["policy_ms"] = self._policy_ms + (time.perf_counter() - started) * 1e3
         self._given = None
         return rec
@@ -282,19 +333,25 @@ class _Policy:
 
     # --- helpers ----------------------------------------------------------------------
 
-    def _sync_call(self, model: str, purpose: str, t: int, ms: float | None) -> None:
+    def _sync_call(self, model: str, purpose: str, t: int, ms: float | None,
+                   lock_wait_ms: float = 0.0) -> None:
         self._calls[model]["sync"] += 1
         self._rec["sync_calls"].append({"model": model, "purpose": purpose, "frame": int(t),
-                                        "ms": None if ms is None else float(ms)})
+                                        "ms": None if ms is None else float(ms),
+                                        "lock_wait_ms": float(lock_wait_ms)})
 
-    def _edgetam_segment(self, k: int, frame: np.ndarray, prompt: np.ndarray):
+    def _edgetam_call(self, fn, *args):
+        """``fn(*args)`` under the EdgeTAM lock: ``(mask, model_ms, lock_wait_ms)``."""
+        requested = time.perf_counter()
         with self._seg_lock:
-            return self._edgetam.segment(k, frame, prompt_mask=prompt)
+            wait_ms = (time.perf_counter() - requested) * 1e3
+            mask, ms = fn(*args)
+        return mask, ms, wait_ms
 
     def _integrate_released(self, t: int, method) -> None:
         """Integrate the released segmentation masks in increasing source frame."""
         ready, discarded = self._worker.take(SEGMENTATION)
-        for result in discarded:
+        for result in discarded:          # stale at the adapter (async_discarded:<reason>)
             k = result.job.src_frame
             self._outstanding.discard(k)
             self._jobs["discarded"] += 1
@@ -303,6 +360,7 @@ class _Policy:
         for result in sorted(ready, key=lambda r: r.job.src_frame):
             k = result.job.src_frame
             self._outstanding.discard(k)
+            self._jobs["completed"] += 1
             entry = {"k": k, "released_frame": result.released_frame, "job_ms": result.ms}
             self._rec["late_masks"].append(entry)
             if result.error:
@@ -310,9 +368,9 @@ class _Policy:
                 self._late["errors"] += 1
                 self._events.append(f"late_mask_error@{k}")
                 continue
-            mask_k, model_ms = result.value
+            mask_k, model_ms, wait_ms = result.value
             summary = method.integrate_late_mask(k, mask_k)
-            entry.update(model_ms=model_ms, **{key: summary.get(key) for key in (
+            entry.update(model_ms=model_ms, lock_wait_ms=wait_ms, **{key: summary.get(key) for key in (
                 "iou", "skipped", "stale", "reason", "n_tracks_dropped", "n_occluded_points",
                 "needs_reinit")})
             if "iou_stale_generation" in summary:
@@ -330,9 +388,15 @@ class _Policy:
     def _reinit_sam3(self) -> LiveSam3 | None:
         return None
 
+    def _reinit_failed(self, record: dict, event: str, why: str) -> None:
+        record["failed"] = why
+        self._reinit_failures += 1
+        self._events.append(event)
+
     def _reinitialize(self, t: int, frame: np.ndarray, method, reason: str) -> np.ndarray | None:
         """Segment frame ``t`` (SAM 3 by overlap with the last good mask, else EdgeTAM
-        prompted with it) and re-initialize the method there; returns the mask to give."""
+        prompted with it) and re-initialize the method there; returns the mask to give,
+        or None when the attempt failed (the method is left as it is)."""
         sam3 = self._reinit_sam3()
         record = {"reason": reason, "frame": int(t)}
         self._rec["reinit"] = record
@@ -340,22 +404,34 @@ class _Policy:
             record["source"] = "sam3"
             started = time.perf_counter()
             try:
-                mask, ms = sam3.segment(t, frame, prompt_mask=self._last_good)
-            except RuntimeError as exc:          # SAM 3 found / selected no instance
+                instances, _, ms = sam3.detect(frame)
+            except RuntimeError as exc:          # SAM 3 found no instance
                 self._sync_call("sam3", "reinit", t, (time.perf_counter() - started) * 1e3)
-                record["failed"] = str(exc)
-                self._reinit_failures += 1
-                self._events.append(f"reinit_failed:sam3@{t}")
+                self._reinit_failed(record, f"reinit_failed:sam3@{t}", str(exc))
                 return None
             self._sync_call("sam3", "reinit", t, ms)
+            # layer 1's pick with a reference: the highest IoU to the last good mask
+            ious = [_overlap(m, self._last_good) for m in instances]
+            pick = int(np.argmax(ious))
+            record.update(sam3_instances=len(instances), picked=pick, pick_iou=ious[pick],
+                          weak_pick=ious[pick] < WEAK_PICK_IOU)
+            if ious[pick] == 0:
+                self._reinit_failed(record, f"reinit_failed:sam3_no_overlap@{t}",
+                                    "no SAM 3 instance overlaps the last good mask")
+                return None
+            if record["weak_pick"]:
+                self._events.append(f"reinit_weak_pick:sam3@{t}")
+            mask = instances[pick]
         else:
             record["source"] = EDGETAM_LAST_GOOD
-            mask, ms = self._edgetam_segment(t, frame, self._last_good)
-            self._sync_call("edgetam", "reinit", t, ms)
+            mask, ms, wait_ms = self._edgetam_call(self._edgetam.segment, t, frame,
+                                                   self._last_good)
+            self._sync_call("edgetam", "reinit", t, ms, wait_ms)
         mask = np.asarray(mask, bool)
         info = method.reinitialize(frame, mask, float(self._clip.timestamps[t]))
         record.update(ms=float(ms), iou_to_last_good=mask_iou(mask, self._last_good),
-                      generation=info.get("generation"), n_features=info.get("n_features"))
+                      generation=info.get("generation"), n_features=info.get("n_features"),
+                      adapter_generation=self._worker.bump_generation())
         self._reinits[record["source"]] += 1
         self._events.append(f"reinit_source:{record['source']}")
         return mask
@@ -372,7 +448,8 @@ class _Policy:
         prompt = np.array(out.silhouette, bool, copy=True)
         job = Job(SEGMENTATION, k, float(self._clip.timestamps[k]),
                   None if out.pose is None else np.array(out.pose, float, copy=True),
-                  self._worker.generation, lambda: self._edgetam_segment(k, frame_k, prompt))
+                  self._worker.generation,
+                  lambda: self._edgetam_call(self._edgetam.segment, k, frame_k, prompt))
         if not self._worker.submit(job):
             self._rec["job_skipped"] = "worker_busy"
             self._jobs["skipped_worker_busy"] += 1
@@ -407,13 +484,21 @@ class SegEveryFrame(_Policy):
     def __init__(self, seg: LiveEdgeTam, sam3: LiveSam3):
         super().__init__(sam3, seg)
 
+    def start(self, clip: Clip) -> np.ndarray:
+        """SAM 3 on frame 0, then EdgeTAM ``start`` prompted with it (ruling Q40): EdgeTAM's
+        start mask is ``mask0``, as in the A8 cache; both calls are startup work."""
+        sam3_mask = super().start(clip)
+        mask, ms = self._edgetam.start(0, clip.frame(0), sam3_mask)
+        self._calls["edgetam"]["sync"] += 1
+        self._frame0["edgetam_start_ms"] = float(ms)
+        self._mask0 = np.asarray(mask, bool)
+        return self._mask0.copy()
+
     def _mask_for(self, t, frame, method):
-        with self._seg_lock:
-            if t == 0:
-                mask, ms = self._edgetam.start(0, frame, self._mask0)
-            else:
-                mask, ms = self._edgetam.step(t, frame)
-        self._sync_call("edgetam", "start" if t == 0 else "step", t, ms)
+        if t == 0:
+            return self._mask0              # the start() output; no second start
+        mask, ms, wait_ms = self._edgetam_call(self._edgetam.step, t, frame)
+        self._sync_call("edgetam", "step", t, ms, wait_ms)
         return mask
 
 
@@ -478,6 +563,7 @@ class SilhouettePlusTriggered(_Policy):
     def _params(self) -> dict:
         return {"trigger": {**TRIGGER, "iou": TRIGGER_IOU, "tau_edge": self._tau_edge,
                             "source": "FROZEN_TRIGGER_PARAMETERS (Exp 5) + spec 8.8"},
+                "reinit_min_gap": TRIGGER["min_gap"],
                 "reinit_model": ("sam3" if self._sam3 is not None
                                  else f"{EDGETAM_LAST_GOOD} (sam3 is None, spec 10)")}
 
@@ -497,6 +583,7 @@ class SilhouettePlusTriggered(_Policy):
 
     def _reset(self) -> None:
         self._last_launch: int | None = None
+        self._last_reinit_attempt: int | None = None
         self._reproj_history: list[float] = []
 
     def _reinit_sam3(self):
@@ -506,11 +593,17 @@ class SilhouettePlusTriggered(_Policy):
         if t == 0:
             return self._mask0
         self._integrate_released(t, method)
-        if method.needs_reinit:
-            return self._reinitialize(t, frame, method, "needs_reinit")
-        if self._lost:
-            return self._reinitialize(t, frame, method, "lost")
-        return None
+        reason = "needs_reinit" if method.needs_reinit else "lost" if self._lost else None
+        if reason is None:
+            return None
+        last = self._last_reinit_attempt
+        if last is not None and t - last < TRIGGER["min_gap"]:      # ruling Q39
+            self._rec["reinit_skipped"] = {"reason": reason, "last_attempt": last}
+            self._reinit_skipped += 1
+            self._events.append(f"reinit_skipped:min_gap@{t}")
+            return None
+        self._last_reinit_attempt = t
+        return self._reinitialize(t, frame, method, reason)
 
     def _reasons(self, diag: dict) -> list[str]:
         reasons = []

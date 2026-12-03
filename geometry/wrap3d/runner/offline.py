@@ -405,7 +405,6 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
     }
     if mask_policy is not None:
         run["mask_source"] = f"{cfg.mask_source}:{mask_policy.name}"
-        run["mask_policy"] = mask_policy.run_params()
     write_json(run_dir / "run.json", run)
 
     random.seed(cfg.seed)
@@ -415,6 +414,7 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
     method.worker = worker
     if mask_policy is not None:
         mask_policy.attach(method, worker)
+        run["mask_policy"] = mask_policy.run_params()   # after attach: e.g. tau_edge is known
     jobs_before_initialize = worker.busy_ms_total
     memory = MemoryMonitor().start()
     t0 = time.perf_counter()
