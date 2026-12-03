@@ -20,11 +20,9 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 from wrap3d.data.davis import load_davis  # noqa: E402
 from wrap3d.data.davis_targets import DAVIS_TARGETS  # noqa: E402
-from wrap3d.data.masks import layer1_models, cache_edgetam_masks  # noqa: E402
+from wrap3d.data.masks import QUAD_REF, layer1_models, cache_edgetam_masks  # noqa: E402
 from wrap3d.data.pot280 import POT_PROMPT, POT_VARIANTS, load_pot  # noqa: E402
 from wrap3d.data.tmt import TMT_CLIPS, load_tmt  # noqa: E402
-
-QUAD_REF = "quad_from_corners"
 
 
 def corner_jobs(dataset: str, names: list[str]) -> list[tuple[str, str]]:

@@ -152,9 +152,14 @@ def resolve_depth(clip: Clip, cfg: RunConfig) -> DepthResult | None:
     return cached_depth(clip, resolve_depth_model(clip, cfg.depth_source))
 
 
-def build_init(clip: Clip, method: WrapMethod, cfg: RunConfig) -> InitData:
-    """Frame-0 ``InitData`` for ``method``; shared by the offline and replay runners."""
-    mask0 = clip.input_masks(cfg.mask_source)[0]
+def build_init(clip: Clip, method: WrapMethod, cfg: RunConfig,
+               mask0: np.ndarray | None = None) -> InitData:
+    """Frame-0 ``InitData`` for ``method``; shared by the offline and replay runners.
+
+    ``mask0`` (a mask policy's frame-0 mask) replaces ``clip.input_masks(cfg.mask_source)[0]``.
+    """
+    if mask0 is None:
+        mask0 = clip.input_masks(cfg.mask_source)[0]
     if mask0 is None:
         raise ValueError(f"{clip.id}: frame 0 needs a mask for initialization")
     mask0 = np.asarray(mask0, bool)
@@ -320,24 +325,50 @@ def prepass_provenance(method, clip: Clip, cfg: RunConfig) -> dict:
 
 # --- runner -----------------------------------------------------------------------
 
-def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path = RUNS_DIR) -> Path:
+def check_mask_policy(cfg: RunConfig, mask_policy) -> None:
+    """A mask policy needs ``cfg.mask_source == POLICY_MASK_SOURCE``, and that source needs one."""
+    from .mask_policy import POLICY_MASK_SOURCE     # mask_policy imports wrap3d.data and methods
+    if mask_policy is not None and cfg.mask_source != POLICY_MASK_SOURCE:
+        raise ValueError(f"a mask policy needs mask_source={POLICY_MASK_SOURCE!r}, "
+                         f"got {cfg.mask_source!r}")
+    if mask_policy is None and cfg.mask_source == POLICY_MASK_SOURCE:
+        raise ValueError(f"mask_source={POLICY_MASK_SOURCE!r} needs a mask_policy")
+
+
+def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path = RUNS_DIR,
+                mask_policy=None) -> Path:
     """Run ``method`` over ``clip`` and write a run directory; returns its path.
 
     Writes ``run.json`` (config and provenance), ``per_frame.jsonl``,
     ``metrics.json``, ``failures/`` and, if ``cfg.write_videos``,
     ``grid.mp4`` (diagnostic) and ``material.mp4`` (presentation).
+
+    ``mask_policy`` (Experiment 8, ``wrap3d.runner.mask_policy``) supplies the masks in
+    place of ``clip.input_masks``: its frame-0 SAM 3 mask is the ``InitData`` mask (that
+    call is added to ``startup_ms``), and per frame the timed region runs
+    ``mask_for``, ``update`` and ``on_result``, so ``update_ms`` / ``foreground_ms``
+    include synchronous segmentation and its jobs count in ``job_ms``. Rows gain
+    ``segmentation`` (the policy's record plus ``method_update_ms``, the update alone);
+    run.json gains ``mask_policy`` (parameters and call summary) and ``mask_source``
+    reads ``mask_policy:<name>``. Without a policy nothing changes.
     """
     if cfg.worker_kind != "deferred":
         raise ValueError("run_offline requires worker_kind='deferred'")
     clip.validate()
-    masks = clip.input_masks(cfg.mask_source)
+    check_mask_policy(cfg, mask_policy)
+    masks = clip.input_masks(cfg.mask_source) if mask_policy is None else None
     landmarks = None
     if cfg.landmark_source is not None:
         if cfg.landmark_source not in clip.landmarks:
             raise ValueError(f"{clip.id}: no landmark source {cfg.landmark_source!r}; "
                              f"have {sorted(clip.landmarks)}")
         landmarks = clip.landmarks[cfg.landmark_source]
-    init = build_init(clip, method, cfg)
+    policy_mask0, policy_start_ms = None, 0.0
+    if mask_policy is not None:
+        p0 = time.perf_counter()
+        policy_mask0 = mask_policy.start(clip)
+        policy_start_ms = (time.perf_counter() - p0) * 1e3
+    init = build_init(clip, method, cfg, mask0=policy_mask0)
     K, depth, placement = init.K, init.depth, init.placement
     dense = clip.dense_gt
     texture = load_texture(cfg.texture)
@@ -372,6 +403,9 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
         "clip_meta": loggable_meta(clip.meta),
         **input_provenance(clip, cfg),
     }
+    if mask_policy is not None:
+        run["mask_source"] = f"{cfg.mask_source}:{mask_policy.name}"
+        run["mask_policy"] = mask_policy.run_params()
     write_json(run_dir / "run.json", run)
 
     random.seed(cfg.seed)
@@ -379,6 +413,8 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
 
     worker = WorkerAdapter(DeferredWorker(cfg.nominal_ms))
     method.worker = worker
+    if mask_policy is not None:
+        mask_policy.attach(method, worker)
     jobs_before_initialize = worker.busy_ms_total
     memory = MemoryMonitor().start()
     t0 = time.perf_counter()
@@ -387,7 +423,7 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
     except BaseException:
         memory.stop()
         raise
-    startup_ms = (time.perf_counter() - t0) * 1e3
+    startup_ms = (time.perf_counter() - t0) * 1e3 + policy_start_ms
     startup_job_ms = max(0.0, worker.busy_ms_total - jobs_before_initialize)
     run.update(prepass_provenance(method, clip, cfg))   # a method reading a pre-pass cache exposes it as .prepass
     write_json(run_dir / "run.json", run)
@@ -424,11 +460,18 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
         with JsonlWriter(run_dir / "per_frame.jsonl") as rows:
             for t in range(clip.n_frames):
                 frame = clip.frame(t)
-                mask = update_mask(masks[t], method, t)
+                if mask_policy is None:
+                    mask = update_mask(masks[t], method, t)
                 worker.prefetch(t, frame_waiting=True)
                 jobs_before = worker.busy_ms_total
                 u0 = time.perf_counter()
+                if mask_policy is not None:
+                    mask = update_mask(mask_policy.mask_for(t, frame, method), method, t)
+                    m0 = time.perf_counter()
                 out = method.update(frame, mask, float(clip.timestamps[t]))
+                if mask_policy is not None:
+                    method_update_ms = (time.perf_counter() - m0) * 1e3
+                    seg_record = mask_policy.on_result(t, frame, out)
                 u_ms = (time.perf_counter() - u0) * 1e3
                 frame_job_ms = max(0.0, worker.busy_ms_total - jobs_before)
                 frame_foreground_ms = max(0.0, u_ms - frame_job_ms)
@@ -585,14 +628,16 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
                 job_ms_series.append(frame_job_ms)
                 render_ms.append(r_ms)
                 composite_ms.append(c_ms)
-                rows.write({"t": t, "coverage": cov, "coverage_gt": cov_gt, "lost": bool(out.lost),
-                            "coverage_uv": coverage_uv,
-                            "landmark_slip_median": frame_slip,
-                            "landmark_slip_uv_secondary_median": secondary_slip,
-                            "update_ms": u_ms, "render_ms": r_ms, "composite_ms": c_ms,
-                            "foreground_ms": frame_foreground_ms, "job_ms": frame_job_ms,
-                            "events": out.events, "diagnostics": out.diagnostics},
-                           max_array_size=MAX_DIAGNOSTIC_ARRAY_SIZE)
+                row = {"t": t, "coverage": cov, "coverage_gt": cov_gt, "lost": bool(out.lost),
+                       "coverage_uv": coverage_uv,
+                       "landmark_slip_median": frame_slip,
+                       "landmark_slip_uv_secondary_median": secondary_slip,
+                       "update_ms": u_ms, "render_ms": r_ms, "composite_ms": c_ms,
+                       "foreground_ms": frame_foreground_ms, "job_ms": frame_job_ms,
+                       "events": out.events, "diagnostics": out.diagnostics}
+                if mask_policy is not None:
+                    row["segmentation"] = {**seg_record, "method_update_ms": method_update_ms}
+                rows.write(row, max_array_size=MAX_DIAGNOSTIC_ARRAY_SIZE)
     finally:
         memory.stop()
         for v in (diag_video, pres_video):
@@ -712,6 +757,8 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
                 "diameter_source": source}
     write_json(run_dir / "metrics.json", metrics)
 
+    if mask_policy is not None:
+        run["mask_policy"] = {**mask_policy.run_params(), "summary": mask_policy.summary()}
     run.update(status="complete", device=device_seen or run["device"],
                video_codec={"grid": diag_video.codec, "material": pres_video.codec}
                if diag_video is not None else None)

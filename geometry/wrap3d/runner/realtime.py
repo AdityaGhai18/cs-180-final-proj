@@ -15,8 +15,8 @@ from ..async_worker import (InterleavedWorker, JobResult, ThreadWorker,
 from ..data.clip import Clip
 from ..metrics import MemoryMonitor
 from ..methods.base import WrapMethod, validate_output
-from .offline import (RunConfig, build_init, loggable_meta, resolve_depth, resolve_K,
-                      update_mask)
+from .offline import (RunConfig, build_init, check_mask_policy, loggable_meta, resolve_depth,
+                      resolve_K, update_mask)
 from .replay import LABEL, arrival
 from .runlog import RUNS_DIR, git_info, make_run_dir, package_versions, write_json
 
@@ -39,17 +39,26 @@ def _result_row(result: JobResult) -> dict:
 
 
 def _one_repeat(clip: Clip, method: WrapMethod, cfg: RunConfig,
-                worker_kind: Literal["thread", "interleaved"], fps: float) -> dict:
-    masks = clip.input_masks(cfg.mask_source)
-    init = build_init(clip, method, cfg)
+                worker_kind: Literal["thread", "interleaved"], fps: float,
+                mask_policy=None) -> dict:
+    policy_mask0, policy_start_ms = None, 0.0
+    if mask_policy is None:
+        masks = clip.input_masks(cfg.mask_source)
+    else:
+        p0 = time.perf_counter()
+        policy_mask0 = mask_policy.start(clip)       # live frame-0 SAM 3, startup work
+        policy_start_ms = (time.perf_counter() - p0) * 1000
+    init = build_init(clip, method, cfg, mask0=policy_mask0)
     base_worker = ThreadWorker(max_pending=1) if worker_kind == "thread" else InterleavedWorker(max_pending=1)
     worker = WorkerAdapter(base_worker)
     # Methods may submit during initialize; attach the adapter first.
     method.worker = worker
+    if mask_policy is not None:
+        mask_policy.attach(method, worker)
 
     t0 = time.perf_counter()
     method.initialize(init)
-    startup_ms = (time.perf_counter() - t0) * 1000
+    startup_ms = (time.perf_counter() - t0) * 1000 + policy_start_ms
     precision = device = None
     timeline: list[dict] = []
     jobs: list[dict] = []
@@ -63,10 +72,18 @@ def _one_repeat(clip: Clip, method: WrapMethod, cfg: RunConfig,
     try:
         # Frame 0 is the startup image, matching ReplayClock's pre-clock frame.
         collect(0, frame_waiting=True)
-        frame0, mask0 = clip.frame(0), update_mask(masks[0], method, 0)
+        frame0 = clip.frame(0)
+        if mask_policy is None:
+            mask0 = update_mask(masks[0], method, 0)
         before = worker.busy_ms_total
         u0 = time.perf_counter()
+        if mask_policy is not None:
+            mask0 = update_mask(mask_policy.mask_for(0, frame0, method), method, 0)
+            m0 = time.perf_counter()
         out0 = method.update(frame0, mask0, float(clip.timestamps[0]))
+        if mask_policy is not None:
+            seg_record = {**mask_policy.on_result(0, frame0, out0),
+                          "method_update_ms": (time.perf_counter() - m0) * 1000}
         update0_ms = (time.perf_counter() - u0) * 1000
         validate_output(out0, mask0, frame_shape=frame0.shape[:2])
         precision = out0.diagnostics.get("precision")
@@ -80,6 +97,8 @@ def _one_repeat(clip: Clip, method: WrapMethod, cfg: RunConfig,
                          "update_ms": update0_ms, "foreground_ms": update0_ms,
                          "job_ms": max(0.0, worker.busy_ms_total - before),
                          "events": list(out0.events)})
+        if mask_policy is not None:
+            timeline[-1]["segmentation"] = seg_record
 
         clock_start = time.perf_counter()
         next_frame = 1
@@ -95,11 +114,19 @@ def _one_repeat(clip: Clip, method: WrapMethod, cfg: RunConfig,
                 skipped.extend(range(next_frame, newest))
             k = newest
             frame = clip.frame(k)
-            mask = update_mask(masks[k], method, k)
+            if mask_policy is None:
+                mask = update_mask(masks[k], method, k)
             collect(k, frame_waiting=True)
             busy_before = worker.busy_ms_total
             update_start = time.perf_counter()
+            if mask_policy is not None:
+                # Synchronous segmentation and late-mask integration are in the timed region.
+                mask = update_mask(mask_policy.mask_for(k, frame, method), method, k)
+                m0 = time.perf_counter()
             out = method.update(frame, mask, float(clip.timestamps[k]))
+            if mask_policy is not None:
+                seg_record = {**mask_policy.on_result(k, frame, out),
+                              "method_update_ms": (time.perf_counter() - m0) * 1000}
             update_finish = time.perf_counter()
             update_ms = (update_finish - update_start) * 1000
             validate_output(out, mask, frame_shape=frame.shape[:2])
@@ -124,6 +151,8 @@ def _one_repeat(clip: Clip, method: WrapMethod, cfg: RunConfig,
                              "latency_ms": (update_finish - actual_arrival) * 1000,
                              "update_ms": update_ms, "foreground_ms": update_ms,
                              "job_ms": frame_job_ms, "events": list(out.events)})
+            if mask_policy is not None:
+                timeline[-1]["segmentation"] = seg_record
             next_frame = k + 1
 
         stream_end = time.perf_counter()
@@ -139,7 +168,8 @@ def _one_repeat(clip: Clip, method: WrapMethod, cfg: RunConfig,
         latencies = [row["latency_ms"] for row in timeline[1:]
                      if row["latency_ms"] is not None]
         n_steps = len(timeline) - 1
-        return {"fps": (n_steps * 1000 / wall_ms) if wall_ms > 0 else 0.0,
+        policy_summary = {} if mask_policy is None else {"mask_policy": mask_policy.summary()}
+        return {**policy_summary, "fps": (n_steps * 1000 / wall_ms) if wall_ms > 0 else 0.0,
                 "latency_p50_ms": float(np.percentile(latencies, 50)) if latencies else 0.0,
                 "latency_p95_ms": float(np.percentile(latencies, 95)) if latencies else 0.0,
                 "startup_ms": startup_ms, "budget_ms_per_100":
@@ -158,21 +188,31 @@ def _one_repeat(clip: Clip, method: WrapMethod, cfg: RunConfig,
 def run_realtime(clip: Clip, method: WrapMethod, cfg: RunConfig,
                  worker_kind: Literal["thread", "interleaved"] = "thread",
                  repeats: int = 3, fps: float = 30.0,
-                 out_root: Path = RUNS_DIR) -> Path:
-    """Play a clip against wall-clock arrivals and write timing plus provenance."""
+                 out_root: Path = RUNS_DIR, mask_policy=None) -> Path:
+    """Play a clip against wall-clock arrivals and write timing plus provenance.
+
+    ``mask_policy`` supplies the masks as in ``run_offline`` (each repeat restarts it,
+    frame-0 SAM 3 included in ``startup_ms``); its segmentation, synchronous or as jobs on
+    the repeat's worker, is inside the timed region, so fps and latency include it.
+    Timeline rows gain ``segmentation``; each repeat gains ``mask_policy`` (the call
+    summary); realtime.json gains ``mask_policy`` (parameters and ``per_repeat``
+    summaries) and ``mask_source`` reads ``mask_policy:<name>``.
+    """
     if worker_kind not in ("thread", "interleaved"):
         raise ValueError("worker_kind must be 'thread' or 'interleaved'")
     if repeats < 1 or fps <= 0:
         raise ValueError("repeats and fps must be positive")
     clip.validate()
-    clip.input_masks(cfg.mask_source)
+    check_mask_policy(cfg, mask_policy)
+    if mask_policy is None:
+        clip.input_masks(cfg.mask_source)
     K = resolve_K(clip, cfg, method.needs_K)
     depth = resolve_depth(clip, cfg)
     landmarks = clip.landmarks.get(cfg.landmark_source) if cfg.landmark_source else None
     per_repeat = []
     for _ in range(repeats):
         with MemoryMonitor() as memory:
-            repeat = _one_repeat(clip, method, cfg, worker_kind, fps)
+            repeat = _one_repeat(clip, method, cfg, worker_kind, fps, mask_policy)
         repeat["memory"] = memory.result()
         per_repeat.append(repeat)
     mps = [r["memory"]["peak_mps_driver_mb"] for r in per_repeat
@@ -209,6 +249,10 @@ def run_realtime(clip: Clip, method: WrapMethod, cfg: RunConfig,
         "per_job": [repeat["per_job"] for repeat in per_repeat],
         **git_info(), "versions": package_versions(),
     }
+    if mask_policy is not None:
+        doc["mask_source"] = f"{cfg.mask_source}:{mask_policy.name}"
+        doc["mask_policy"] = {**mask_policy.run_params(),
+                              "per_repeat": [r["mask_policy"] for r in per_repeat]}
     doc["nominal_ms"] = measure_nominal_ms(doc)
     doc["config"]["nominal_ms"] = doc["nominal_ms"]
     write_json(run_dir / "realtime.json", doc)

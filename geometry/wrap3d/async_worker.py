@@ -211,7 +211,13 @@ def stale(result: JobResult, current_generation: int,
 
 
 class WorkerAdapter:
-    """Method-facing worker wrapper that buffers ready results and discards stale ones."""
+    """Method-facing worker wrapper that buffers ready results and discards stale ones.
+
+    A job kind can be ``reserve``d for another consumer sharing the run's worker (Experiment
+    8's mask policy reserves ``"segmentation"``): ``poll`` then never returns that kind,
+    and only ``take(kind)`` does, so a method polling the same adapter cannot consume
+    (or lose) the reserved results. Nothing is reserved by default.
+    """
 
     def __init__(self, worker: Worker):
         self.worker = worker
@@ -220,6 +226,8 @@ class WorkerAdapter:
         self._ready: list[JobResult] = []
         self._completed: list[JobResult] = []
         self._events: list[str] = []
+        self._reserved: set[str] = set()
+        self._discarded_reserved: list[JobResult] = []
 
     @property
     def busy_ms_total(self) -> float:
@@ -265,14 +273,39 @@ class WorkerAdapter:
             if reason is None:
                 self._ready.append(result)
             else:
-                self._events.append(f"async_discarded:{reason}")
+                self._discard(result, reason)
         return self._revalidate_ready()
 
     def poll(self, now_frame: int, *, frame_waiting: bool = True) -> list[JobResult]:
+        """Ready results of every kind not ``reserve``d; reserved kinds stay buffered."""
         self.prefetch(now_frame, frame_waiting=frame_waiting)
         ready = self._revalidate_ready()
-        self._ready = []
-        return ready
+        self._ready = [r for r in ready if r.job.kind in self._reserved]
+        return [r for r in ready if r.job.kind not in self._reserved]
+
+    def reserve(self, kind: str) -> None:
+        """Keep ``kind``'s results out of ``poll``; collect them with ``take(kind)``."""
+        self._reserved.add(str(kind))
+
+    def take(self, kind: str) -> tuple[list[JobResult], list[JobResult]]:
+        """``(ready, discarded)`` results of a reserved ``kind``, removed from the buffers.
+
+        Collects nothing new from the worker (``prefetch``/``poll`` do). ``discarded`` are
+        the kind's results dropped as stale since the last ``take`` (each also produced an
+        ``async_discarded:<reason>`` event), so the consumer can account for its jobs.
+        """
+        if kind not in self._reserved:
+            raise ValueError(f"job kind {kind!r} is not reserved; call reserve({kind!r}) first")
+        ready = self._revalidate_ready()
+        self._ready = [r for r in ready if r.job.kind != kind]
+        discarded = [r for r in self._discarded_reserved if r.job.kind == kind]
+        self._discarded_reserved = [r for r in self._discarded_reserved if r.job.kind != kind]
+        return [r for r in ready if r.job.kind == kind], discarded
+
+    def _discard(self, result: JobResult, reason: str) -> None:
+        self._events.append(f"async_discarded:{reason}")
+        if result.job.kind in self._reserved:
+            self._discarded_reserved.append(result)
 
     def _revalidate_ready(self) -> list[JobResult]:
         ready = []
@@ -281,7 +314,7 @@ class WorkerAdapter:
             if reason is None:
                 ready.append(result)
             else:
-                self._events.append(f"async_discarded:{reason}")
+                self._discard(result, reason)
         self._ready = ready
         return ready.copy()
 

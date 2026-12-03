@@ -109,9 +109,8 @@ class LiveSam3:
             self.device = str(device if device is not None else getattr(detector, "device", "unreported"))
         self.detector = detector
 
-    def segment(self, frame_idx: int, frame: np.ndarray,
-                prompt_mask: np.ndarray | None = None) -> tuple[np.ndarray, float]:
-        del frame_idx
+    def detect(self, frame: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+        """All SAM 3 instances for the prompt: ``(masks (N,H,W) bool, scores (N,), ms)``."""
         instances, scores, seconds = self.detector.detect(frame, self.prompt)
         instances = np.asarray(instances, bool)
         scores = np.asarray(scores, np.float64).reshape(-1)
@@ -121,10 +120,16 @@ class LiveSam3:
             raise ValueError(f"SAM 3 masks are {instances.shape[1:]}, frame is {frame.shape[:2]}")
         if len(instances) == 0:
             raise RuntimeError(f"SAM 3 found no instance for prompt {self.prompt!r}")
+        return instances, scores, 1000.0 * float(seconds)
+
+    def segment(self, frame_idx: int, frame: np.ndarray,
+                prompt_mask: np.ndarray | None = None) -> tuple[np.ndarray, float]:
+        del frame_idx
+        instances, scores, ms = self.detect(frame)
         reference = None if prompt_mask is None else np.asarray(prompt_mask, bool)
         if reference is not None and reference.shape != frame.shape[:2]:
             raise ValueError("prompt_mask and frame must have the same height and width")
         selected, _ = self.detector.pick(instances, scores, reference=reference)
         if selected is None:
             raise RuntimeError(f"SAM 3 selected no instance for prompt {self.prompt!r}")
-        return np.asarray(selected, bool), 1000.0 * float(seconds)
+        return np.asarray(selected, bool), ms

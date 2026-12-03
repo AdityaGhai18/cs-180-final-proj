@@ -22,6 +22,9 @@ from .clip import Clip
 MASK_CACHE = Path(__file__).resolve().parents[2] / "data" / "cache" / "masks"
 LAYER1 = Path(__file__).resolve().parents[3] / "realtime_tracking"
 EDGETAM_SOURCE = "edgetam_cached"
+# SAM 3 instance-selection reference for clips with no gt instance mask (TMT, POT): the
+# filled corner quad on frame 0, a labelled control (scripts/cache_masks.py).
+QUAD_REF = "quad_from_corners"
 ALLOW_DOWNLOAD_ENV = "WRAP3D_ALLOW_DOWNLOAD"   # same opt-in as wrap3d.depth
 WEAK_PICK_IOU = 0.5
 # Layer 1's checkpoints (tracking/methods.py, sam3_utils.py), probed in the local HF cache.
@@ -159,6 +162,43 @@ def _iou(a: np.ndarray, b: np.ndarray) -> float:
     return 1.0 if union == 0 else float(np.logical_and(a, b).sum() / union)
 
 
+def select_sam3_instance(clip: Clip, instances, scores, prompt: str,
+                         iou_ref: str = "gt") -> tuple[int, dict]:
+    """The mask cache's frame-0 SAM 3 instance choice (shared with Experiment 8's policies).
+
+    The instance with the highest IoU to ``clip.masks[iou_ref][0]`` when the clip has that
+    mask, labelled ``"max IoU to <iou_ref> frame 0"``; otherwise the highest-scoring one,
+    ``"max score"``. A best IoU below 0.5 is logged and recorded as ``weak_pick``; an IoU
+    of 0 raises. Returns ``(index, record)``; the record holds ``sam3_instances``,
+    ``sam3_scores``, ``pick_rule``, ``picked``, ``pick_iou``, ``weak_pick`` and
+    ``iou_to_gt_frame0``, as written to the cache meta.
+    """
+    inst = np.asarray(instances, bool)
+    scores = np.asarray(scores, np.float64).reshape(-1)
+    gt0 = np.asarray(clip.masks[iou_ref][0], bool) if iou_ref in clip.masks else None
+    if gt0 is not None:
+        ious = [_iou(m, gt0) for m in inst]
+        pick = int(np.argmax(ious))
+        rule = f"max IoU to {iou_ref} frame 0"
+        pick_iou = ious[pick]
+        if pick_iou == 0:
+            raise RuntimeError(f"{clip.id}: no SAM 3 instance overlaps the {iou_ref} mask on frame 0 "
+                               f"(prompt {prompt!r}, {len(inst)} instances)")
+        weak = pick_iou < WEAK_PICK_IOU
+        if weak:
+            log.warning("%s: weak SAM 3 pick for prompt %r: best IoU to %s frame 0 is %.3f (< %.1f)",
+                        clip.id, prompt, iou_ref, pick_iou, WEAK_PICK_IOU)
+    else:
+        ious, pick, rule = None, int(np.argmax(scores)), "max score"
+        pick_iou, weak = None, None
+    return pick, {
+        "sam3_instances": len(inst), "sam3_scores": [float(s) for s in scores],
+        "pick_rule": rule, "picked": pick,
+        "pick_iou": None if pick_iou is None else float(pick_iou), "weak_pick": weak,
+        "iou_to_gt_frame0": None if ious is None else [float(v) for v in ious],
+    }
+
+
 def cache_edgetam_masks(clip: Clip, prompt: str, *, device=None, detector=None, tracker=None,
                         root: Path = MASK_CACHE, iou_ref: str = "gt",
                         source: str = EDGETAM_SOURCE) -> list[np.ndarray]:
@@ -184,22 +224,7 @@ def cache_edgetam_masks(clip: Clip, prompt: str, *, device=None, detector=None, 
     inst, scores, sam_s = detector.detect(frame0, prompt)
     if len(inst) == 0:
         raise RuntimeError(f"{clip.id}: SAM 3 found no instance for prompt {prompt!r}")
-    gt0 = np.asarray(clip.masks[iou_ref][0], bool) if iou_ref in clip.masks else None
-    if gt0 is not None:
-        ious = [_iou(m, gt0) for m in inst]
-        pick = int(np.argmax(ious))
-        rule = f"max IoU to {iou_ref} frame 0"
-        pick_iou = ious[pick]
-        if pick_iou == 0:
-            raise RuntimeError(f"{clip.id}: no SAM 3 instance overlaps the {iou_ref} mask on frame 0 "
-                               f"(prompt {prompt!r}, {len(inst)} instances)")
-        weak = pick_iou < WEAK_PICK_IOU
-        if weak:
-            log.warning("%s: weak SAM 3 pick for prompt %r: best IoU to %s frame 0 is %.3f (< %.1f)",
-                        clip.id, prompt, iou_ref, pick_iou, WEAK_PICK_IOU)
-    else:
-        ious, pick, rule = None, int(np.argmax(scores)), "max score"
-        pick_iou, weak = None, None
+    pick, choice = select_sam3_instance(clip, inst, scores, prompt, iou_ref)
     init = np.asarray(inst[pick], bool)
 
     out_dir = _clip_dir(clip.id, root)
@@ -219,11 +244,7 @@ def cache_edgetam_masks(clip: Clip, prompt: str, *, device=None, detector=None, 
     save_masks(clip.id, source, masks, ms=ms, root=root)
     meta = {
         "clip_id": clip.id, "prompt": prompt, "device": dev, "sam3_seconds": float(sam_s),
-        "sam3_instances": len(inst), "sam3_scores": [float(s) for s in scores],
-        "pick_rule": rule, "picked": pick,
-        "pick_iou": None if pick_iou is None else float(pick_iou), "weak_pick": weak,
-        "iou_to_gt_frame0": None if ious is None else [float(v) for v in ious],
-        "edgetam_ms": ms,
+        **choice, "edgetam_ms": ms,
     }
     _meta_path(clip.id, source, root).write_text(json.dumps(meta, indent=2))
     return masks
