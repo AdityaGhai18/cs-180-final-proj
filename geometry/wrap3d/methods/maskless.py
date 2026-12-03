@@ -19,13 +19,21 @@ frame may be ``mask=None``.
    is the identity pose, ``O = C_0``, so its frame-0 projection is ``project(K, X)``,
    the projection ``uv_ref`` is built from), the predicted gray is the frame-0 gray
    bilinearly sampled there times the luminance gain. Pixels with no frame-0
-   reference cannot be checked and are never marked. A pixel is occluded when
-   ``|gray - predicted| > tau_occ`` (gray levels, 0-255); the map is then cleaned
-   with a 5 px-radius disc (``CLEANUP_PX``), closed first and then opened
-   (``CLEANUP_ORDER``), and limited to the silhouette. The order matters: a uniform
-   occluder over a textured object matches the texture at many pixels, so the raw map
-   is speckled and an opening first erases it (on the dev clip, open-then-close leaves
-   the card shown for ~126 frames at every tau_occ in 5-10, close-then-open 5-28).
+   reference cannot be checked and are never marked. Misregistration tolerance
+   (ruling Q33): the prediction image's 3x3 minimum and maximum (grey erosion and
+   dilation over the pixels that have a reference) bound each pixel's expected gray,
+   and its difference is the distance of the current gray from ``[min, max]`` (0
+   inside). A pixel is occluded when that difference > ``tau_occ`` (gray levels,
+   0-255). Without the tolerance, sub-pixel pose error and resampling on a turning
+   textured surface exceed any useful ``tau_occ`` (F1 finding: at tau_occ = 6, the
+   shown region of plane_turntable fell to ~55% of the mask).
+   The map is then cleaned with a 5 px-radius disc (``CLEANUP_PX``), closed first and
+   then opened (``CLEANUP_ORDER``), and limited to the silhouette. DELIBERATE
+   DEVIATION (ruling Q34) from spec 8.8's wording "open and close": a uniform occluder
+   over a textured object matches the texture at many pixels, so the raw map is
+   speckled and an opening first erases it. Measured on the dev clip (before Q33):
+   open-then-close left the card shown for ~126 consecutive frames at every tau_occ in
+   5-10; close-then-open, 5-28.
    Gain (ruling Q29): the gain applied at frame t is the median ratio of the gray to
    the frame-0 prediction at frame t-1, over pixels that were valid at t-1
    (silhouette, not occluded, not persisted-occluded, with a reference, inside the
@@ -78,7 +86,10 @@ transform; NaN when lost or with no edges), ``occluded_frac`` ((occluded ∪ per
 Thresholds: ``tau_occ`` and ``tau_edge`` (the edge chamfer trigger threshold, used by
 F2's trigger, not by ``update``) default to the frozen
 ``data/cache/exp8_thresholds.json``; construction raises if it is missing and a
-threshold was not given. ``tune_thresholds`` produces it (ruling Q31).
+threshold was not given. ``tune_thresholds`` produces it (rulings Q31, Q33) from two
+development clips: the static ``asymmetric_occlude_return_long_seed0`` and the turning
+``asymmetric_turntable_seed0``. ``aux["occluded"]`` holds each non-lost frame's
+occluded map (appearance and persisted, within the silhouette).
 """
 from __future__ import annotations
 
@@ -102,15 +113,19 @@ from .pnp import PnPMethod, _bilinear, _positive, fixed_render_output
 THRESHOLDS_PATH = Path(__file__).resolve().parents[2] / "data" / "cache" / "exp8_thresholds.json"
 GATE_DILATE_PX = 5
 CLEANUP_PX = 5
-CLEANUP_ORDER = (cv2.MORPH_CLOSE, cv2.MORPH_OPEN)
+CLEANUP_ORDER = (cv2.MORPH_CLOSE, cv2.MORPH_OPEN)   # deliberate deviation from "open and close" (Q34)
 REINIT_IOU = 0.5
 HISTORY = 30
 VOXEL_FRAC = 0.01
 MIN_REF_GRAY = 5.0
+BIG = 1e6   # fill for pixels without a reference in the 3x3 min/max
 CANNY_THRESHOLDS = (50, 150)
-DEV_CLIP = "asymmetric_occlude_return_long_seed0"
-TAU_OCC_GRID = (4.0, 5.0, 6.0, 8.0, 10.0, 15.0, 20.0, 30.0, 40.0, 60.0, 80.0)
-MAX_FALSE_OCCLUDED = 0.01   # tuning eligibility: mean false-occluded fraction on free frames
+DEV_CLIP = "asymmetric_occlude_return_long_seed0"          # static object, card occluder
+MOVING_DEV_CLIP = "asymmetric_turntable_seed0"             # turning object, no occluder
+TAU_OCC_GRID = (4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 25.0, 30.0, 40.0, 50.0, 60.0, 70.0,
+                80.0, 100.0)
+MAX_FALSE_MOVING = 0.05   # Q33 constraints on the mean false-occluded fraction
+MAX_FALSE_STATIC = 0.01
 EDGE_IOU_MIN = 0.8
 EDGE_PERCENTILE = 95
 
@@ -144,7 +159,7 @@ def load_thresholds(path: Path | None = None) -> dict:
         raise FileNotFoundError(
             f"{path} not found: pnp_maskless thresholds were never frozen. Run "
             "`python scripts/tune_exp8.py` (tune_thresholds on "
-            f"{DEV_CLIP}) or pass tau_occ and tau_edge explicitly.")
+            f"{DEV_CLIP} and {MOVING_DEV_CLIP}) or pass tau_occ and tau_edge explicitly.")
     rec = json.loads(path.read_text())
     for key in ("tau_occ", "tau_edge"):
         if not isinstance(rec.get(key), (int, float)):
@@ -284,8 +299,18 @@ class PnPMasklessMethod(PnPMethod):
             ref[vis0] = _bilinear(self._gray0[..., None], project(self._K, P[vis0]))[:, 0]
         has_ref = np.isfinite(ref)
         cur = fs["gray"][sil].astype(np.float64)
-        with np.errstate(invalid="ignore"):
-            raw_px = has_ref & (np.abs(cur - self._gain * ref) > self.tau_occ)
+        # Misregistration tolerance (Q33): the gain-scaled prediction's 3x3 min and max;
+        # a pixel's difference is its distance from that range (0 inside it). Pixels with
+        # no reference take no part in their neighbours' range.
+        pred = np.zeros(sil.shape, np.float32)
+        ref_map = np.zeros(sil.shape, bool)
+        pred[sil] = np.where(has_ref, self._gain * ref, 0.0)
+        ref_map[sil] = has_ref
+        box = np.ones((3, 3), np.uint8)
+        lo = cv2.erode(np.where(ref_map, pred, np.float32(BIG)), box)[sil].astype(np.float64)
+        hi = cv2.dilate(np.where(ref_map, pred, np.float32(-BIG)), box)[sil].astype(np.float64)
+        diff = np.maximum(np.maximum(lo - cur, cur - hi), 0.0)
+        raw_px = has_ref & (diff > self.tau_occ)
         raw = np.zeros(sil.shape, np.uint8)
         raw[sil] = raw_px
         k = _disc(CLEANUP_PX)
@@ -335,6 +360,7 @@ class PnPMasklessMethod(PnPMethod):
         diag["persisted_occluded_px"] = int(persisted.sum())
         diag["edge_chamfer_px"] = edge_chamfer_px(sil, fs["gray"])
         out.silhouette = sil
+        out.aux["occluded"] = (occ | persisted) & sil
         out.pose = T.copy()
         out.diagnostics = diag
         return self._with_object_placement(out)
@@ -405,92 +431,141 @@ class PnPMasklessMethod(PnPMethod):
                 "timestamp": float(timestamp)}
 
 
-# --- threshold tuning (ruling Q31) ----------------------------------------------------
+# --- threshold tuning (rulings Q31, Q33) ----------------------------------------------
 
 def _maskless_pass(clip, method: PnPMasklessMethod, cfg) -> list[dict]:
-    """Run ``method`` maskless after frame 0; per frame the values tuning scores."""
+    """Run ``method`` maskless after frame 0; per frame the values tuning scores.
+
+    ``false_frac``: occluded and GT-visible pixels over silhouette and GT-mask pixels
+    (Q33). The occlusion error flags need the clip's ``silhouette_gt``/``occluder_gt``.
+    """
     from ..runner.offline import build_init
     from ..metrics.occlusion import occlusion_frame
     method.initialize(build_init(clip, method, cfg))
     gt = clip.masks["gt"]
-    sil_gt, occluder = clip.masks["silhouette_gt"], clip.masks["occluder_gt"]
+    sil_gt, occluder = clip.masks.get("silhouette_gt"), clip.masks.get("occluder_gt")
     rows = []
     for t in range(clip.n_frames):
         mask = np.asarray(gt[0], bool) if t == 0 else None
         out = method.update(clip.frame(t), mask, float(clip.timestamps[t]))
-        cov_valid = np.zeros_like(out.valid) if out.lost else out.valid
-        s, o = np.asarray(sil_gt[t], bool), np.asarray(occluder[t], bool)
-        has, err = occlusion_frame(cov_valid, o, s)
-        sil = out.silhouette if out.silhouette is not None else np.zeros_like(out.valid)
-        rows.append({"t": t, "lost": out.lost, "has_occluded": has, "in_error": err,
-                     "occluded_frac": out.diagnostics["occluded_frac"],
-                     "edge_chamfer_px": out.diagnostics["edge_chamfer_px"],
-                     "iou_gt": mask_iou(sil, np.asarray(gt[t], bool))})
+        g = np.asarray(gt[t], bool)
+        row = {"t": t, "lost": out.lost, "has_occluded": False, "in_error": False,
+               "false_frac": float("nan"), "iou_gt": 0.0,
+               "edge_chamfer_px": out.diagnostics["edge_chamfer_px"]}
+        if sil_gt is not None and occluder is not None:
+            cov_valid = np.zeros_like(out.valid) if out.lost else out.valid
+            row["has_occluded"], row["in_error"] = occlusion_frame(
+                cov_valid, np.asarray(occluder[t], bool), np.asarray(sil_gt[t], bool))
+        if not out.lost:
+            sil = out.silhouette
+            visible = sil & g
+            if visible.any():
+                row["false_frac"] = float((out.aux["occluded"] & g).sum() / visible.sum())
+            row["iou_gt"] = mask_iou(sil, g)
+        rows.append(row)
     return rows
 
 
-def tune_thresholds(dev_clip, *, grid=TAU_OCC_GRID, depth_source: str = "depthpro",
-                    controls: dict | None = None, mapping: str = "projection") -> dict:
-    """Tune ``tau_occ`` and ``tau_edge`` on a development clip (ruling Q31).
+def _mean_false(rows, *, occluder_free_only: bool = False) -> tuple[float, int]:
+    vals = [r["false_frac"] for r in rows[1:]
+            if not r["lost"] and np.isfinite(r["false_frac"])
+            and not (occluder_free_only and r["has_occluded"])]
+    return (float(np.mean(vals)) if vals else float("nan")), len(vals)
 
-    ``tau_occ``: each grid value runs the method maskless after frame 0; the winner
-    minimises the occlusion error duration (longest run, the runner's
-    ``occlusion_frame`` rule with lost frames counting as empty), ties broken by the
-    lowest mean ``occluded_frac`` on non-lost frames >= 1 with no occluded part
-    (false-occluded fraction), then the lower ``tau_occ``. Candidates whose
-    false-occluded fraction exceeds ``MAX_FALSE_OCCLUDED`` (1%) are not eligible: below
-    the noise floor the check marks the whole object occluded, which trivially zeroes
-    the error duration (on the dev clip, tau_occ = 4 marks 27% of the free object). ``tau_edge``: the p95 of
-    ``edge_chamfer_px`` over the winner's non-lost frames >= 1 whose silhouette IoU
-    with the GT mask is >= 0.8. GT masks are used here only (a development clip).
-    Returns the record ``freeze_thresholds`` writes.
+
+def _healthy_chamfers(rows) -> list[float]:
+    return [r["edge_chamfer_px"] for r in rows[1:]
+            if not r["lost"] and r["iou_gt"] >= EDGE_IOU_MIN and np.isfinite(r["edge_chamfer_px"])]
+
+
+def tune_thresholds(occlude_clip, moving_clip, *, grid=TAU_OCC_GRID, depth_source: str = "depthpro",
+                    controls=None, mapping: str = "projection") -> dict:
+    """Tune ``tau_occ`` and ``tau_edge`` on two development clips (rulings Q31, Q33).
+
+    ``occlude_clip`` (``asymmetric_occlude_return_long_seed0``: static object, card) and
+    ``moving_clip`` (``asymmetric_turntable_seed0``: turning object, no occluder) each run
+    maskless after frame 0 for every ``tau_occ`` in ``grid``. A candidate is feasible when
+    the moving clip's mean false-occluded fraction is <= ``MAX_FALSE_MOVING`` (5%) and the
+    occlude clip's, over its occluder-free frames, is <= ``MAX_FALSE_STATIC`` (1%); false =
+    occluded and GT-visible over silhouette and GT mask, per non-lost frame >= 1, averaged.
+    Among feasible candidates the winner minimises the occlusion error duration (longest
+    run, the runner's ``occlusion_frame`` rule, lost frames counting as empty) on the
+    occlude clip; ties go to the lower moving-clip false fraction, then the lower tau_occ.
+    With no feasible candidate, the lowest moving-clip false fraction wins and the record
+    says ``constraint_unmet: true``. ``tau_edge``: p95 of ``edge_chamfer_px`` over both
+    clips' healthy frames (non-lost, >= 1, silhouette IoU with the GT mask >= 0.8) at the
+    winner. GT masks are used only here (development clips). ``controls``: None or a
+    callable ``clip -> dict`` (e.g. GT depth for tests). Returns the record
+    ``freeze_thresholds`` writes.
     """
     from ..metrics.occlusion import occlusion_summary
     from ..runner.offline import RunConfig
     from ..runner.runlog import git_info
-    cfg = RunConfig(experiment="exp8_tune", mask_source="gt", landmark_source=None,
-                    write_videos=False, controls=dict(controls or {}),
-                    depth_source=None if depth_source in ("gt_depth", "gt_mesh") else depth_source)
-    candidates, runs = [], {}
-    for tau in grid:
+
+    def cfg(clip):
+        return RunConfig(experiment="exp8_tune", mask_source="gt", landmark_source=None,
+                         write_videos=False, controls=dict(controls(clip) if controls else {}),
+                         depth_source=None if depth_source in ("gt_depth", "gt_mesh") else depth_source)
+
+    def run(clip, tau):
         method = PnPMasklessMethod(tau_occ=tau, tau_edge=math.inf, depth_source=depth_source,
                                    mapping=mapping)
-        rows = _maskless_pass(dev_clip, method, cfg)
-        occ = occlusion_summary([r["has_occluded"] for r in rows], [r["in_error"] for r in rows])
-        free = [r["occluded_frac"] for r in rows[1:] if not r["lost"] and not r["has_occluded"]]
-        false_frac = float(np.mean(free)) if free else float("nan")
-        candidates.append({"tau_occ": float(tau), **occ, "false_occluded_frac": false_frac,
-                           "n_free_frames": len(free),
-                           "lost_frames": int(sum(r["lost"] for r in rows))})
-        runs[float(tau)] = rows
-    for c in candidates:
-        c["eligible"] = bool(c["false_occluded_frac"] <= MAX_FALSE_OCCLUDED)
-    eligible = [c for c in candidates if c["eligible"]]
-    if not eligible:
-        raise ValueError(f"{dev_clip.id}: every tau_occ in {list(grid)} marks more than "
-                         f"{MAX_FALSE_OCCLUDED:.0%} of the unoccluded object occluded")
-    best = min(eligible, key=lambda c: (c["max_run"], c["false_occluded_frac"], c["tau_occ"]))
-    rows = runs[best["tau_occ"]]
-    chamfers = [r["edge_chamfer_px"] for r in rows[1:]
-                if not r["lost"] and r["iou_gt"] >= EDGE_IOU_MIN and np.isfinite(r["edge_chamfer_px"])]
+        return _maskless_pass(clip, method, cfg(clip))
+
+    candidates, runs = [], {}
+    for tau in grid:
+        occ_rows, mov_rows = run(occlude_clip, tau), run(moving_clip, tau)
+        occ = occlusion_summary([r["has_occluded"] for r in occ_rows],
+                                [r["in_error"] for r in occ_rows])
+        static_false, n_static = _mean_false(occ_rows, occluder_free_only=True)
+        moving_false, n_moving = _mean_false(mov_rows)
+        feasible = bool(moving_false <= MAX_FALSE_MOVING and static_false <= MAX_FALSE_STATIC)
+        candidates.append({
+            "tau_occ": float(tau), **occ,
+            "occlude_lost_frames": int(sum(r["lost"] for r in occ_rows)),
+            "occlude_false_frac_free": static_false, "occlude_n_free_frames": n_static,
+            "moving_false_frac": moving_false, "moving_n_frames": n_moving,
+            "moving_lost_frames": int(sum(r["lost"] for r in mov_rows)),
+            "feasible": feasible})
+        runs[float(tau)] = (occ_rows, mov_rows)
+
+    def nan_last(x):
+        return x if np.isfinite(x) else math.inf
+
+    feasible = [c for c in candidates if c["feasible"]]
+    if feasible:
+        best = min(feasible, key=lambda c: (c["max_run"], nan_last(c["moving_false_frac"]),
+                                            c["tau_occ"]))
+    else:
+        best = min(candidates, key=lambda c: (nan_last(c["moving_false_frac"]), c["tau_occ"]))
+    occ_rows, mov_rows = runs[best["tau_occ"]]
+    chamfers = _healthy_chamfers(occ_rows) + _healthy_chamfers(mov_rows)
     if not chamfers:
-        raise ValueError(f"{dev_clip.id}: no frame with silhouette IoU >= {EDGE_IOU_MIN} "
-                         "to set tau_edge")
+        raise ValueError(f"no frame with silhouette IoU >= {EDGE_IOU_MIN} to set tau_edge")
     return {
         "tau_occ": best["tau_occ"],
         "tau_edge": float(np.percentile(chamfers, EDGE_PERCENTILE)),
-        "clip_id": dev_clip.id,
+        "constraint_unmet": not feasible,
+        "clips": {"occlude": occlude_clip.id, "moving": moving_clip.id},
         "depth_source": depth_source,
         "mapping": mapping,
         "grid": [float(g) for g in grid],
+        "constraints": {"max_false_moving": MAX_FALSE_MOVING,
+                        "max_false_occlude_free": MAX_FALSE_STATIC},
         "candidates": candidates,
-        "tau_edge_n_frames": len(chamfers),
-        "selection_rule": ("tau_occ: among candidates whose false-occluded fraction (mean "
-                           "occluded_frac on non-lost frames >= 1 without an occluded part) is <= "
-                           f"{MAX_FALSE_OCCLUDED}, min occlusion error max_run, tie-break lowest "
-                           "false-occluded fraction, then lower tau_occ; "
-                           f"tau_edge: p{EDGE_PERCENTILE} edge_chamfer_px on the "
-                           f"winner's non-lost frames >= 1 with silhouette IoU vs GT >= {EDGE_IOU_MIN}"),
+        "tau_edge_n_frames": {"occlude": len(_healthy_chamfers(occ_rows)),
+                              "moving": len(_healthy_chamfers(mov_rows))},
+        "occlusion_check": ("|gray - [3x3 min, 3x3 max] of gain * frame-0 prediction| > "
+                            f"tau_occ, then close and open with a {CLEANUP_PX} px-radius disc"),
+        "selection_rule": (
+            "feasible: moving-clip mean false-occluded fraction <= "
+            f"{MAX_FALSE_MOVING} and occlude-clip mean over occluder-free frames <= "
+            f"{MAX_FALSE_STATIC} (false = occluded & GT-visible over silhouette & GT mask, per "
+            "non-lost frame >= 1); among feasible, min occlusion error max_run on the occlude "
+            "clip, tie-break lowest moving false fraction, then lower tau_occ; if none feasible, "
+            "lowest moving false fraction (constraint_unmet). tau_edge: p"
+            f"{EDGE_PERCENTILE} edge_chamfer_px pooled over both clips' non-lost frames >= 1 "
+            f"with silhouette IoU vs GT >= {EDGE_IOU_MIN}, at the chosen tau_occ"),
         **git_info(),
         "date": datetime.datetime.now().isoformat(timespec="seconds"),
     }

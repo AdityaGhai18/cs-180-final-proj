@@ -17,8 +17,9 @@ from wrap3d.runner.offline import build_init
 from wrap3d.synthetic.config import tiny_config
 from wrap3d.synthetic.generate import generate_scene
 
-TAU_OCC = 6.0      # explicit test thresholds (the dev-clip tuned tau_occ); the frozen JSON
+TAU_OCC = 70.0     # the frozen tau_occ (rulings Q31/Q33), passed explicitly: the frozen JSON
                    # lives in data/, which is not committed
+TAU_OCC_CARD = 4.0  # a threshold that catches the card but fails Q33's moving-clip constraint
 TAU_EDGE = 5.0
 
 
@@ -78,35 +79,44 @@ def occlude_clip_320(tmp_path_factory):
 
 # --- brief tests ----------------------------------------------------------------------
 
-def _turntable_coverage(clip):
-    """Per frame (silhouette, valid) coverage of the true mask, mask=None after frame 0."""
-    method = _start(clip, _method())
-    sil_cov, valid_cov = [], []
+def _turntable_coverage(clip, tau_occ=TAU_OCC):
+    """Per frame (silhouette coverage, valid coverage, false-occluded fraction) of the true
+    mask, mask=None after frame 0; false = occluded & GT mask over silhouette & GT mask."""
+    method = _start(clip, _method(tau_occ=tau_occ))
+    sil_cov, valid_cov, false = [], [], []
     for t in range(clip.n_frames):
         out = _step(clip, method, t, _gt(clip, 0) if t == 0 else None)
         assert not out.lost
         gt = _gt(clip, t)
         sil_cov.append((out.silhouette & gt).sum() / gt.sum())
         valid_cov.append((out.valid & gt).sum() / gt.sum())
-    return sil_cov, valid_cov
+        false.append((out.aux["occluded"] & gt).sum() / (out.silhouette & gt).sum())
+    return sil_cov, valid_cov, false
 
 
 def test_silhouette_tracks_without_mask(tiny_scene):
     """With mask=None after frame 0, the rendered silhouette covers > 90% of the true mask
     on every frame. A plane: its frame-0 surface is all of it, so a turn reveals nothing
     the model lacks (a curved object's newly visible side is outside the frame-0 mesh)."""
-    sil_cov, _ = _turntable_coverage(tiny_scene("plane", "turntable"))
+    sil_cov, _, _ = _turntable_coverage(tiny_scene("plane", "turntable"))
     assert min(sil_cov) > 0.9, sil_cov
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "F1 finding: tau_occ tuned on the static occlude_return dev clip (6 gray levels) flags "
-    "a turning textured surface as occluded: resampling and shading differences of the "
-    "frame-0 prediction exceed it, and the close-then-open cleanup merges them, so the "
-    "shown region collapses (to ~2% here; ~55% of the mask at 640x480, plane_turntable)."))
-def test_shown_region_covers_turning_object(tiny_scene):
-    _, valid_cov = _turntable_coverage(tiny_scene("plane", "turntable"))
+@pytest.fixture(scope="module")
+def plane_turntable_320(tmp_path_factory):
+    """320x240 plane turning 60 deg over 12 frames (160x120 is too coarse, concern 5)."""
+    cfg = dataclasses.replace(tiny_config("plane", "turntable"), size=(320, 240), f=300.0,
+                              name="small_plane_turntable_seed0")
+    return load_synthetic(generate_scene(cfg, tmp_path_factory.mktemp("exp8_turn_320")))
+
+
+def test_shown_region_covers_turning_object(plane_turntable_320):
+    """At the frozen tau_occ the misregistration-tolerant check (Q33) leaves a turning
+    textured plane shown: measured min valid coverage 0.931 (the silhouette's is 0.934)
+    and no false occlusion. Before Q33 (plain difference, tau_occ = 6) it fell to 0.02."""
+    _, valid_cov, false = _turntable_coverage(plane_turntable_320)
     assert min(valid_cov) > 0.9, valid_cov
+    assert max(false) <= 0.01, false
 
 
 def _input_masks_clip(clip, given):
@@ -126,18 +136,29 @@ def _occlusion_error(clip, method, tmp_path):
 
 
 def test_occlusion_check_marks_card(occlude_clip_320, tmp_path):
+    """The check can catch the card: at TAU_OCC_CARD the occlusion error lasts < 10 frames
+    (measured 5); with the check off the card stays shown for 41."""
     clip = occlude_clip_320
-    occ, rows = _occlusion_error(clip, _method(), tmp_path / "check")
+    occ, rows = _occlusion_error(clip, _method(tau_occ=TAU_OCC_CARD), tmp_path / "check")
     assert occ["n_occluded_frames"] > 30
     assert occ["max_run"] < 10, occ
     # The check really runs: partly covered frames are tracked and mark occluded pixels.
     for t in range(23, 31):
         assert not rows[t]["lost"], t
         assert rows[t]["diagnostics"]["occluded_frac"] > 0.05, t
-    # And it is what keeps the card unshown: with the check disabled the card stays
-    # shown for at least the gate's 10 frames.
     off, _ = _occlusion_error(clip, _method(tau_occ=math.inf), tmp_path / "off")
     assert off["max_run"] >= 10, off
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "Q33 finding: the frozen tau_occ (70) is the lowest value meeting the moving-clip "
+    "constraint (asymmetric_turntable false-occluded <= 5%: shading under the fixed light "
+    "changes with the turn, 0.20 at tau 40, 0.06 at 60, 0.03 at 70), but it no longer "
+    "separates the card from the texture: here max_run 40 vs 41 with the check off (dev "
+    "clip: 111 frames). Catching the card needs tau_occ <= ~4-6 (max_run 5-10)."))
+def test_occlusion_check_marks_card_at_frozen_tau(occlude_clip_320, tmp_path):
+    occ, _ = _occlusion_error(occlude_clip_320, _method(), tmp_path / "frozen")
+    assert occ["max_run"] < 10, occ
 
 
 def _late_run(clip, frac, n=6, k=3):
@@ -338,12 +359,33 @@ def test_stored_frames_are_bounded(occlude_clip):
         assert sil.dtype == bool and xyz.dtype == np.float32 and xyz.shape == (int(sil.sum()), 3)
 
 
-def test_tune_thresholds_small(occlude_clip):
-    rec = tune_thresholds(occlude_clip, grid=(20.0, math.inf), depth_source="gt_depth",
-                          controls=_gt_depth(occlude_clip))
-    assert rec["tau_occ"] == 20.0
-    assert np.isfinite(rec["tau_edge"]) and rec["tau_edge"] > 0
-    assert rec["clip_id"] == occlude_clip.id and len(rec["candidates"]) == 2
+def test_tune_thresholds_small(occlude_clip, tiny_scene):
+    moving = tiny_scene("asymmetric", "turntable")
+    rec = tune_thresholds(occlude_clip, moving, grid=(4.0, 20.0, math.inf),
+                          depth_source="gt_depth", controls=_gt_depth)
+    assert rec["clips"] == {"occlude": occlude_clip.id, "moving": moving.id}
+    assert len(rec["candidates"]) == 3
     for c in rec["candidates"]:
-        assert {"tau_occ", "max_run", "total_frames", "false_occluded_frac"} <= set(c)
+        assert {"tau_occ", "max_run", "occlude_false_frac_free", "moving_false_frac",
+                "feasible"} <= set(c)
+        assert c["feasible"] == (c["moving_false_frac"] <= 0.05
+                                 and c["occlude_false_frac_free"] <= 0.01)
+    by_tau = {c["tau_occ"]: c for c in rec["candidates"]}
+    # The check off marks nothing; a sub-noise threshold marks much of the turning object.
+    assert by_tau[math.inf]["moving_false_frac"] == 0.0 and by_tau[math.inf]["feasible"]
+    assert by_tau[4.0]["moving_false_frac"] > 0.05 and not by_tau[4.0]["feasible"]
+    feasible = [c for c in rec["candidates"] if c["feasible"]]
+    best = min(feasible, key=lambda c: (c["max_run"], c["moving_false_frac"], c["tau_occ"]))
+    assert rec["tau_occ"] == best["tau_occ"] and rec["constraint_unmet"] is False
+    assert np.isfinite(rec["tau_edge"]) and rec["tau_edge"] > 0
+    assert rec["tau_edge_n_frames"]["occlude"] > 0 and rec["tau_edge_n_frames"]["moving"] > 0
     assert "git_commit" in rec and "date" in rec
+
+
+def test_tune_thresholds_records_unmet_constraint(occlude_clip, tiny_scene):
+    moving = tiny_scene("asymmetric", "turntable")
+    rec = tune_thresholds(occlude_clip, moving, grid=(3.0, 4.0), depth_source="gt_depth",
+                          controls=_gt_depth)
+    assert not any(c["feasible"] for c in rec["candidates"])
+    assert rec["constraint_unmet"] is True
+    assert rec["tau_occ"] == min(rec["candidates"], key=lambda c: c["moving_false_frac"])["tau_occ"]
