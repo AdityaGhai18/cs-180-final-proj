@@ -829,6 +829,317 @@ def exp6_report(root: Path) -> tuple[str, int]:
     return "\n\n".join(sections) + "\n", len(enriched)
 
 
+LAYER1_OUTPUTS = Path(__file__).resolve().parents[2] / "realtime_tracking" / "outputs"
+EXP8_COLUMNS = [
+    "clip", "mode", "nominal_kind", "nominal_segmentation_ms", "realtime.fps",
+    "realtime.latency_p50_ms", "realtime.latency_p95_ms", "realtime.startup_ms",
+    "realtime.budget_ms_per_100", "realtime.n_frames_processed", "jandf.JF", "jandf.J",
+    "jandf.F", "slip.median", "slip.p95", "coverage.mean", "coverage_gt.mean", "lost_frac",
+    "pose.rot_deg_median", "pose.rot_deg_p95", "pose.trans_frac_median",
+    "occlusion_error.max_run", "occlusion_error.total_frames", "realtime.peak_rss_mb",
+    "realtime.peak_mps_driver_mb", "quality_run_id", "timing_run_id",
+]
+EXP8_CALL_COLUMNS = [
+    "clip", "mode", "sam3.sync", "sam3.job", "edgetam.sync", "edgetam.job",
+    "jobs.submitted", "jobs.discarded", "jobs.skipped_pending", "late.integrated",
+    "late.discarded", "reinits", "reinit_failures", "reinit_skipped_min_gap",
+    "realtime.sam3.sync", "realtime.edgetam.sync", "realtime.edgetam.job",
+    "realtime.jobs.discarded", "realtime.reinits",
+]
+
+
+def _load_json(path: Path) -> dict | None:
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, json.JSONDecodeError, TypeError):
+        return None
+
+
+def _exp8_runner():
+    import importlib.util
+    import sys
+
+    runner_path = Path(__file__).with_name("run_exp8.py")
+    spec = importlib.util.spec_from_file_location("wrap3d_exp8_report_runner", runner_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot import Experiment 8 runner at {runner_path}")
+    runner = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = runner
+    spec.loader.exec_module(runner)
+    return runner
+
+
+def _exp8_selected_manifest(root: Path, runner, split: str) -> tuple[Path, dict] | None:
+    """Newest complete, unfiltered, non-smoke ``--all`` manifest of this split and protocol."""
+    for path in sorted((Path(root) / "exp8").glob("manifest_*.json"), reverse=True):
+        doc = _load_json(path)
+        if not doc or doc.get("protocol") != runner.PROTOCOL or doc.get("smoke"):
+            continue
+        if (doc.get("split") != split or doc.get("clips_filter") or doc.get("mode") != "all"
+                or doc.get("n_errors") or not doc.get("runs")):
+            continue
+        if all(r.get("timing_status") == "complete" and r.get("quality_status") == "complete"
+               for r in doc["runs"]):
+            return path, doc
+    return None
+
+
+def _exp8_latest_dir(root: Path, clip: str, method: str, label: str, filename: str,
+                     repeats: int | None = None) -> Path | None:
+    """Fallback without a complete manifest: newest run of this exact label."""
+    folder = Path(root) / "exp8" / clip.replace("/", "__") / method
+    for run_dir in sorted((p for p in folder.glob("*") if p.is_dir()),
+                          key=lambda p: p.name, reverse=True):
+        doc = _load_json(run_dir / filename)
+        if not doc or (doc.get("config") or {}).get("label") != label:
+            continue
+        if filename == "run.json" and (doc.get("status") != "complete"
+                                       or not (run_dir / "metrics.json").is_file()):
+            continue
+        if repeats is not None and doc.get("repeats") != repeats:
+            continue
+        return run_dir
+    return None
+
+
+def _counts(summary: dict | None, prefix: str = "") -> dict:
+    summary = summary or {}
+    calls = summary.get("calls") or {}
+    jobs = summary.get("jobs") or {}
+    late = summary.get("late_masks") or {}
+    reinits = summary.get("reinits") or {}
+    out = {f"{prefix}sam3.sync": (calls.get("sam3") or {}).get("sync"),
+           f"{prefix}sam3.job": (calls.get("sam3") or {}).get("job"),
+           f"{prefix}edgetam.sync": (calls.get("edgetam") or {}).get("sync"),
+           f"{prefix}edgetam.job": (calls.get("edgetam") or {}).get("job"),
+           f"{prefix}jobs.submitted": jobs.get("submitted"),
+           f"{prefix}jobs.discarded": jobs.get("discarded"),
+           f"{prefix}jobs.skipped_pending": jobs.get("skipped_pending"),
+           f"{prefix}late.integrated": late.get("integrated"),
+           f"{prefix}late.discarded": (sum(int(late.get(k) or 0) for k in (
+               "stale_generation", "superseded", "too_old", "errors")) if late else None),
+           f"{prefix}reinits": (", ".join(f"{k}:{v}" for k, v in sorted(reinits.items()))
+                                if reinits else ("0" if summary else None)),
+           f"{prefix}reinit_failures": summary.get("reinit_failures"),
+           f"{prefix}reinit_skipped_min_gap": summary.get("reinit_skipped_min_gap")}
+    return out
+
+
+def _median_counts(summaries: list[dict]) -> dict:
+    """Median over realtime repeats of each numeric call count; re-init totals summed per source."""
+    per = [_counts(s, "realtime.") for s in summaries if s]
+    if not per:
+        return {}
+    out = {}
+    for key in per[0]:
+        if key == "realtime.reinits":
+            continue
+        out[key] = _finite_median([p.get(key) for p in per])
+    totals = [sum((s.get("reinits") or {}).values()) for s in summaries if s]
+    out["realtime.reinits"] = _finite_median(totals)
+    return out
+
+
+def _exp8_row(record: dict, runner) -> dict:
+    row = {"clip": record.get("clip"), "mode": record.get("mode"),
+           "method": record.get("method"), "label": record.get("label"),
+           "nominal_kind": record.get("nominal_kind"),
+           "nominal_segmentation_ms": (record.get("nominal_ms") or {}).get("segmentation")}
+    quality_dir = record.get("quality_run_dir")
+    if quality_dir:
+        metrics = _load_json(Path(quality_dir) / "metrics.json") or {}
+        run = _load_json(Path(quality_dir) / "run.json") or {}
+        row.update(_flatten_metrics(metrics))
+        row["quality_run_id"] = Path(quality_dir).name
+        row.update(_counts((run.get("mask_policy") or {}).get("summary")))
+        if row.get("nominal_kind") is None:
+            nominal = (run.get("config") or {}).get("nominal_ms") or {}
+            row["nominal_segmentation_ms"] = nominal.get("segmentation")
+            jobs = str(record.get("mode", "")).startswith("silhouette_plus_")
+            row["nominal_kind"] = ("measured" if nominal.get("segmentation") is not None
+                                   else ("unavailable" if jobs else runner.NO_JOBS_NOMINAL))
+    timing_dir = record.get("timing_run_dir")
+    if timing_dir:
+        doc = _load_json(Path(timing_dir) / "realtime.json") or {}
+        for key in ("fps", "latency_p50_ms", "latency_p95_ms", "startup_ms",
+                    "budget_ms_per_100", "n_frames_processed", "device", "precision"):
+            row[f"realtime.{key}"] = doc.get(key)
+        memory = doc.get("memory") or {}
+        row["realtime.peak_rss_mb"] = memory.get("peak_rss_mb")
+        row["realtime.peak_mps_driver_mb"] = memory.get("peak_mps_driver_mb")
+        row["timing_run_id"] = Path(timing_dir).name
+        row.update(_median_counts((doc.get("mask_policy") or {}).get("per_repeat") or []))
+    return row
+
+
+def _flatten_metrics(metrics: dict) -> dict:
+    out = {}
+    for key, value in metrics.items():
+        if isinstance(value, dict):
+            out.update({f"{key}.{k}": v for k, v in value.items() if not isinstance(v, dict)})
+        else:
+            out[key] = value
+    return out
+
+
+def _exp8_split_rows(root: Path, runner, split: str) -> tuple[list[dict], str]:
+    """Rows for one split: the selected manifest's runs, else the newest run per label."""
+    selected = _exp8_selected_manifest(root, runner, split)
+    if selected is not None:
+        path, manifest = selected
+        return ([_exp8_row(r, runner) for r in manifest["runs"]],
+                f"Rows are pinned to `{path.name}` (newest complete, unfiltered `--all` "
+                f"manifest of the {split} split, protocol `{runner.PROTOCOL}`; models "
+                f"`{json.dumps(manifest.get('models', {}).get('precision'))}` on "
+                f"`{manifest.get('models', {}).get('device')}`, SAM 3 in live loop: "
+                f"{manifest.get('models', {}).get('sam3_in_live_loop')}).")
+    rows = []
+    for spec in runner._matrix_specs([], dev=split == "dev"):
+        if spec.skip_reason:
+            continue
+        for mode in runner.MODES:
+            label = runner._label(spec, mode, runner._intrinsics(spec))
+            record = {"clip": spec.clip_id, "mode": mode.name, "method": mode.method_name,
+                      "label": label}
+            q = _exp8_latest_dir(root, spec.clip_id, mode.method_name, label, "run.json")
+            t = _exp8_latest_dir(root, spec.clip_id, mode.method_name, label,
+                                 "realtime.json", repeats=runner.REPEATS)
+            record.update(quality_run_dir=str(q) if q else None,
+                          timing_run_dir=str(t) if t else None)
+            rows.append(_exp8_row(record, runner))
+    return rows, (f"No complete `--all` manifest of the {split} split with protocol "
+                  f"`{runner.PROTOCOL}` yet: rows are the newest runs carrying each "
+                  "condition's exact label (smoke runs are labelled differently and never "
+                  "match); blank cells are conditions not run.")
+
+
+def _layer1_rows(layer1_dir: Path, rows: list[dict]) -> tuple[list[dict], bool]:
+    from wrap3d.data.davis import davis_clip_id
+
+    ours = {r["clip"]: r for r in rows if r.get("mode") == "seg_every_frame"}
+    out, overlap = [], False
+    for path in sorted(Path(layer1_dir).glob("*/summary.json")):
+        doc = _load_json(path) or {}
+        mode_b = (doc.get("results") or {}).get("B")
+        if not mode_b or doc.get("video") is None:
+            continue
+        clip = davis_clip_id(doc["video"], int(doc.get("object", 1)))
+        if clip not in ours:
+            continue
+        overlap = True
+        row = ours[clip]
+        out.append({"clip": clip, "layer1_source": f"{path.parent.name}/summary.json",
+                    "layer1_prompt": doc.get("prompt"), "layer1_device": doc.get("device"),
+                    "layer1_JF": mode_b.get("J&F"), "ours_JF": row.get("jandf.JF"),
+                    "layer1_fps": mode_b.get("fps"), "ours_fps": row.get("realtime.fps"),
+                    "layer1_latency_p50_ms": mode_b.get("latency_p50_ms"),
+                    "ours_latency_p50_ms": row.get("realtime.latency_p50_ms"),
+                    "layer1_latency_p95_ms": mode_b.get("latency_p95_ms"),
+                    "ours_latency_p95_ms": row.get("realtime.latency_p95_ms"),
+                    "layer1_startup_ms": mode_b.get("startup_ms"),
+                    "ours_startup_ms": row.get("realtime.startup_ms"),
+                    "layer1_frames_shown": mode_b.get("frames_shown"),
+                    "ours_frames_processed": row.get("realtime.n_frames_processed")})
+    return out, overlap
+
+
+def exp8_report(root: Path, layer1_dir: Path = LAYER1_OUTPUTS) -> tuple[str, int]:
+    """Spec 8.8 tables: timing and quality per mode, segmentation calls, occlusion and the
+    layer-1 mode B sanity check (read-only from ``realtime_tracking/outputs``)."""
+    runner = _exp8_runner()
+    from wrap3d.runner.matrix import EVAL_MATRIX
+
+    evaluation, eval_note = _exp8_split_rows(root, runner, "eval")
+    dev, dev_note = _exp8_split_rows(root, runner, "dev")
+    summaries = []
+    for path in sorted((Path(root) / "exp8").glob("manifest_*.json"), reverse=True):
+        manifest = _load_json(path)
+        if not manifest:
+            continue
+        summaries.append({"manifest": path.name, "protocol": manifest.get("protocol"),
+                          "mode": manifest.get("mode"), "split": manifest.get("split"),
+                          "smoke": manifest.get("smoke"),
+                          "clips_filter": " ".join(manifest.get("clips_filter") or []),
+                          "n_complete_timing": manifest.get("n_complete_timing"),
+                          "n_complete_quality": manifest.get("n_complete_quality"),
+                          "n_errors": manifest.get("n_errors"),
+                          "n_skipped": len(manifest.get("skipped") or []),
+                          "timing_gate_passed": manifest.get("timing_gate_passed")})
+    calls = [r for r in evaluation + dev if r.get("quality_run_id") or r.get("timing_run_id")]
+    occlusion = [r for r in evaluation + dev
+                 if "occlude" in str(r.get("clip")) or "bmx-trees" in str(r.get("clip"))]
+    layer1, overlap = _layer1_rows(layer1_dir, evaluation + dev)
+    layer1_note = (
+        "Layer 1's mode B J&F is over the frames it showed under its own 30 fps replay; "
+        "ours is from the offline DeferredWorker run, where every frame is shown (EdgeTAM "
+        "steps on every frame). fps, latency and startup are both live wall-clock "
+        "measurements; ours include the `pnp` wrap on top of segmentation, and startup "
+        "includes frame-0 SAM 3, EdgeTAM start and the method's initialization. Different "
+        "host load and repeats (layer 1: one run) make this a sanity check, not a test.")
+    if not overlap:
+        layer1_note = ("No overlap: none of layer 1's published clips overlap a "
+                       "`seg_every_frame` row here (layer 1 published "
+                       + (", ".join(sorted(p.parent.name for p in
+                                           Path(layer1_dir).glob("*/summary.json")))
+                          or "nothing") + "). " + layer1_note)
+    occlusion_cols = ["clip", "mode", "occlusion_error.max_run", "occlusion_error.total_frames",
+                      "occlusion_error.n_occluded_frames", "jandf.JF", "lost_frac",
+                      "late.integrated", "reinits"]
+    sections = [
+        "# Experiment 8 tables",
+        "Six mask policies per clip (spec 8.8): `seg_every_frame` wraps `pnp` with live "
+        "EdgeTAM every frame (layer 1's mode B); the silhouette modes wrap `pnp_maskless` with "
+        "frame-0 SAM 3 and, for `silhouette_plus_N` / `silhouette_plus_triggered`, EdgeTAM "
+        "`\"segmentation\"` jobs integrated on arrival. All use projection mapping and cached "
+        "Depth Pro depth. `realtime.*` is the median of three ThreadWorker repeats at 30 fps "
+        "with live models (segmentation included in fps, latency and budget); the other "
+        "metrics come from the offline DeferredWorker run with live model calls, whose "
+        "segmentation nominal (`nominal_segmentation_ms`) is measured from that realtime run. "
+        "`jandf.*` scores the shown mask of every frame (given mask on segmentation frames, "
+        "the displayed valid region otherwise; never back-filled).",
+        "Budget caveat: under ThreadWorker a synchronous EdgeTAM call waiting for a running "
+        "job counts in both `update_ms` and `job_ms`; subtract the policy's "
+        "`lock_wait_ms_total` (run.json / realtime.json) to separate the overlap.",
+        markdown_table(summaries, ["manifest", "protocol", "mode", "split", "smoke",
+                                   "clips_filter", "n_complete_timing", "n_complete_quality",
+                                   "n_errors", "n_skipped", "timing_gate_passed"]),
+        "## Evaluation split",
+        eval_note,
+        markdown_table(evaluation, EXP8_COLUMNS),
+        "## Development split",
+        dev_note + " Development clips (seed-0 synthetic scenes, which tuned the "
+        "`pnp_maskless` thresholds, and DAVIS car-shadow) are reported apart from the "
+        "evaluation split.",
+        markdown_table(dev, EXP8_COLUMNS),
+        "## Segmentation calls",
+        "Offline (quality run) call counts by model and by synchronous call or job; "
+        "`realtime.*` are medians over the three repeats (re-inits summed over sources). "
+        "Discards: `jobs.discarded` are segmentation results dropped as stale by the worker "
+        "adapter (pre-re-init or pre-loss); `late.discarded` are late masks the method "
+        "refused (stale generation, superseded, too old, errors).",
+        markdown_table(calls, EXP8_CALL_COLUMNS),
+        "## Occlusion",
+        "Occlusion error duration (`max_run`: longest run of frames with more than 5% of "
+        "the occluded part still shown) on the synthetic `occlude_return` scene. DAVIS "
+        "`bmx-trees` has no occluder ground truth: its rows are for qualitative review "
+        "(J&F and the shown masks), so its occlusion cells stay blank.",
+        markdown_table(occlusion, occlusion_cols),
+        "## Layer-1 mode B sanity check",
+        layer1_note,
+        markdown_table(layer1, ["clip", "layer1_source", "layer1_prompt", "layer1_device",
+                                "layer1_JF", "ours_JF", "layer1_fps", "ours_fps",
+                                "layer1_latency_p50_ms", "ours_latency_p50_ms",
+                                "layer1_latency_p95_ms", "ours_latency_p95_ms",
+                                "layer1_startup_ms", "ours_startup_ms",
+                                "layer1_frames_shown", "ours_frames_processed"]),
+        "## Skipped recording rows",
+        markdown_table([{"clip": s.clip_id, "status": "not run", "reason": s.skip_reason}
+                        for s in EVAL_MATRIX["exp8"] if s.skip_reason],
+                       ["clip", "status", "reason"]),
+    ]
+    return "\n\n".join(sections) + "\n", len(evaluation) + len(dev)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--exp", required=True)
@@ -848,6 +1159,8 @@ def main() -> None:
         doc, n_rows = exp5_report(args.root)
     elif args.exp == "exp6":
         doc, n_rows = exp6_report(args.root)
+    elif args.exp == "exp8":
+        doc, n_rows = exp8_report(args.root)
     else:
         rows = collect_runs(args.exp, args.root, expected=expected)
         columns = DEFAULT_COLUMNS if args.columns is None else args.columns
@@ -876,6 +1189,8 @@ def main() -> None:
         path = args.out / "exp5_tables.md"
     elif args.exp == "exp6":
         path = args.out / "exp6_tables.md"
+    elif args.exp == "exp8":
+        path = args.out / "exp8_tables.md"
     else:
         path = args.out / f"{args.exp}_tables.md"
     path.write_text(doc)

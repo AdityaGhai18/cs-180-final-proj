@@ -93,3 +93,180 @@ def test_quad_from_corners_runs_are_controls(tmp_path):
     assert by[("homography", "quad_from_corners / pot_corners")]["controls"] == "control"
     assert by[("homography", "gt / pot_corners")]["controls"] == ""
     assert by[("bbox", "quad_from_corners / pot_corners")]["controls"] == "control"
+
+
+# --- scripts/report.py --exp exp8 (task F3) ----------------------------------------------
+
+def _report_script():
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    spec = importlib.util.spec_from_file_location("report_under_test", scripts / "report.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _exp8_runner():
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "run_exp8.py"
+    spec = importlib.util.spec_from_file_location("run_exp8_for_report_test", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _exp8_spec(runner, clip_id):
+    return next(s for s in runner.EVAL_MATRIX["exp8"] if s.clip_id == clip_id)
+
+
+def _summary(sam3=1, edgetam_sync=0, edgetam_job=0, reinits=None, discarded=0):
+    return {"calls": {"sam3": {"sync": sam3, "job": 0},
+                      "edgetam": {"sync": edgetam_sync, "job": edgetam_job}},
+            "jobs": {"submitted": edgetam_job, "completed": edgetam_job - discarded,
+                     "discarded": discarded, "skipped_pending": 1, "skipped_worker_busy": 0,
+                     "pending_at_end": 0},
+            "late_masks": {"integrated": edgetam_job - discarded, "stale_generation": 1,
+                           "superseded": 0, "too_old": 0, "errors": 0},
+            "reinits": reinits or {}, "reinit_failures": 0, "reinit_skipped_min_gap": 0}
+
+
+def _exp8_write(root, runner, clip_id, mode, *, fps, jf, run_id, smoke=False,
+                summary=None, metrics_extra=None, nominal=None):
+    spec = _exp8_spec(runner, clip_id)
+    label = runner._label(spec, mode, runner._intrinsics(spec), smoke=smoke)
+    base = root / "exp8" / clip_id.replace("/", "__") / mode.method_name
+    summary = summary or _summary()
+    rt = base / f"{run_id}-rt"
+    rt.mkdir(parents=True)
+    (rt / "realtime.json").write_text(json.dumps({
+        "clip_id": clip_id, "method": mode.method_name, "repeats": 1 if smoke else 3,
+        "worker_kind": "thread", "fps_clock": 30.0, "fps": fps, "latency_p50_ms": 100.0,
+        "latency_p95_ms": 300.0, "startup_ms": 2500.0, "budget_ms_per_100": 900.0,
+        "n_frames_processed": 9, "config": {"label": label},
+        "memory": {"peak_rss_mb": 5000.0, "peak_mps_driver_mb": 7000.0},
+        "nominal_ms": nominal or {},
+        "mask_policy": {"name": mode.name, "models": {"edgetam": {"device": "mps"}},
+                        "per_repeat": [summary] * (1 if smoke else 3)}}))
+    q = base / f"{run_id}-q"
+    q.mkdir(parents=True)
+    (q / "run.json").write_text(json.dumps({
+        "clip_id": clip_id, "method": mode.method_name, "status": "complete",
+        "config": {"label": label, "nominal_ms": nominal or {}},
+        "mask_policy": {"name": mode.name, "summary": summary}}))
+    (q / "metrics.json").write_text(json.dumps({
+        "jandf": {"J": jf, "F": jf, "JF": jf, "n_frames": 40}, "lost_frac": 0.0,
+        "coverage": {"mean": 0.9}, **(metrics_extra or {})}))
+    return {"clip": clip_id, "split": "dev" if spec.dev else "eval", "mode": mode.name,
+            "method": mode.method_name, "label": label, "timing_status": "complete",
+            "quality_status": "complete", "timing_run_dir": str(rt), "timing_run_id": rt.name,
+            "quality_run_dir": str(q), "quality_run_id": q.name,
+            "nominal_kind": "measured" if nominal else runner.NO_JOBS_NOMINAL,
+            "nominal_ms": nominal or {}}
+
+
+def _exp8_manifest(root, runner, rows, *, started, split="dev", smoke=False, mode="all",
+                   clips_filter=()):
+    doc = {"mode": mode, "experiment": "exp8", "protocol": runner.PROTOCOL, "split": split,
+           "smoke": smoke, "started": started, "clips_filter": list(clips_filter),
+           "runs": rows, "errors": [], "n_errors": 0, "skipped": [],
+           "recording_skips": [], "n_complete_timing": len(rows),
+           "n_complete_quality": len(rows),
+           "models": {"device": "mps", "precision": {"sam3": "float16", "edgetam": "float32"},
+                      "sam3_in_live_loop": True}}
+    (root / "exp8").mkdir(parents=True, exist_ok=True)
+    (root / "exp8" / f"manifest_{started}.json").write_text(json.dumps(doc))
+
+
+def _layer1(tmp_path, video="car-shadow", obj=1):
+    d = tmp_path / "layer1" / f"{video}_obj{obj}"
+    d.mkdir(parents=True)
+    (d / "summary.json").write_text(json.dumps({
+        "video": video, "object": obj, "prompt": "a white car", "device": "mps",
+        "results": {"B": {"J&F": 0.9846, "fps": 4.99, "latency_p50_ms": 169.0,
+                          "latency_p95_ms": 408.3, "startup_ms": 2453.0,
+                          "frames_shown": 8}}}))
+    return tmp_path / "layer1"
+
+
+def _car_shadow_dev(root, runner, *, started="20261203-120000", fps=5.5, jf=0.97):
+    seg = runner.MODES[0]
+    plus5 = runner.MODES[2]
+    rows = [
+        _exp8_write(root, runner, "davis/car-shadow", seg, fps=fps, jf=jf,
+                    run_id=f"{started}-a", summary=_summary(edgetam_sync=40)),
+        _exp8_write(root, runner, "davis/car-shadow", plus5, fps=20.0, jf=0.8,
+                    run_id=f"{started}-b", nominal={"segmentation": 150.0},
+                    summary=_summary(edgetam_job=7, discarded=1,
+                                     reinits={"edgetam_last_good": 2})),
+    ]
+    _exp8_manifest(root, runner, rows, started=started)
+    return rows
+
+
+def test_exp8_report_tables_from_the_latest_complete_manifest(tmp_path):
+    report, runner = _report_script(), _exp8_runner()
+    root = tmp_path / "runs"
+    _car_shadow_dev(root, runner)
+    doc, n_rows = report.exp8_report(root, layer1_dir=_layer1(tmp_path))
+    assert n_rows > 0
+    assert "# Experiment 8 tables" in doc and runner.PROTOCOL in doc
+    assert "manifest_20261203-120000.json" in doc
+    dev = doc.split("## Development split")[1]
+    seg_line = next(l for l in dev.splitlines() if "| davis/car-shadow | seg_every_frame" in l)
+    assert "| 5.5 |" in seg_line and "| 0.97 |" in seg_line
+    plus_line = next(l for l in dev.splitlines()
+                     if "| davis/car-shadow | silhouette_plus_5" in l)
+    assert "measured" in plus_line and "| 150 |" in plus_line
+    calls = doc.split("## Segmentation calls")[1]
+    plus_calls = next(l for l in calls.splitlines() if "| silhouette_plus_5 |" in l)
+    assert "edgetam_last_good:2" in plus_calls
+    layer1 = doc.split("## Layer-1 mode B sanity check")[1]
+    line = next(l for l in layer1.splitlines() if l.startswith("| davis/car-shadow"))
+    assert "0.9846" in line and "4.99" in line and "0.97" in line and "5.5" in line
+
+
+def test_exp8_report_excludes_smoke_runs_and_manifests(tmp_path):
+    report, runner = _report_script(), _exp8_runner()
+    root = tmp_path / "runs"
+    _car_shadow_dev(root, runner)
+    smoke_row = _exp8_write(root, runner, "davis/car-shadow", runner.MODES[0], fps=99.0,
+                            jf=0.11, run_id="20261203-130000-s", smoke=True)
+    _exp8_manifest(root, runner, [smoke_row], started="20261203-130000", smoke=True)
+    doc, _ = report.exp8_report(root, layer1_dir=_layer1(tmp_path))
+    dev = doc.split("## Development split")[1].split("## Segmentation calls")[0]
+    seg_line = next(l for l in dev.splitlines() if "| davis/car-shadow | seg_every_frame" in l)
+    assert "| 5.5 |" in seg_line and "| 0.97 |" in seg_line
+    assert "| 99 |" not in doc and "| 0.11 |" not in doc
+
+
+def test_exp8_report_falls_back_to_latest_runs_without_a_complete_manifest(tmp_path):
+    report, runner = _report_script(), _exp8_runner()
+    root = tmp_path / "runs"
+    rows = _car_shadow_dev(root, runner)
+    for path in (root / "exp8").glob("manifest_*.json"):
+        path.unlink()
+    _exp8_manifest(root, runner, rows[:1], started="20261203-140000",
+                   clips_filter=["car-shadow"])           # filtered: not selectable
+    doc, _ = report.exp8_report(root, layer1_dir=_layer1(tmp_path))
+    assert "No complete" in doc
+    dev = doc.split("## Development split")[1]
+    seg_line = next(l for l in dev.splitlines() if "| davis/car-shadow | seg_every_frame" in l)
+    assert "| 5.5 |" in seg_line
+
+
+def test_exp8_report_notes_when_layer1_clips_do_not_overlap(tmp_path):
+    report, runner = _report_script(), _exp8_runner()
+    root = tmp_path / "runs"
+    _car_shadow_dev(root, runner)
+    doc, _ = report.exp8_report(root, layer1_dir=_layer1(tmp_path, video="dog", obj=1))
+    assert "none of layer 1's published clips overlap" in doc

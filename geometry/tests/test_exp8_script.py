@@ -1,0 +1,343 @@
+"""scripts/run_exp8.py (task F3) with fake SAM 3 / EdgeTAM models; never the real ones."""
+import dataclasses
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from wrap3d.data.synthetic import load_synthetic
+from wrap3d.methods import maskless
+from wrap3d.methods.maskless import PnPMasklessMethod
+from wrap3d.methods.pnp import PnPMethod
+from wrap3d.runner.mask_policy import (POLICY_MASK_SOURCE, SegEveryFrame, SilhouetteOnly,
+                                       SilhouettePlusN, SilhouettePlusTriggered)
+from wrap3d.runner.matrix import ClipSpec
+from wrap3d.synthetic.config import tiny_config
+from wrap3d.synthetic.generate import generate_scene
+
+
+def _script():
+    path = Path(__file__).resolve().parents[1] / "scripts" / "run_exp8.py"
+    spec = importlib.util.spec_from_file_location("run_exp8_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+# --- fakes ------------------------------------------------------------------------------
+
+class FakeTracker:
+    """EdgeTamTracker stand-in returning the clip's GT mask; counts sessions."""
+
+    def __init__(self, clip):
+        self.clip, self.starts, self.steps = clip, [], []
+
+    def start(self, frame_idx, frame, mask):
+        self.starts.append(frame_idx)
+        return np.asarray(self.clip.masks["gt"][frame_idx], bool), 0.003
+
+    def step(self, frame_idx, frame):
+        self.steps.append(frame_idx)
+        return np.asarray(self.clip.masks["gt"][frame_idx], bool), 0.002
+
+
+class FakeDetector:
+    """Sam3Detector stand-in: the GT mask of frame 0 plus a decoy."""
+
+    def __init__(self, clip):
+        self.clip, self.calls = clip, 0
+
+    def detect(self, frame, prompt):
+        self.calls += 1
+        decoy = np.zeros(frame.shape[:2], bool)
+        decoy[:5, :5] = True
+        return np.stack([decoy, np.asarray(self.clip.masks["gt"][0], bool)]), \
+            np.array([0.9, 0.8]), 0.01
+
+
+@pytest.fixture(scope="module")
+def tiny(tmp_path_factory):
+    cfg = dataclasses.replace(tiny_config("asymmetric", "turntable"), n_frames=14, supersample=1)
+    return load_synthetic(generate_scene(cfg, tmp_path_factory.mktemp("exp8_script")))
+
+
+def _thresholds(tmp_path, **over):
+    rec = {"tau_occ": 100.0, "tau_edge": 5.0, "mapping": "projection",
+           "depth_source": "gt_depth", "git_commit": "abc", "git_dirty": False}
+    rec.update(over)
+    path = tmp_path / "exp8_thresholds.json"
+    path.write_text(json.dumps(rec))
+    return path
+
+
+@pytest.fixture
+def harness(tiny, tmp_path, monkeypatch):
+    """The script wired to the tiny clip, fake models and GT depth (no Depth Pro cache)."""
+    exp8 = _script()
+    monkeypatch.setattr(maskless, "THRESHOLDS_PATH", _thresholds(tmp_path))
+    monkeypatch.setattr(exp8, "DEPTH_SOURCE", "gt_depth")
+    spec = ClipSpec("synthetic", {"name": tiny.id.split("/", 1)[1]}, ["gt"], "synthetic", False)
+    assert spec.clip_id == tiny.id
+    recording = ClipSpec("recording", {"name": "rigid_occlude_return"}, ["edgetam_cached"],
+                         "recording", False, skip_reason="no recordings (decision-log row 10)")
+    monkeypatch.setattr(exp8, "_matrix_specs", lambda clips, dev: [spec, recording])
+    monkeypatch.setattr(exp8, "load_spec", lambda s: (tiny, []))
+    original_config = exp8._config
+
+    def config(*args, **kwargs):
+        cfg = original_config(*args, **kwargs)
+        return dataclasses.replace(cfg, depth_source=None,
+                                   controls={"gt_depth": tiny.dense_gt.frame(0).depth})
+    monkeypatch.setattr(exp8, "_config", config)
+    monkeypatch.setattr(exp8, "SYNTHETIC_PROMPTS", {"asymmetric": "a toy"})
+    tracker, detector = FakeTracker(tiny), FakeDetector(tiny)
+    loads = []
+
+    def load_models(sam3_in_loop=True):
+        loads.append(1)
+        return exp8.LiveModels(detector=detector, tracker=tracker, device="fake",
+                               precision={"sam3": "fake16", "edgetam": "fake32"},
+                               load={"ms": 1.0, "rss_mb": 1.0, "mps_driver_mb": None})
+    monkeypatch.setattr(exp8, "_load_models", load_models)
+    gates = []
+    monkeypatch.setattr(exp8, "_assert_timing_host_idle", lambda: gates.append(1))
+    return SimpleNamespace(exp8=exp8, root=tmp_path / "runs", tracker=tracker,
+                           detector=detector, loads=loads, gates=gates, clip=tiny)
+
+
+def _args(root, mode="all", **kw):
+    base = dict(mode=mode, clips=[], root=root, skip_done=True, dev=False, smoke=False,
+                sam3_out_of_loop=False)
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def _manifest(root):
+    paths = sorted((root / "exp8").glob("manifest_*.json"))
+    return json.loads(paths[-1].read_text())
+
+
+# --- conditions -------------------------------------------------------------------------
+
+def test_six_modes_and_their_methods_and_policies():
+    exp8 = _script()
+    names = [m.name for m in exp8.MODES]
+    assert names == ["seg_every_frame", "silhouette_only", "silhouette_plus_5",
+                     "silhouette_plus_10", "silhouette_plus_30", "silhouette_plus_triggered"]
+    assert [m.method_name for m in exp8.MODES] == ["pnp"] + ["pnp_maskless"] * 5
+    assert [m.jobs for m in exp8.MODES] == [False, False, True, True, True, True]
+    assert exp8.MAPPING == "projection" and exp8.REPEATS == 3 and exp8.FPS == 30.0
+
+
+def test_policy_types_and_sam3_out_of_loop(tiny):
+    exp8 = _script()
+    models = exp8.LiveModels(detector=FakeDetector(tiny), tracker=FakeTracker(tiny),
+                             device="fake", precision={}, load={})
+    kinds = {m.name: type(m.policy(models, "a toy")) for m in exp8.MODES}
+    assert kinds == {"seg_every_frame": SegEveryFrame, "silhouette_only": SilhouetteOnly,
+                     "silhouette_plus_5": SilhouettePlusN, "silhouette_plus_10": SilhouettePlusN,
+                     "silhouette_plus_30": SilhouettePlusN,
+                     "silhouette_plus_triggered": SilhouettePlusTriggered}
+    assert [m.policy(models, "a toy").n for m in exp8.MODES[2:5]] == [5, 10, 30]
+    triggered = exp8.MODES[-1]
+    assert "sam3_reinit" in triggered.policy(models, "a toy").run_params()["models"]
+    out = triggered.policy(models, "a toy", sam3_in_loop=False).run_params()
+    assert "sam3_reinit" not in out["models"] and "spec 10" in out["reinit_model"]
+    # a fresh EdgeTAM wrapper per run around the one loaded tracker
+    a, b = models.edgetam(), models.edgetam()
+    assert a is not b and a.tracker is b.tracker
+
+
+def test_label_carries_mode_protocol_and_flags():
+    exp8 = _script()
+    spec = ClipSpec("davis", {"name": "car-shadow", "instance_id": 1}, ["gt"], "tapvid", True)
+    label = exp8._label(spec, exp8.MODES[2], "estimated")
+    assert label.startswith("mask_policy=silhouette_plus_5 / tapvid / depthpro / K=estimated")
+    assert "mapping=projection" in label and label.endswith(exp8.PROTOCOL)
+    assert "smoke" in exp8._label(spec, exp8.MODES[2], "estimated", smoke=True)
+    assert "sam3_out_of_loop" in exp8._label(spec, exp8.MODES[5], "estimated",
+                                             sam3_in_loop=False)
+    labels = {exp8._label(spec, m, "estimated") for m in exp8.MODES}
+    assert len(labels) == 6
+
+
+def test_specs_respect_the_dev_flag():
+    exp8 = _script()
+    evaluation = exp8._matrix_specs([], dev=False)
+    dev = exp8._matrix_specs([], dev=True)
+    assert evaluation and dev
+    assert not any(s.dev for s in evaluation) and all(s.dev for s in dev)
+    assert "davis/car-shadow" in {s.clip_id for s in dev}
+    assert "synthetic/asymmetric_occlude_return_long_seed1" in {s.clip_id for s in evaluation}
+    assert sum(bool(s.skip_reason) for s in evaluation) == 2
+    assert [s.clip_id for s in exp8._matrix_specs(["bmx"], dev=False)] == [
+        "davis/bmx-trees#1", "davis/bmx-trees#2"]
+
+
+def test_prompts_follow_the_mask_cache_rule_and_explicit_synthetic(tiny):
+    exp8 = _script()
+    davis = SimpleNamespace(id="davis/car-shadow", meta={"dataset": "davis2017",
+                                                         "sequence": "car-shadow",
+                                                         "target_instance": 1})
+    assert exp8._prompt(davis) == ("a white car", "DAVIS_TARGETS")
+    tmt = SimpleNamespace(id="tmt/dl_bookIII_s1", meta={"dataset": "tmt",
+                                                        "sequence": "dl_bookIII_s1"})
+    assert exp8._prompt(tmt) == ("a book", "TMT_CLIPS")
+    syn = SimpleNamespace(id="synthetic/cylinder_turntable_seed1", meta={})
+    assert exp8._prompt(syn) == (exp8.SYNTHETIC_PROMPTS["cylinder"], "explicit")
+    with pytest.raises(ValueError, match="no SAM 3 prompt"):
+        exp8._prompt(SimpleNamespace(id="synthetic/plane_translate_seed1", meta={}))
+
+
+def test_q41_thresholds_must_match_the_run_mapping_and_depth(tmp_path):
+    exp8 = _script()
+    exp8._check_thresholds({"mapping": "projection", "depth_source": "depthpro",
+                            "tau_occ": 1.0, "tau_edge": 2.0})
+    with pytest.raises(ValueError, match="mapping"):
+        exp8._check_thresholds({"mapping": "triplanar", "depth_source": "depthpro"})
+    with pytest.raises(ValueError, match="depth_source"):
+        exp8._check_thresholds({"mapping": "projection", "depth_source": "gt_depth"})
+    rec = {"mapping": "projection", "depth_source": "depthpro", "tau_occ": 100.0,
+           "tau_edge": 4.0}
+    exp8._check_method(PnPMasklessMethod(tau_occ=100.0, tau_edge=4.0), rec)
+    with pytest.raises(ValueError, match="tau_edge"):
+        exp8._check_method(PnPMasklessMethod(tau_occ=100.0, tau_edge=3.0), rec)
+    with pytest.raises(ValueError, match="mapping"):
+        exp8._check_method(PnPMethod(mapping="triplanar"), rec)
+
+
+def test_quality_nominal_measured_none_or_unavailable():
+    exp8 = _script()
+    seg, plus5 = exp8.MODES[0], exp8.MODES[2]
+    doc = {"per_repeat": [{"per_job": [{"kind": "segmentation", "ms": 40.0},
+                                       {"kind": "segmentation", "ms": 60.0}]},
+                          {"per_job": [{"kind": "segmentation", "ms": 50.0}]}]}
+    assert exp8._quality_nominal(plus5, doc) == ({"segmentation": 50.0}, "measured")
+    nominal, kind = exp8._quality_nominal(seg, doc)
+    assert nominal == {} and kind.startswith("none")
+    assert exp8._quality_nominal(plus5, None) == ({}, "unavailable: no timing run")
+    nominal, kind = exp8._quality_nominal(plus5, {"per_repeat": [{"per_job": []}]})
+    assert nominal == {} and kind.startswith("unavailable: no segmentation job")
+
+
+# --- end to end with fakes --------------------------------------------------------------
+
+def test_all_runs_timing_then_quality_with_measured_nominal(harness):
+    h = harness
+    assert h.exp8.run(_args(h.root)) == 0
+    manifest = _manifest(h.root)
+    assert manifest["protocol"] == h.exp8.PROTOCOL and manifest["smoke"] is False
+    assert manifest["recording_skips"] == [{"clip": "recording/rigid_occlude_return",
+                                            "reason": "no recordings (decision-log row 10)"}]
+    assert manifest["n_complete_timing"] == 6 and manifest["n_complete_quality"] == 6
+    assert manifest["errors"] == []
+    assert h.loads == [1] and h.gates == [1]            # models loaded once, gate once
+    assert manifest["models"]["device"] == "fake"
+    assert manifest["models"]["precision"] == {"sam3": "fake16", "edgetam": "fake32"}
+    assert manifest["models"]["sam3_in_live_loop"] is True
+    assert manifest["thresholds"]["tau_edge"] == 5.0
+    rows = {r["mode"]: r for r in manifest["runs"]}
+    for name, row in rows.items():
+        realtime = json.loads((Path(row["timing_run_dir"]) / "realtime.json").read_text())
+        run = json.loads((Path(row["quality_run_dir"]) / "run.json").read_text())
+        assert realtime["repeats"] == 3 and realtime["worker_kind"] == "thread"
+        assert realtime["mask_policy"]["name"] == name == run["mask_policy"]["name"]
+        assert run["config"]["mask_source"] == POLICY_MASK_SOURCE
+        assert all("segmentation" in f for f in realtime["per_frame"][0])
+        if row["method"] == "pnp_maskless":
+            assert realtime["method_params"]["tau_edge"] == 5.0
+        if name == "silhouette_plus_triggered":   # F2 carry: params written after attach
+            assert realtime["mask_policy"]["trigger"]["tau_edge"] == 5.0
+            assert run["mask_policy"]["trigger"]["tau_edge"] == 5.0
+        if name.startswith("silhouette_plus_") and "segmentation" in realtime["nominal_ms"]:
+            assert row["nominal_kind"] == "measured"
+            assert run["config"]["nominal_ms"] == realtime["nominal_ms"]
+            assert row["nominal_ms"]["segmentation"] == realtime["nominal_ms"]["segmentation"]
+        if not name.startswith("silhouette_plus_"):
+            assert row["nominal_kind"].startswith("none") and run["config"]["nominal_ms"] == {}
+    assert rows["silhouette_plus_5"]["nominal_kind"] == "measured"
+    assert rows["seg_every_frame"]["timing"]["fps"] > 0
+    assert rows["seg_every_frame"]["quality"]["calls"]["edgetam"]["sync"] >= 1
+    # every seg_every_frame run (3 repeats + 1 quality) restarts EdgeTAM at frame 0
+    assert h.tracker.starts.count(0) >= 4
+
+
+def test_rerun_reuses_completed_runs_and_loads_nothing(harness):
+    h = harness
+    assert h.exp8.run(_args(h.root)) == 0
+    before = sorted(p for p in (h.root / "exp8").glob("*/*/*") if p.is_dir())
+    assert h.exp8.run(_args(h.root)) == 0
+    after = sorted(p for p in (h.root / "exp8").glob("*/*/*") if p.is_dir())
+    assert before == after and h.loads == [1]
+    manifest = _manifest(h.root)
+    assert manifest["timing_gate_note"] == "all required timing artifacts reused"
+    assert manifest["n_complete_quality"] == 6
+
+
+def test_reuse_requires_matching_thresholds(harness, tmp_path, monkeypatch):
+    h = harness
+    assert h.exp8.run(_args(h.root, mode="timing")) == 0
+    monkeypatch.setattr(maskless, "THRESHOLDS_PATH", _thresholds(tmp_path, tau_edge=6.0))
+    assert h.exp8.run(_args(h.root, mode="timing")) == 0
+    manifest = _manifest(h.root)
+    # pnp has no thresholds: reused; the five maskless modes re-ran
+    reused = [r["mode"] for r in manifest["runs"] if r.get("timing_reused")]
+    assert reused == ["seg_every_frame"]
+
+
+def test_gate_failure_skips_timing_and_quality(harness, monkeypatch):
+    h = harness
+
+    def busy():
+        raise RuntimeError("R19 timing gate: 1-minute host load is 9.00 (must be < 4)")
+    monkeypatch.setattr(h.exp8, "_assert_timing_host_idle", busy)
+    assert h.exp8.run(_args(h.root)) == 2
+    manifest = _manifest(h.root)
+    assert manifest["timing_gate_passed"] is False
+    assert all(r["timing_status"] == "not run" for r in manifest["runs"])
+    assert all(r["quality_status"] == "not started" for r in manifest["runs"])
+    assert h.loads == []
+
+
+def test_quality_alone_without_timing_is_labelled_unavailable(harness):
+    h = harness
+    assert h.exp8.run(_args(h.root, mode="quality")) == 0
+    rows = {r["mode"]: r for r in _manifest(h.root)["runs"]}
+    assert rows["silhouette_plus_5"]["nominal_kind"] == "unavailable: no timing run"
+    assert rows["silhouette_only"]["nominal_kind"].startswith("none")
+
+
+def test_smoke_runs_one_repeat_labelled_and_never_in_the_default_root(harness):
+    h = harness
+    with pytest.raises(ValueError, match="smoke"):
+        h.exp8.run(_args(h.exp8.RUNS_DIR, smoke=True))
+    assert h.exp8.run(_args(h.root, smoke=True)) == 0
+    manifest = _manifest(h.root)
+    assert manifest["smoke"] is True and manifest["repeats"] == 1
+    for row in manifest["runs"]:
+        assert row["label"].endswith("smoke")
+        doc = json.loads((Path(row["timing_run_dir"]) / "realtime.json").read_text())
+        assert doc["repeats"] == 1
+
+
+def test_failed_run_is_recorded_and_the_sweep_continues(harness, monkeypatch):
+    h = harness
+    original = h.exp8.Mode.method
+
+    def method(self):
+        if self.name == "silhouette_plus_10":
+            raise RuntimeError("boom")
+        return original(self)
+    monkeypatch.setattr(h.exp8.Mode, "method", method)
+    assert h.exp8.run(_args(h.root)) == 1
+    manifest = _manifest(h.root)
+    rows = {r["mode"]: r for r in manifest["runs"]}
+    assert rows["silhouette_plus_10"]["timing_status"] == "error"
+    assert rows["silhouette_plus_10"]["quality_status"] == "error"
+    assert rows["silhouette_plus_30"]["quality_status"] == "complete"
+    assert {e["phase"] for e in manifest["errors"]} == {"timing", "quality"}
