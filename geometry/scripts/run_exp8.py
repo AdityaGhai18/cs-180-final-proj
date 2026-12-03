@@ -29,7 +29,8 @@ and reused; each run gets a fresh EdgeTAM session. ``--sam3-out-of-loop`` is spe
 memory fallback: the triggered mode re-initializes with EdgeTAM prompted by the last good
 mask (frame 0 still uses SAM 3); it is labelled and logged. SAM 3's prompt and frame-0
 instance reference follow the A8 mask cache (DAVIS_TARGETS, TMT_CLIPS); synthetic clips,
-which the cache has no rule for, use ``SYNTHETIC_PROMPTS`` (labelled ``explicit``).
+which the cache has no rule for, use ``SYNTHETIC_PROMPTS`` (labelled ``explicit``):
+shape-only (ruling Q43a), probed on every synthetic clip (``SYNTHETIC_PROMPT_PROBE``).
 
 ``--smoke`` runs one repeat, labels every run ``smoke`` and refuses the default runs
 directory, so smoke runs never enter the report.
@@ -72,8 +73,33 @@ DEPTH_SOURCE = "depthpro"
 PLUS_N = (5, 10, 30)
 # The A8 mask cache has no SAM 3 rule for synthetic scenes (it uses their GT masks); the
 # frame-0 pick is still the cache's (max IoU to GT frame 0), so the prompt only has to find
-# the object. Keyed by the scene's shape (the clip name's first token).
-SYNTHETIC_PROMPTS = {"cylinder": "a pink cylinder", "asymmetric": "a pink egg"}
+# the object. Keyed by the scene's shape (the clip name's first token). Ruling Q43a: the
+# seed sets the materials, so a prompt names the shape, never a colour.
+SYNTHETIC_PROMPTS = {"cylinder": "a cylinder", "asymmetric": "an egg"}
+# Q43a's frame-0 SAM 3 probe of those prompts on every synthetic clip of
+# EVAL_MATRIX["exp8"] (both splits), with the cache's GT-reference pick:
+# clip -> (prompt, n instances, best IoU to GT frame 0); each must be >= WEAK_PICK_IOU.
+# Local SAM 3 (facebook/sam3 @ 3c879f39826c281e95690f02c7821c4de09afae7) on mps, 2026-12-03.
+# Rejected shape-only candidates found no instance on any clip: "a can", "a tube",
+# "an object" (cylinder); "a pebble", "an object" (asymmetric); "an egg-shaped object"
+# also passed (IoU 0.991-0.993) and was not needed.
+SYNTHETIC_PROMPT_PROBE = {
+    "synthetic/cylinder_turntable_seed0": ("a cylinder", 1, 0.988),
+    "synthetic/cylinder_turntable_seed1": ("a cylinder", 1, 0.989),
+    "synthetic/cylinder_turn_return_seed0": ("a cylinder", 1, 0.988),
+    "synthetic/cylinder_turn_return_seed1": ("a cylinder", 1, 0.989),
+    "synthetic/asymmetric_turntable_seed0": ("an egg", 1, 0.990),
+    "synthetic/asymmetric_turntable_seed1": ("an egg", 1, 0.991),
+    "synthetic/asymmetric_turn_return_seed0": ("an egg", 1, 0.990),
+    "synthetic/asymmetric_turn_return_seed1": ("an egg", 1, 0.991),
+    "synthetic/asymmetric_turn_away_return_long_seed0": ("an egg", 1, 0.990),
+    "synthetic/asymmetric_turn_away_return_long_seed1": ("an egg", 1, 0.991),
+    "synthetic/asymmetric_occlude_return_long_seed0": ("an egg", 1, 0.991),
+    "synthetic/asymmetric_occlude_return_long_seed1": ("an egg", 1, 0.992),
+}
+SYNTHETIC_PROMPT_PROBE_NOTE = ("ruling Q43a: shape-only prompts, frame-0 SAM 3 probe on every "
+                               "synthetic exp8 clip (both splits), GT-reference pick IoU >= "
+                               "WEAK_PICK_IOU (0.5); facebook/sam3@3c879f39, mps, 2026-12-03")
 NO_JOBS_NOMINAL = "none: mode submits no segmentation jobs"
 
 
@@ -476,7 +502,8 @@ def _new_manifest(root: Path, specs: list[ClipSpec], args, thresholds: dict,
                    "model_ids": {k: v.get("id") for k, v in sources.items()},
                    "note": "no model loaded in this invocation: every needed run was reused"},
         **_git_provenance(), "timing_mode_order": {},
-        "synthetic_prompts": dict(SYNTHETIC_PROMPTS), "prompts": {},
+        "synthetic_prompts": dict(SYNTHETIC_PROMPTS),
+        "synthetic_prompt_probe_note": SYNTHETIC_PROMPT_PROBE_NOTE, "prompts": {},
         "runs": records, "errors": [], "skipped": [],
         "recording_skips": [{"clip": s.clip_id, "reason": s.skip_reason}
                             for s in specs if s.skip_reason],
@@ -557,6 +584,11 @@ def _clip_plan(specs: list[ClipSpec], manifest: dict, holder: _ModelHolder):
         try:
             prompt, source = _prompt(clip)
             manifest["prompts"][clip.id] = {"prompt": prompt, "source": source}
+            probe = SYNTHETIC_PROMPT_PROBE.get(clip.id)
+            if probe is not None:
+                manifest["prompts"][clip.id]["probe"] = {
+                    "prompt": probe[0], "n_instances": probe[1], "best_iou": probe[2],
+                    "matches_prompt": probe[0] == prompt}
         except Exception as exc:
             for mode in MODES:
                 row = _row(manifest, clip.id, mode)
@@ -614,8 +646,10 @@ def _run_timing(root: Path, specs: list[ClipSpec], manifest: dict, manifest_path
 
     pending_keys = {(row["clip"], row["mode"]) for row in pending}
     loaded_specs = [s for s in specs if any(k[0] == s.clip_id for k in pending_keys)]
-    # the index counts the whole split (not only pending clips), so resuming keeps the order
-    split_index = {x.clip_id: i for i, x in enumerate(x for x in specs if not x.skip_reason)}
+    # the index counts the whole split (not only pending or --clips-filtered clips), so a
+    # resumed or filtered run keeps each clip's order
+    split = _matrix_specs([], dev=bool(specs[0].dev)) if specs else []
+    split_index = {x.clip_id: i for i, x in enumerate(x for x in split if not x.skip_reason)}
     for clip, spec, prompt, expected in _clip_plan(loaded_specs, manifest, holder):
         order = _mode_order(split_index[spec.clip_id])
         manifest["timing_mode_order"][clip.id] = [m.name for m in order]

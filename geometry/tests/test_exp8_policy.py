@@ -711,3 +711,160 @@ def test_run_realtime_with_policy_smoke(turntable, tmp_path):
     summary = doc["mask_policy"]["per_repeat"][0]
     assert summary["calls"]["edgetam"]["job"] == len(jobs)
     assert doc["nominal_ms"]["segmentation"] > 0
+
+
+# --- one device: no two threads in a model call at once (F3 fix round 2) -------------
+
+class FakeDevice:
+    """Counts threads inside any model call; ``max_active`` > 1 is concurrent MPS work."""
+
+    def __init__(self):
+        import threading
+        self._guard = threading.Lock()
+        self.active = 0
+        self.max_active = 0
+        self.log = []             # (model, thread name)
+
+    def call(self, model, seconds):
+        import threading
+        with self._guard:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            self.log.append((model, threading.current_thread().name))
+        try:
+            time.sleep(seconds)
+        finally:
+            with self._guard:
+                self.active -= 1
+
+
+class DeviceTracker(FakeTracker):
+    def __init__(self, device, masks, job_sleep):
+        import threading
+        super().__init__(masks)
+        self.device, self.job_sleep = device, job_sleep
+        self.entered = threading.Event()      # a worker-thread start (the job) is running
+
+    def start(self, frame_idx, frame, mask):
+        import threading
+        if threading.current_thread().name == "wrap3d-worker":
+            self.entered.set()
+        self.device.call("edgetam.start", self.job_sleep)
+        return super().start(frame_idx, frame, mask)
+
+    def step(self, frame_idx, frame):
+        self.device.call("edgetam.step", 0.01)
+        return super().step(frame_idx, frame)
+
+
+class DeviceDetector(FakeDetector):
+    def __init__(self, device, target, decoy):
+        super().__init__(target, decoy)
+        self.device = device
+
+    def detect(self, frame, prompt):
+        self.device.call("sam3.detect", 0.02)
+        return super().detect(frame, prompt)
+
+
+def _device_models(device, job_sleep=0.3):
+    tracker = DeviceTracker(device, lambda idx, prompt: _box(6, 18, 8, 20), job_sleep)
+    return (LiveEdgeTam(tracker=tracker, device="fake"),
+            LiveSam3(prompt="a toy", detector=DeviceDetector(device, TARGET, DECOY),
+                     device="fake"))
+
+
+def test_sam3_reinit_waits_for_a_running_edgetam_job():
+    """The sweep's abort: a SAM 3 re-init on the main thread while the ThreadWorker ran an
+    EdgeTAM job. Every model call must hold the one device lock; the wait is recorded."""
+    from wrap3d.async_worker import ThreadWorker
+
+    clip = _toy_clip()
+    device = FakeDevice()
+    seg, sam3 = _device_models(device)
+    method = FakeMaskless()
+    policy = SilhouettePlusTriggered(seg, sam3)
+    base = ThreadWorker(max_pending=1)
+    try:
+        # job submitted at 1 (low inliers), lost at 2, SAM 3 re-init at 3: job still running
+        def outs(t, given):
+            if t == 2:                       # the job from frame 1 is inside EdgeTAM
+                assert seg.tracker.entered.wait(timeout=5.0)
+            return _out(t, n_inliers=0 if t == 1 else 100, lost=t == 2)
+        _, rec, _ = _drive(policy, method, clip, range(5), outs, worker=WorkerAdapter(base))
+        base.wait_idle(timeout=5.0)
+    finally:
+        base.close(wait=True)
+    assert rec[1]["job_submitted"] == 1
+    assert rec[3]["reinit"]["source"] == "sam3"
+    assert ("edgetam.start", "wrap3d-worker") in device.log
+    assert ("sam3.detect", "MainThread") in device.log
+    assert device.max_active == 1
+    sam3_call = next(c for c in rec[3]["sync_calls"] if c["model"] == "sam3")
+    assert sam3_call["lock_wait_ms"] > 100            # waited for the 300 ms job
+    assert rec[3]["lock_wait_ms"] == pytest.approx(sam3_call["lock_wait_ms"])
+    assert policy.summary()["lock_wait_ms_total"] >= sam3_call["lock_wait_ms"]
+
+
+def test_frame0_sam3_of_a_new_policy_waits_for_another_policys_job():
+    """The lock is process-wide (the models are shared), not per policy."""
+    from wrap3d.async_worker import ThreadWorker
+
+    clip = _toy_clip()
+    device = FakeDevice()
+    seg, sam3 = _device_models(device)
+    first = SilhouettePlusN(1, seg, sam3)
+    base = ThreadWorker(max_pending=1)
+    try:
+        _drive(first, FakeMaskless(), clip, range(2), lambda t, m: _out(t),
+               worker=WorkerAdapter(base))
+        assert seg.tracker.entered.wait(timeout=5.0)        # job at 1 now inside EdgeTAM
+        second = SilhouetteOnly(LiveSam3(prompt="a toy", detector=sam3.detector,
+                                         device="fake"))
+        second.start(clip)                                  # frame-0 SAM 3
+        base.wait_idle(timeout=5.0)
+    finally:
+        base.close(wait=True)
+    assert [m for m, _ in device.log][-2:] == ["edgetam.start", "sam3.detect"]
+    assert device.max_active == 1
+    assert second.summary()["frame0"]["lock_wait_ms"] > 100
+
+
+def test_seg_every_frame_start_and_steps_hold_the_device_lock():
+    clip = _toy_clip()
+    device = FakeDevice()
+    seg, sam3 = _device_models(device, job_sleep=0.01)
+    policy = SegEveryFrame(seg, sam3)
+    from wrap3d.runner import mask_policy as mp
+
+    seen = []
+    original = seg.tracker.step
+
+    def step(frame_idx, frame):
+        seen.append(mp.DEVICE_LOCK.locked())
+        return original(frame_idx, frame)
+    seg.tracker.step = step
+    original_start = seg.tracker.start
+
+    def start(frame_idx, frame, mask):
+        seen.append(mp.DEVICE_LOCK.locked())
+        return original_start(frame_idx, frame, mask)
+    seg.tracker.start = start
+    _, rec, _ = _drive(policy, PnPLike(), clip, range(3), lambda t, m: _out(t))
+    assert seen and all(seen)
+    assert "lock_wait_ms" in policy.summary()["frame0"]
+    assert "edgetam_start_lock_wait_ms" in policy.summary()["frame0"]
+
+
+class PnPLike:
+    name = "pnp_like"
+    supports_maskless = False
+
+
+def test_run_params_record_the_device_lock():
+    """Runs from before the process-wide lock (no ``model_lock``) never match for reuse."""
+    from wrap3d.runner import mask_policy as mp
+    seg, sam3 = _models()
+    for policy in (SilhouetteOnly(sam3), SegEveryFrame(seg, sam3), SilhouettePlusN(5, seg, sam3),
+                   SilhouettePlusTriggered(seg, sam3)):
+        assert policy.run_params()["model_lock"] == mp.MODEL_LOCK

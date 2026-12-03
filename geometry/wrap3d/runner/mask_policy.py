@@ -86,9 +86,13 @@ masks (``pnp_maskless``), which, like ``pnp``, submit no jobs of their own. (2) 
 method's own generation and supersession checks in ``integrate_late_mask``, surfaced as
 ``late_mask_discarded:<reason>@k``.
 
-EdgeTAM calls are serialized by a lock: a synchronous call waits for a running job (real
-contention, inside the timed region). The wait is recorded as ``lock_wait_ms`` per
-sync call, per frame and per late mask. Caveat: under ``ThreadWorker`` the job's time is
+Every live model call (SAM 3 frame 0 and re-init, EdgeTAM start/step, re-init and
+``"segmentation"`` jobs) holds one process-wide ``DEVICE_LOCK``: the models share one MPS
+device and PyTorch's MPS backend is not thread-safe (two threads committing command buffers
+abort the process: ``Scheduled handler provided after commit call``). A synchronous call
+waits for a running job (real contention, inside the timed region). The wait is recorded as
+``lock_wait_ms`` per sync call, per frame and per late mask, and in the frame-0 record
+(``lock_wait_ms``, plus ``edgetam_start_lock_wait_ms`` for ``seg_every_frame``). Caveat: under ``ThreadWorker`` the job's time is
 counted in ``job_ms`` and the foreground wait for it in ``update_ms`` too, so a budget
 summing both counts the overlap twice; subtract ``lock_wait_ms`` to separate it.
 
@@ -127,6 +131,18 @@ TRIGGER = {key: FROZEN_TRIGGER_PARAMETERS[key]
            for key in ("min_inliers", "reproj_rise", "window", "min_gap")}
 EDGETAM_LAST_GOOD = "edgetam_last_good"
 LATE_MASK_KEYS = ("integrated", "stale_generation", "superseded", "too_old", "errors")
+# One lock for every live SAM 3 / EdgeTAM call in the process (sync or job, any policy):
+# the models are loaded once and share one device, so it cannot be per policy.
+DEVICE_LOCK = threading.Lock()
+MODEL_LOCK = "DEVICE_LOCK: every SAM 3 and EdgeTAM call (sync and jobs), process-wide"
+
+
+def locked_call(fn, *args):
+    """``fn(*args)`` under ``DEVICE_LOCK``: ``(result, lock_wait_ms)``."""
+    requested = time.perf_counter()
+    with DEVICE_LOCK:
+        wait_ms = (time.perf_counter() - requested) * 1e3
+        return fn(*args), wait_ms
 
 
 class MaskPolicy(Protocol):
@@ -174,11 +190,12 @@ def frame0_sam3(clip: Clip, sam3: LiveSam3) -> tuple[np.ndarray, dict]:
     if rule["prompt"] is not None and sam3.prompt != rule["prompt"]:
         raise ValueError(f"{clip.id}: SAM 3 prompt {sam3.prompt!r} differs from the mask "
                          f"cache rule's {rule['prompt']!r} ({rule['prompt_source']})")
-    instances, scores, ms = sam3.detect(clip.frame(0))
+    (instances, scores, ms), wait_ms = locked_call(sam3.detect, clip.frame(0))
     pick, choice = select_sam3_instance(clip, instances, scores, sam3.prompt, rule["iou_ref"])
     return np.array(instances[pick], bool), {
         "prompt": sam3.prompt, "prompt_source": rule["prompt_source"] or "explicit",
-        "iou_ref": rule["iou_ref"], "device": sam3.device, **choice, "ms": float(ms)}
+        "iou_ref": rule["iou_ref"], "device": sam3.device, **choice, "ms": float(ms),
+        "lock_wait_ms": float(wait_ms)}
 
 
 def _finite(value) -> float:
@@ -206,7 +223,6 @@ class _Policy:
             raise ValueError(f"{type(self).__name__}: frame 0 needs a SAM 3 model")
         self._sam3_frame0 = sam3_frame0
         self._edgetam = edgetam
-        self._seg_lock = threading.Lock()
         self._clip: Clip | None = None
         self._worker: WorkerAdapter | None = None
         self._frame0: dict | None = None
@@ -222,7 +238,7 @@ class _Policy:
         if self._edgetam is not None:
             models["edgetam"] = {"device": self._edgetam.device}
         return {"name": self.name, "mode": self.mode, **self._params(),
-                "reinit_iou": REINIT_IOU, "models": models}
+                "reinit_iou": REINIT_IOU, "models": models, "model_lock": MODEL_LOCK}
 
     def summary(self) -> dict:
         """Call counts and bookkeeping; ``jobs`` satisfies
@@ -341,11 +357,8 @@ class _Policy:
                                         "lock_wait_ms": float(lock_wait_ms)})
 
     def _edgetam_call(self, fn, *args):
-        """``fn(*args)`` under the EdgeTAM lock: ``(mask, model_ms, lock_wait_ms)``."""
-        requested = time.perf_counter()
-        with self._seg_lock:
-            wait_ms = (time.perf_counter() - requested) * 1e3
-            mask, ms = fn(*args)
+        """``fn(*args)`` under ``DEVICE_LOCK``: ``(mask, model_ms, lock_wait_ms)``."""
+        (mask, ms), wait_ms = locked_call(fn, *args)
         return mask, ms, wait_ms
 
     def _integrate_released(self, t: int, method) -> None:
@@ -402,14 +415,15 @@ class _Policy:
         self._rec["reinit"] = record
         if sam3 is not None:
             record["source"] = "sam3"
-            started = time.perf_counter()
+            requested = time.perf_counter()
             try:
-                instances, _, ms = sam3.detect(frame)
+                (instances, _, ms), wait_ms = locked_call(sam3.detect, frame)
             except RuntimeError as exc:          # SAM 3 found no instance
-                self._sync_call("sam3", "reinit", t, (time.perf_counter() - started) * 1e3)
+                # the lock wait is not separable here; the whole elapsed time is the call's
+                self._sync_call("sam3", "reinit", t, (time.perf_counter() - requested) * 1e3)
                 self._reinit_failed(record, f"reinit_failed:sam3@{t}", str(exc))
                 return None
-            self._sync_call("sam3", "reinit", t, ms)
+            self._sync_call("sam3", "reinit", t, ms, wait_ms)
             # layer 1's pick with a reference: the highest IoU to the last good mask
             ious = [_overlap(m, self._last_good) for m in instances]
             pick = int(np.argmax(ious))
@@ -488,9 +502,10 @@ class SegEveryFrame(_Policy):
         """SAM 3 on frame 0, then EdgeTAM ``start`` prompted with it (ruling Q40): EdgeTAM's
         start mask is ``mask0``, as in the A8 cache; both calls are startup work."""
         sam3_mask = super().start(clip)
-        mask, ms = self._edgetam.start(0, clip.frame(0), sam3_mask)
+        (mask, ms), wait_ms = locked_call(self._edgetam.start, 0, clip.frame(0), sam3_mask)
         self._calls["edgetam"]["sync"] += 1
         self._frame0["edgetam_start_ms"] = float(ms)
+        self._frame0["edgetam_start_lock_wait_ms"] = float(wait_ms)
         self._mask0 = np.asarray(mask, bool)
         return self._mask0.copy()
 

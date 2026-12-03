@@ -540,3 +540,65 @@ def test_timing_mode_order_rotates_per_clip_and_is_recorded(harness):
     assert [m.name for m in exp8._mode_order(6)] == names
     assert exp8.run(_args(harness.root, mode="timing")) == 0
     assert _manifest(harness.root)["timing_mode_order"] == {harness.clip.id: names}
+
+
+def test_timing_mode_order_ignores_the_clips_filter(harness, monkeypatch):
+    """The rotation index is the clip's place in the whole split, so a --clips run (or a
+    resume) times the modes in the same order as the full sweep."""
+    exp8 = harness.exp8
+    specs = exp8._matrix_specs([], False)
+    other = ClipSpec("synthetic", {"name": "another_clip_seed1"}, ["gt"], "synthetic", False)
+    monkeypatch.setattr(exp8, "_matrix_specs",
+                        lambda clips, dev: specs if clips else [other, *specs])
+    assert exp8.run(_args(harness.root, mode="timing", clips=["tiny"])) == 0
+    names = [m.name for m in exp8.MODES]
+    assert _manifest(harness.root)["timing_mode_order"] == {harness.clip.id: names[1:] + names[:1]}
+
+
+COLOURS = {"pink", "red", "green", "blue", "yellow", "orange", "purple", "violet", "white",
+           "black", "grey", "gray", "brown", "magenta", "cyan", "golden", "silver"}
+
+
+def test_synthetic_prompts_are_shape_only_and_probed_on_every_synthetic_clip():
+    """Ruling Q43a: the seed sets the materials, so no colour; every synthetic clip of the
+    exp8 matrix (both splits) has a frame-0 probe of its prompt with pick IoU >= 0.5."""
+    from wrap3d.data.masks import WEAK_PICK_IOU
+    exp8 = _script()
+    for prompt in exp8.SYNTHETIC_PROMPTS.values():
+        assert not set(prompt.lower().replace("-", " ").split()) & COLOURS, prompt
+    synthetic = [s for s in exp8.EVAL_MATRIX["exp8"] if s.clip_id.startswith("synthetic/")]
+    assert {bool(s.dev) for s in synthetic} == {True, False}
+    assert sorted(exp8.SYNTHETIC_PROMPT_PROBE) == sorted(s.clip_id for s in synthetic)
+    for spec in synthetic:
+        shape = next(k for k in exp8.SYNTHETIC_PROMPTS if k in spec.clip_id.split("/")[1])
+        prompt, n, iou = exp8.SYNTHETIC_PROMPT_PROBE[spec.clip_id]
+        assert prompt == exp8.SYNTHETIC_PROMPTS[shape]
+        assert n >= 1 and iou >= WEAK_PICK_IOU
+
+
+def test_manifest_records_the_prompt_probe(harness, monkeypatch):
+    exp8 = harness.exp8
+    monkeypatch.setattr(exp8, "SYNTHETIC_PROMPT_PROBE",
+                        {harness.clip.id: ("a toy", 1, 0.97)})
+    assert exp8.run(_args(harness.root, mode="timing")) == 0
+    manifest = _manifest(harness.root)
+    assert "Q43a" in manifest["synthetic_prompt_probe_note"]
+    assert manifest["prompts"][harness.clip.id] == {
+        "prompt": "a toy", "source": "explicit",
+        "probe": {"prompt": "a toy", "n_instances": 1, "best_iou": 0.97,
+                  "matches_prompt": True}}
+
+
+def test_runs_without_the_device_lock_are_not_reused(harness):
+    """Timing from before the process-wide model lock (fix round 2) is re-run."""
+    h = harness
+    assert h.exp8.run(_args(h.root)) == 0
+    for path in (h.root / "exp8").glob("*/*/*/*.json"):
+        if path.name in ("realtime.json", "run.json"):
+            doc = json.loads(path.read_text())
+            if "mask_policy" in doc:
+                doc["mask_policy"].pop("model_lock", None)
+                path.write_text(json.dumps(doc))
+    before = _dirs(h.root)
+    assert h.exp8.run(_args(h.root)) == 0
+    assert _rerun_modes(h.root, before, "timing") == sorted(m.name for m in h.exp8.MODES)
