@@ -177,7 +177,7 @@ class BATracker(MemoryMethod):
 
     Budget (ruling Q27). By default each solve stops at ``time_cap_ms`` of wall clock
     (realtime runs). With ``nfev_budget`` set there is no wall-clock cap, so deferred
-    quality runs repeat: an integer stops each solve after that many residual
+    quality runs repeat: an integer stops each solve after that many completed residual
     evaluations (the unit of ``BAResult.nfev``, calibrated from the timing run's
     time-capped solves), and ``"spec_default"`` leaves only SciPy's ``max_nfev = 50``
     (the cap never bound in timing). The name is unchanged: the cap is the condition
@@ -203,8 +203,8 @@ class BATracker(MemoryMethod):
             raise ValueError("the depth prior w_d > 0 only applies to condition='joint'")
         if not (nfev_budget is None or nfev_budget == SPEC_DEFAULT_NFEV
                 or (not isinstance(nfev_budget, (bool, str)) and int(nfev_budget) == nfev_budget
-                    and nfev_budget >= 2)):
-            raise ValueError("nfev_budget must be None, 'spec_default' or an integer >= 2")
+                    and nfev_budget >= 1)):
+            raise ValueError("nfev_budget must be None, 'spec_default' or an integer >= 1")
         self.nfev_budget = (nfev_budget if nfev_budget is None or isinstance(nfev_budget, str)
                             else int(nfev_budget))
         self.budget_provenance = dict(budget_provenance or {})

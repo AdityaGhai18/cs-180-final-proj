@@ -1,5 +1,10 @@
+import sys
+from types import SimpleNamespace
+
 import numpy as np
 from scipy.spatial.transform import Rotation
+
+import wrap3d.bundle as bundle_mod
 
 from wrap3d.bundle import BAProblem, heldout_reproj, prune, solve
 from wrap3d.camera import Intrinsics, make_pose, project, transform
@@ -160,3 +165,51 @@ def test_nfev_cap_above_need_does_not_bind():
 
     assert capped.stopped_by == free.stopped_by != "nfev_budget"
     assert capped.nfev == free.nfev
+
+
+
+class _TickClock:
+    """``perf_counter`` stand-in: one second per call; records each caller's name."""
+
+    def __init__(self):
+        self.now, self.callers = 0.0, []
+
+    def perf_counter(self):
+        self.now += 1.0
+        self.callers.append(sys._getframe(1).f_code.co_name)
+        return self.now
+
+
+def _tick_solve(monkeypatch, problem, **kwargs):
+    clock = _TickClock()
+    monkeypatch.setattr(bundle_mod, "time", SimpleNamespace(perf_counter=clock.perf_counter))
+    try:
+        return solve(problem, mode="joint", max_nfev=20, **kwargs), clock.callers
+    finally:
+        monkeypatch.undo()
+
+
+def test_time_capped_solve_replays_with_nfev_cap_equal_to_its_nfev(monkeypatch):
+    """Q27 calibration unit: ``nfev_cap = result.nfev`` reproduces a time-capped iterate.
+
+    A fake clock makes the deadline fall on a chosen ``perf_counter`` call, so the sweep
+    covers all three stop sites: before an evaluation (``residual``), after an accepted
+    step (``callback``) and after SciPy returns (``solve``).
+    """
+    problem, _, _, _ = _problem(n_points=60)
+    _, callers = _tick_solve(monkeypatch, problem, time_cap_ms=1e12)
+    # A cap of c seconds makes call c (0 = the start) the first at the deadline.
+    caps = [c for c in range(1, len(callers) - 1)
+            if callers[c] != "residual" or c % 10 == 0]
+
+    sites = set()
+    for cap in caps:
+        capped, run_callers = _tick_solve(monkeypatch, problem, time_cap_ms=cap * 1000.0)
+        assert capped.stopped_by == "time_cap", cap
+        sites.add(run_callers[cap])
+        replay = solve(problem, mode="joint", max_nfev=20, nfev_cap=capped.nfev)
+        assert replay.nfev == capped.nfev, cap
+        assert replay.cost_after == capped.cost_after, cap
+        for frame in capped.poses:
+            np.testing.assert_array_equal(replay.poses[frame], capped.poses[frame])
+    assert sites == {"residual", "callback", "solve"}

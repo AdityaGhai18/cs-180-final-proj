@@ -339,8 +339,9 @@ def test_stale_bundle_result_discarded(generation, lost_since, reason):
     assert not tracker._geometry_moved
 
 
-def test_bundle_launched_before_loss_is_stale_even_if_keyframe_older():
-    """``stale`` compares the launch frame: a job launched after recovery is current."""
+def test_bundle_launched_after_loss_integrates_despite_older_keyframe():
+    """``stale`` compares the launch frame: launched after the loss, a solve of a
+    keyframe from before the loss is current and integrates."""
     tracker = _window_tracker("pose_window")
     tracker.worker.lost_since = 5
     update = _bundle(tracker, source=1)   # keyframe 1 is before the loss
@@ -666,7 +667,7 @@ def test_joint_reduces_last_frame_drift_long_turntable_catalog():
 
 # --- deterministic deferred budget (ruling Q27) ----------------------------------------
 
-@pytest.mark.parametrize("bad", [0, 1, 2.5, True, "fast", -3])
+@pytest.mark.parametrize("bad", [0, 2.5, True, "fast", -3])
 def test_nfev_budget_validation(bad):
     with pytest.raises(ValueError, match="nfev_budget"):
         BATracker("joint", nfev_budget=bad)
