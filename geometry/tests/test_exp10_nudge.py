@@ -27,7 +27,7 @@ from wrap3d.depth import DepthResult
 from wrap3d.exp2.harness import true_object_mesh, true_pose
 from wrap3d.keyframes import Keyframe, KeyframeStore
 from wrap3d.mesh import Mesh, attach_obj_ref, reference_diagonal
-from wrap3d.methods import Img3DMethod
+from wrap3d.methods import Img3DMethod, MemoryMethod
 from wrap3d.methods import memory as memory_mod
 from wrap3d.methods.base import WrapOutput, validate_output
 from wrap3d.methods import img3d as img3d_mod
@@ -63,11 +63,14 @@ def _unit_sphere_inputs(radius_obs: float, resolution: int = 30):
 
 
 def _pin_registration(monkeypatch, fitness: float) -> None:
-    """The depth job's ICP accepts the overlap at the identity with ``fitness``."""
-    def register(src, dst, method, init, max_dist, iters=30):
-        del src, dst, method, init, max_dist, iters
+    """The depth job's alignment accepts the overlap at the identity with ``fitness``.
+
+    Only the unit tests of the nudge pin it; ``test_alignment_*`` run the real one.
+    """
+    def register_update(self, source, target, max_dist):
+        del self, source, target, max_dist
         return RegResult(np.eye(4), 1.0, float(fitness), 1e-3, 1.0, np.empty((0, 2), np.intp), 0.0)
-    monkeypatch.setattr(memory_mod, "register", register)
+    monkeypatch.setattr(img3d_mod.Img3DMethod, "_register_update", register_update)
     monkeypatch.setattr(memory_mod, "estimate_normals", lambda cloud, radius: cloud)
 
 
@@ -295,6 +298,8 @@ def _field_from_job(tmp_path, monkeypatch):
 @pytest.mark.parametrize(("radius_obs", "fitness", "reason"), [
     (R_UNIT * 1.02, 0.3, "low_fitness"),        # the depth doesn't align with the mesh
     (R_UNIT * 1.2, 1.0, "mostly_rejected"),     # aligned, but residuals beyond 3% of diag
+    (R_UNIT * 1.02, 0.85, "low_fitness"),       # below NUDGE_MIN_FITNESS = 0.9 (ruling R15)
+    (R_UNIT * 1.02, 0.0, "diverged"),           # no pair left after ICP, high identity overlap
 ])
 def test_low_fitness_no_nudge(tmp_path, monkeypatch, radius_obs, fitness, reason):
     """Review Focus 4: a keyframe whose depth disagrees moves nothing, and says why."""
@@ -423,6 +428,123 @@ def test_keyframe_too_small_keeps_job_skip_reason(tmp_path, monkeypatch):
     info = out.diagnostics["nudge"]
     assert info["skip"] == "keyframe_too_small" and info["job_skip"] == "low_fitness"
     assert info["fitness"] == pytest.approx(0.3)
+
+
+# --- the depth alignment (not pinned; ruling R15) --------------------------------------------
+
+K_ALIGN = Intrinsics(600.0, 600.0, 319.5, 239.5, 640, 480)
+
+
+def _smooth_sphere() -> Mesh:
+    """A smooth sphere 0.5 m away: the ill-conditioned case for 6-DOF point-to-plane ICP."""
+    return _sphere(0.15, (0.0, 0.0, 0.5), resolution=60)
+
+
+def _align(method, mesh: Mesh, depth: np.ndarray, mask: np.ndarray):
+    """``method._align_update_depth`` at the identity pose with ``depth`` as update depth."""
+    def frame_depth(source, t):
+        assert source == memory_mod.UPDATE_DEPTH_SOURCE
+        return DepthResult(depth=np.asarray(depth, np.float32), kind="metric_Z",
+                           model_id="test-stub", focal_px=None, device="cpu", ms=0.0)
+    method._K = K_ALIGN
+    method._init = SimpleNamespace(clip_id="align", frame_depth=frame_depth)
+    frame = np.zeros((K_ALIGN.height, K_ALIGN.width, 3), np.uint8)
+    return method._align_update_depth(0, frame, mask, np.eye(4), mesh)
+
+
+def _rendered_depth(mesh: Mesh) -> tuple[np.ndarray, np.ndarray]:
+    r = Open3DRaycastRenderer().render(mesh, np.eye(4), K_ALIGN)
+    hit = np.asarray(r.hit, bool)
+    return np.where(hit, r.depth, np.nan), hit
+
+
+@pytest.mark.parametrize("relief", [0.99, 1.01])
+def test_alignment_on_smooth_mesh_at_true_pose(tmp_path, relief):
+    """The mesh's own render with a 1% relief change, at the exact pose: aligned, not slid.
+
+    Exp 5's 6-DOF point-to-plane slides here (3.5% of the diagonal and 8.5 deg on this sphere
+    at relief 0.99; on the tuning clip's SAM 3D mesh 1.5% and 0.6 deg, and 0.0 fitness on
+    real update depth), which fails these bounds.
+    """
+    mesh = _smooth_sphere()
+    depth, hit = _rendered_depth(mesh)
+    centre = np.nanmedian(depth)
+    alignment = _align(Img3DMethod(MODEL, "nudge", mask_source=SRC, cache_root=tmp_path), mesh,
+                       centre + relief * (depth - centre), hit)
+    report = alignment.report()
+    assert alignment.fitness >= img3d_mod.NUDGE_MIN_FITNESS
+    assert report["correction_t_frac"] < 0.01 and report["correction_rot_deg"] == 0.0
+    assert report["identity_fitness"] == pytest.approx(1.0)
+
+
+def test_alignment_recovers_translated_depth(tmp_path):
+    """An update depth shifted by 2% of the diagonal is moved back onto the mesh."""
+    mesh = _smooth_sphere()
+    diagonal = float(np.linalg.norm(np.ptp(mesh.vertices, axis=0)))
+    shift = 0.02 * diagonal * np.array([0.8, -0.36, 0.48])
+    depth, hit = _rendered_depth(Mesh(mesh.vertices + shift, mesh.faces))
+    alignment = _align(Img3DMethod(MODEL, "fixed", mask_source=SRC, cache_root=tmp_path), mesh,
+                       depth, hit)
+    assert alignment.fitness >= 0.99
+    np.testing.assert_allclose(alignment.correction[:3, 3], -shift, atol=0.001 * diagonal)
+    np.testing.assert_array_equal(alignment.correction[:3, :3], np.eye(3))
+
+
+def _exp5_align_reference(method, frame_index, frame, mask, pose, mesh_snapshot):
+    """``MemoryMethod._align_update_depth`` as it was before the ``_register_update`` hook."""
+    from wrap3d.pointcloud import estimate_normals, masked_cloud, voxel_downsample
+    depth = np.asarray(method._init.frame_depth(memory_mod.UPDATE_DEPTH_SOURCE, frame_index).depth,
+                       float)
+    rendered = Open3DRaycastRenderer(cache_size=2).render(mesh_snapshot, pose, method._K)
+    overlap = (mask & rendered.hit & np.isfinite(depth) & np.isfinite(rendered.depth)
+               & (depth > 0) & (rendered.depth > 0))
+    diagonal = max(float(np.linalg.norm(np.ptp(mesh_snapshot.vertices, axis=0))), 1e-3)
+    voxel = max(diagonal * 0.01, 1e-4)
+    max_dist = max(diagonal * 0.03, 1e-3)
+    normal_radius = max(diagonal * memory_mod.EXTENSION_MAX_NORMAL_RADIUS_FRAC, voxel * 2.0)
+    source = voxel_downsample(masked_cloud(depth, overlap, method._K, rgb=frame,
+                                           erode_px=0, grad_thresh=3.0), voxel)
+    target = voxel_downsample(masked_cloud(rendered.depth, overlap, method._K,
+                                           erode_px=0, grad_thresh=3.0), voxel)
+    fitness, rmse, correction = 0.0, float("nan"), np.eye(4)
+    if min(len(source.points), len(target.points)) >= 30:
+        target = estimate_normals(target, normal_radius)
+        aligned = memory_mod.register(source, target, "p2plane", np.eye(4), max_dist=max_dist,
+                                      iters=30)
+        fitness, rmse = float(aligned.fitness), float(aligned.rmse)
+        if np.isfinite(aligned.T).all():
+            correction = aligned.T
+    return fitness, rmse, correction, len(source.points)
+
+
+@pytest.mark.parametrize("relief", [1.0, 0.97, 0.85])
+def test_memory_method_alignment_unchanged(relief):
+    """MemoryMethod (Exp 5/6, BATracker) still runs its 6-DOF point-to-plane alignment."""
+    mesh = _sphere(0.15, (0.0, 0.0, 0.5), resolution=30)
+    mesh = Mesh(mesh.vertices * [1.0, 0.8, 0.66] + [0.0, 0.0, 0.17], mesh.faces)   # ellipsoid
+    depth, hit = _rendered_depth(Mesh(mesh.vertices + [0.004, -0.002, 0.003], mesh.faces))
+    centre = np.nanmedian(depth)
+    depth = centre + relief * (depth - centre)
+    method = MemoryMethod("keyframes", schedule="triggered")
+    alignment = _align(method, mesh, depth, hit)
+    frame = np.zeros((K_ALIGN.height, K_ALIGN.width, 3), np.uint8)
+    fitness, rmse, correction, n = _exp5_align_reference(method, 0, frame, hit, np.eye(4), mesh)
+    assert alignment.fitness == pytest.approx(fitness, abs=1e-9)
+    assert alignment.rmse == pytest.approx(rmse, abs=1e-9, nan_ok=True)
+    np.testing.assert_allclose(alignment.correction, correction, atol=1e-9)
+    assert alignment.overlap_points == n
+    assert MemoryMethod._extension_min_fitness == memory_mod.EXTENSION_MIN_FITNESS == 0.6
+    assert Img3DMethod._extension_min_fitness == img3d_mod.NUDGE_MIN_FITNESS == 0.9
+
+
+def test_alignment_report_logged(tmp_path, monkeypatch):
+    """Pre-ICP overlap and the correction size reach both diagnostics."""
+    m, frame, mask = _unit_method(tmp_path, monkeypatch, R_UNIT * 1.02)
+    _submit(m, frame, mask, 2)
+    out = _release(m, 2)
+    for diag in (out.diagnostics["last_depth_keyframe"], out.diagnostics["nudge"]):
+        assert diag["identity_fitness"] > 0.9
+        assert diag["correction_rot_deg"] == 0.0 and diag["correction_t_frac"] == 0.0
 
 
 # --- on the long turn-away clip --------------------------------------------------------------

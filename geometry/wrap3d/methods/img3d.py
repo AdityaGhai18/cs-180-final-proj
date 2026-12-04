@@ -19,9 +19,14 @@ the fit gates is ``failed (fit)``. Either way every frame (frame 0 included) is 
 ``diagnostics["lost_reason"]`` set to that label, and no surface model exists: the frame-0
 Depth Pro surface is used only as the registration target, never as the model.
 
-``correction``: ``fixed`` never reshapes the mesh (Exp 5's depth-keyframe job still runs and
-may append surface extensions after the predicted vertices). ``nudge`` (Task X5) runs the same
-job (same kind, keyframes, extensions and timing) and, at alignment fitness >= 0.6, also
+Both variants run Exp 5's depth-keyframe job with two changes (ruling R15): the update depth
+is aligned to the mesh render by a translation-only point-to-plane ICP (``_register_update``;
+Exp 5's 6-DOF one diverges on a smooth predicted mesh), and extensions need alignment fitness
+>= 0.9 (``IMG3D_EXTENSION_MIN_FITNESS``).
+
+``correction``: ``fixed`` never reshapes the mesh (the job may still append surface extensions
+after the predicted vertices). ``nudge`` (Task X5) runs the same job (same kind, keyframes,
+extensions and timing) and, at alignment fitness >= ``NUDGE_MIN_FITNESS`` (0.9), also
 computes a displacement field toward the aligned keyframe depth (``nudge_field``). The field
 is applied when the keyframe is integrated (``_on_keyframe_added``, after the worker
 adapter's stale checks): to the job snapshot's vertices, the live track points and every
@@ -46,6 +51,7 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 from ..async_worker import JobResult
 from ..camera import invert_pose, project, transform, unproject
@@ -55,8 +61,9 @@ from ..mesh import Mesh, reference_diagonal
 from ..metrics.shape import mesh_stretch
 from ..render import RenderOutput
 from .base import InitData, WrapOutput
-from .memory import (EXTENSION_MIN_FITNESS, DepthKeyframeResult, MemoryMethod,
-                     UpdateDepthAlignment, display_reference_coordinates)
+from ..registration import RegResult
+from .memory import (DepthKeyframeResult, MemoryMethod, UpdateDepthAlignment,
+                     display_reference_coordinates)
 from .pnp import reference_depth
 from .schedules import FROZEN_TRIGGER_PARAMETERS
 
@@ -75,6 +82,17 @@ NUDGE_CAP_FRAC = 0.02
 NUDGE_REJECT_FRAC = 0.03           # Exp 5's max_dist: a residual longer than this is an outlier
 NUDGE_MAX_REJECTED_FRAC = 0.5      # more measured residuals rejected than this: no vertex moves
 NUDGE_VISIBLE_TOL_FRAC = 0.01      # vertex depth vs rendered depth at its pixel (visibility)
+# Ruling R15 (Exp 10, from x7-nudge-debug.md): the plan's 0.6 (Exp 5's EXTENSION_MIN_FITNESS)
+# was calibrated for Exp 5's 6-DOF alignment on an observed-surface model. With img3d's
+# translation-only alignment, fitness is 0.92-0.98 at the true poses of the tuning clip, 0.956
+# at 1 deg tracking error and 0.60-0.78 at 14-29 deg; 0.9 separates them, 0.6 does not. The
+# same gate applies to img3d's Exp 5 extensions, so fixed and nudge differ only in the nudge.
+NUDGE_MIN_FITNESS = 0.9
+IMG3D_EXTENSION_MIN_FITNESS = NUDGE_MIN_FITNESS
+# A job whose alignment ends with no point within max_dist although at least this fraction
+# was within it before the ICP is reported as "diverged", not "low_fitness".
+DIVERGED_IDENTITY_FITNESS = 0.5
+ALIGNMENT_ITERS = 30
 _FIELD_CHUNK_ENTRIES = 4_000_000   # query x source distances evaluated per block
 
 
@@ -204,6 +222,46 @@ def nudge_displacements(vertices: np.ndarray, normals: np.ndarray, visible: np.n
     return field_(vertices)
 
 
+def translation_p2plane_icp(source: np.ndarray, target: np.ndarray, target_normals: np.ndarray,
+                           max_dist: float, iters: int = ALIGNMENT_ITERS
+                           ) -> tuple[np.ndarray, float, float]:
+    """Translation-only point-to-plane ICP from the identity: ``(T, fitness, rmse)``.
+
+    Each iteration re-finds nearest neighbours of ``source + t`` in ``target``, keeps pairs
+    within ``max_dist`` and solves ``min sum ((p + t + dt - q) . n)^2`` for ``dt`` (3 DOF:
+    well posed on a curved patch, unlike 6-DOF point-to-plane on a smooth surface, which
+    slides). Stops after ``iters`` iterations, when fewer than 30 pairs remain, or when
+    ``|dt| < 1e-7``. ``T = [[I, t], [0, 1]]``; fitness = fraction of source points within
+    ``max_dist`` after the last step; rmse = their RMS distance (NaN when none).
+    """
+    P = np.asarray(source, float).reshape(-1, 3)
+    Q = np.asarray(target, float).reshape(-1, 3)
+    N = np.asarray(target_normals, float).reshape(-1, 3)
+    t = np.zeros(3)
+    T = np.eye(4)
+    if not len(P) or not len(Q):
+        return T, 0.0, float("nan")
+    tree = cKDTree(Q)
+    for _ in range(int(iters)):
+        dist, idx = tree.query(P + t)
+        sel = dist <= max_dist
+        if sel.sum() < 30:
+            break
+        n = N[idx[sel]]
+        r = np.einsum("ij,ij->i", P[sel] + t - Q[idx[sel]], n)
+        dt = np.linalg.lstsq(n, -r, rcond=None)[0]
+        if not np.isfinite(dt).all():
+            break
+        t = t + dt
+        if np.linalg.norm(dt) < 1e-7:
+            break
+    dist, _ = tree.query(P + t)
+    sel = dist <= max_dist
+    T[:3, 3] = t
+    rmse = float(np.sqrt(np.mean(dist[sel] ** 2))) if sel.any() else float("nan")
+    return T, float(sel.mean()), rmse
+
+
 def _vertex_normals(mesh: Mesh) -> np.ndarray:
     """Area-weighted vertex normals (unit; zero rows stay NaN-free zeros)."""
     tri = mesh.vertices[mesh.faces]
@@ -224,8 +282,8 @@ class NudgeKeyframeResult(DepthKeyframeResult):
     keyframe points that lie on its own extension (any bilinear tap on an extension face);
     the extension is not nudged, so neither are they.
     """
-    displacements: np.ndarray | None
-    n_snapshot: int
+    displacements: np.ndarray | None = None
+    n_snapshot: int = 0
     displacement_field: NudgeField | None = None
     nudge_diag: dict = field(default_factory=dict)
     keyframe_on_extension: np.ndarray | None = None
@@ -257,6 +315,8 @@ def _save_mesh(path: Path, mesh: Mesh) -> None:
 
 class Img3DMethod(MemoryMethod):
     """Keyframe PnP on an image-to-3D mesh registered to frame 0 (see the module docstring)."""
+
+    _extension_min_fitness = IMG3D_EXTENSION_MIN_FITNESS     # ruling R15 (see the constant)
 
     def __init__(self, model: Literal["sam3d", "sf3d"], correction: Literal["fixed", "nudge"],
                  mask_source: str, cache_root: Path | None = None, *,
@@ -313,8 +373,11 @@ class Img3DMethod(MemoryMethod):
             registration_ms=None, T=None, scale=None, fitness=None, rmse=None,
             silhouette_iou=None, init_used=None, n_starts=None, passed=None, ms=None,
             pose_fit=None, mesh_vertices=None, mesh_faces=None,
+            alignment="translation_p2plane", alignment_iters=ALIGNMENT_ITERS,
+            extension_min_fitness=IMG3D_EXTENSION_MIN_FITNESS,
         )
         if self.correction == "nudge":
+            self.run_params.update(nudge_min_fitness=NUDGE_MIN_FITNESS)
             self.run_params.update(
                 nudge_sigma_frac=self.nudge_sigma_frac, nudge_cap_frac=self.nudge_cap_frac,
                 nudge_reject_frac=self.nudge_reject_frac,
@@ -426,6 +489,20 @@ class Img3DMethod(MemoryMethod):
 
     # --- the nudge ----------------------------------------------------------------
 
+    def _register_update(self, source, target, max_dist: float) -> RegResult:
+        """Translation-only point-to-plane ICP (ruling R15; see ``translation_p2plane_icp``).
+
+        Exp 5's 6-DOF point-to-plane diverges on a smooth predicted mesh (fitness 0 even at
+        the exact frame-0 pose, x7-nudge-debug.md section 1); the tracked rotation is kept
+        and only the update depth's drift is corrected.
+        """
+        started = time.perf_counter()
+        T, fitness, rmse = translation_p2plane_icp(
+            np.asarray(source.points), np.asarray(target.points), np.asarray(target.normals),
+            max_dist)
+        return RegResult(T, 1.0, fitness, rmse, fitness, np.empty((0, 2), np.intp),
+                         (time.perf_counter() - started) * 1e3)
+
     def _build_depth_keyframe(self, frame_index: int, frame: np.ndarray, mask: np.ndarray,
                               pose: np.ndarray, mesh_snapshot: Mesh) -> DepthKeyframeResult:
         """``fixed``: Exp 5's job. ``nudge``: Exp 5's job plus the snapshot's displacements."""
@@ -465,9 +542,11 @@ class Img3DMethod(MemoryMethod):
         residual is measured along the normal, so the sub-pixel offset hardly matters.
         """
         diagonal = self._nudge_diagonal
-        diag = {"fitness": float(alignment.fitness), "skip": None}
-        if alignment.fitness < EXTENSION_MIN_FITNESS:
-            diag["skip"] = "low_fitness"
+        diag = {"fitness": float(alignment.fitness), "skip": None, **alignment.report()}
+        if alignment.fitness < NUDGE_MIN_FITNESS:
+            diverged = (alignment.fitness <= 0.0
+                        and alignment.identity_fitness >= DIVERGED_IDENTITY_FITNESS)
+            diag["skip"] = "diverged" if diverged else "low_fitness"
             return None, None, diag
         correction = np.asarray(alignment.correction, float)
         pose_obs = invert_pose(correction) @ np.asarray(pose, float)

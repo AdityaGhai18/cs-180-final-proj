@@ -2,18 +2,20 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 import cv2
 import numpy as np
 
 from ..async_worker import Job, JobResult
-from ..camera import invert_pose, transform
+from scipy.spatial import cKDTree
+
+from ..camera import invert_pose, rotation_angle_deg, transform
 from ..keyframes import Keyframe, KeyframeStore, relocalize, sift_features
 from ..mesh import Mesh, attach_obj_ref, mesh_from_depth
 from ..pointcloud import estimate_normals, masked_cloud, voxel_downsample
-from ..registration import register
+from ..registration import RegResult, register
 from ..render import Open3DRaycastRenderer, RenderOutput
 from .base import InitData, WrapOutput
 from .pnp import PnPMethod, _bilinear
@@ -35,6 +37,10 @@ class DepthKeyframeResult:
     overlap_points: int
     extension_faces: int
     extension_capped: bool
+    # Alignment report (logged in ``last_depth_keyframe``): ``identity_fitness`` (fraction of
+    # update-depth points within max_dist of the snapshot before any ICP step),
+    # ``correction_rot_deg`` and ``correction_t_frac`` (|t| / snapshot diagonal).
+    alignment: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -51,6 +57,24 @@ class UpdateDepthAlignment:
     rmse: float
     correction: np.ndarray
     overlap_points: int
+    identity_fitness: float = float("nan")
+    diagonal: float = float("nan")
+
+    def report(self) -> dict:
+        """Pre-ICP overlap and the size of the correction, for the logs."""
+        T = np.asarray(self.correction, float)
+        return {"identity_fitness": float(self.identity_fitness),
+                "correction_rot_deg": float(rotation_angle_deg(T[:3, :3])),
+                "correction_t_frac": float(np.linalg.norm(T[:3, 3]) / self.diagonal)}
+
+
+def _identity_fitness(source, target, max_dist: float) -> float:
+    """Fraction of ``source`` points within ``max_dist`` of ``target`` (no ICP step)."""
+    src, dst = np.asarray(source.points), np.asarray(target.points)
+    if not len(src) or not len(dst):
+        return 0.0
+    dist, _ = cKDTree(dst).query(src, distance_upper_bound=max_dist * (1 + 1e-12))
+    return float(np.mean(dist <= max_dist))
 
 
 def _empty_points() -> np.ndarray:
@@ -143,6 +167,9 @@ class MemoryMethod(PnPMethod):
     """
 
     name = "memory"
+    # Minimum depth-alignment fitness for a surface extension. Exp 5's value; subclasses with
+    # a different alignment estimator (Img3DMethod) override it.
+    _extension_min_fitness = EXTENSION_MIN_FITNESS
 
     def __init__(self, variant: Literal["prev_only", "anchor0", "keyframes"],
                  schedule: str | None = None, trigger_parameters: dict | None = None,
@@ -302,24 +329,32 @@ class MemoryMethod(PnPMethod):
         target = voxel_downsample(masked_cloud(rendered.depth, overlap, self._K,
                                                erode_px=0, grad_thresh=3.0), voxel)
         fitness, rmse, correction = 0.0, float("nan"), np.eye(4)
+        identity_fitness = _identity_fitness(source, target, max_dist)
         if min(len(source.points), len(target.points)) >= 30:
             target = estimate_normals(target, normal_radius)
-            aligned = register(source, target, "p2plane", np.eye(4), max_dist=max_dist, iters=30)
+            aligned = self._register_update(source, target, max_dist)
             fitness, rmse = float(aligned.fitness), float(aligned.rmse)
             if np.isfinite(aligned.T).all():
                 correction = aligned.T
         return UpdateDepthAlignment(depth=depth, rendered=rendered, renderer=renderer,
                                     fitness=fitness, rmse=rmse, correction=correction,
-                                    overlap_points=len(source.points))
+                                    overlap_points=len(source.points),
+                                    identity_fitness=identity_fitness, diagonal=diagonal)
+
+    def _register_update(self, source, target, max_dist: float) -> RegResult:
+        """Rigidly align the update-depth cloud (``source``) to the snapshot render
+        (``target``, with normals). Exp 5: 6-DOF point-to-plane ICP from the identity."""
+        return register(source, target, "p2plane", np.eye(4), max_dist=max_dist, iters=30)
 
     def _depth_keyframe_from_alignment(self, alignment: UpdateDepthAlignment, frame_index: int,
                                        frame: np.ndarray, mask: np.ndarray, pose: np.ndarray,
                                        mesh_snapshot: Mesh) -> DepthKeyframeResult:
-        """Mesh uncovered mask pixels (at fitness >= 0.6) and describe the view."""
+        """Mesh uncovered mask pixels (at fitness >= ``_extension_min_fitness``) and describe
+        the view."""
         extension = None
         capped = False
         uncovered = mask & ~alignment.rendered.hit
-        if alignment.fitness >= EXTENSION_MIN_FITNESS and np.any(uncovered):
+        if alignment.fitness >= self._extension_min_fitness and np.any(uncovered):
             extension, capped = _new_surface_mesh(alignment.depth, uncovered, self._K, pose,
                                                   alignment.correction, len(mesh_snapshot.faces))
         combined = (Mesh.merged([mesh_snapshot, extension]) if extension is not None
@@ -331,7 +366,7 @@ class MemoryMethod(PnPMethod):
             keyframe=keyframe, extension=extension, fitness=alignment.fitness,
             rmse=alignment.rmse, overlap_points=alignment.overlap_points,
             extension_faces=0 if extension is None else len(extension.faces),
-            extension_capped=capped,
+            extension_capped=capped, alignment=alignment.report(),
         )
 
     def _integrate_ready(self, timestamp: float, out: WrapOutput) -> bool:
@@ -353,7 +388,7 @@ class MemoryMethod(PnPMethod):
                 self._on_keyframe_added(value.keyframe, result, timestamp, out)
             else:
                 self._on_keyframe_too_small(result, out)
-            if value.extension is not None and value.fitness >= EXTENSION_MIN_FITNESS:
+            if value.extension is not None and value.fitness >= self._extension_min_fitness:
                 self._mesh = Mesh.merged([self._mesh, value.extension])
                 out.events.append(f"surface_extended:{value.extension_faces}")
                 changed = True
@@ -366,6 +401,7 @@ class MemoryMethod(PnPMethod):
                 "keyframe_points": len(value.keyframe.points_obj),
                 "extension_faces": value.extension_faces,
                 "extension_capped": value.extension_capped,
+                **value.alignment,
             }
         return changed
 
