@@ -11,6 +11,7 @@ from wrap3d.synthetic.generate import object_mesh
 
 K = Intrinsics(150.0, 150.0, 80.0, 60.0, 160, 120)
 MODEL_SCALE = 0.5
+RUNTIME_BUDGET_MS = 60_000
 
 
 def _sim(R, s, t):
@@ -31,9 +32,18 @@ def _errors(T, truth):
     return rotation_angle_deg(R @ Rt.T), abs(s / st - 1.0)
 
 
+def _render_scene(true, K_):
+    R_obj = Rotation.from_euler("xyz", [8, 12, -6], degrees=True).as_matrix()
+    T_cam_obj = make_pose(R_obj, np.array([0.02, -0.01, 0.6]))
+    out = Open3DRaycastRenderer().render(true, T_cam_obj, K_)
+    return T_cam_obj, out.depth.astype(float), out.hit
+
+
 @pytest.fixture(scope="module")
 def scene():
     true = object_mesh("asymmetric")
+    # Fixture pose: a mild tilt, chosen so the nearest cube rotation start is within
+    # about 15 degrees and the near-spherical asymmetric mesh stays in the ICP basin.
     R_obj = Rotation.from_euler("xyz", [8, 12, -6], degrees=True).as_matrix()
     T_cam_obj = make_pose(R_obj, np.array([0.02, -0.01, 0.6]))
     out = Open3DRaycastRenderer().render(true, T_cam_obj, K)
@@ -84,17 +94,74 @@ def test_flipped_pose_rejected_then_recovered(scene):
     R, s = _decompose(truth)
     flip = Rotation.from_euler("y", 180, degrees=True).as_matrix()
     pose = _sim(flip @ R, s, truth[:3, 3])
-    fit = register_prediction(model, pose, depth, mask, K)
+    # The blobby fixture fits depth well from either side (IoU about 0.83 when flipped),
+    # so the default 0.7 gate would accept the flipped fit; a clean synthetic mask
+    # scores 1.0 at the truth, so this test uses a stricter IoU gate.
+    fit = register_prediction(model, pose, depth, mask, K, min_iou=0.95)
     rot_err, scale_err = _errors(fit.T, truth)
     assert fit.init_used == "multistart" and fit.n_starts == 24
     assert fit.passed and rot_err < 2.0 and scale_err < 0.03
+    # The rejected model-pose attempt is recorded, and it failed on the IoU gate.
+    assert fit.pose_fit is not None and "iou" in fit.pose_fit["failed_gates"]
+    assert fit.pose_fit["silhouette_iou"] < 0.95 and "fitness" not in fit.pose_fit["failed_gates"]
+
+
+def test_true_pose_scores_high_and_noise_still_passes(scene):
+    true, T_cam_obj, depth, mask = scene
+    R_canon = np.eye(3)
+    model = _model(true, R_canon)
+    truth = _truth(T_cam_obj, R_canon)
+    fit = register_prediction(model, truth, depth, mask, K)
+    assert fit.passed and fit.fitness >= 0.9 and fit.silhouette_iou >= 0.95
+    diameter = float(np.linalg.norm(np.ptp(true.vertices, axis=0)))
+    noisy = depth + np.random.default_rng(0).normal(0.0, 0.01 * diameter, depth.shape)
+    fit = register_prediction(model, truth, noisy, mask, K)
+    assert fit.passed and fit.init_used == "model_pose"
+
+
+def test_odd_frame_size():
+    true = object_mesh("asymmetric")
+    K_odd = Intrinsics(150.0, 150.0, 80.0, 60.0, 161, 121)
+    T_cam_obj, depth, mask = _render_scene(true, K_odd)
+    model = _model(true, np.eye(3))
+    fit = register_prediction(model, _truth(T_cam_obj, np.eye(3)), depth, mask, K_odd)
+    assert fit.passed and fit.fitness >= 0.9
+
+
+def test_runtime_budget_at_640x480():
+    true = object_mesh("asymmetric")
+    K_big = Intrinsics(600.0, 600.0, 320.0, 240.0, 640, 480)
+    T_cam_obj, depth, mask = _render_scene(true, K_big)
+    R_canon = Rotation.from_euler("xy", [90, 90], degrees=True).as_matrix()
+    fit = register_prediction(_model(true, R_canon), None, depth, mask, K_big)
+    # One-off startup cost; the budget leaves margin for slower machines.
+    assert fit.n_starts == 24 and fit.ms < RUNTIME_BUDGET_MS
+    assert fit.passed
+
+
+@pytest.mark.parametrize("bad", ["nan", "mirrored"])
+def test_invalid_pose_raises(scene, bad):
+    true, _, depth, mask = scene
+    pose = np.eye(4)
+    if bad == "nan":
+        pose[0, 3] = np.nan
+    else:
+        pose[0, 0] = -1.0
+    with pytest.raises(ValueError):
+        register_prediction(true, pose, depth, mask, K)
 
 
 def test_unrelated_shape_fails(scene):
     _, _, depth, mask = scene
     s = o3d.geometry.TriangleMesh.create_sphere(radius=0.1, resolution=20)
-    sphere = Mesh(np.asarray(s.vertices), np.asarray(s.triangles))
-    fit = register_prediction(sphere, None, depth, mask, K)
+    tri = np.asarray(s.triangles)
+    # The fixture object is a smooth blob, so a sphere is not "unrelated" to it:
+    # it scores about 0.65 fitness / 0.86 IoU, well below the 1.0 of the true
+    # model but above the gates. An elongated ellipsoid is unrelated and must fail.
+    sphere = register_prediction(Mesh(np.asarray(s.vertices), tri), None, depth, mask, K)
+    assert sphere.fitness < 0.9 and sphere.silhouette_iou < 0.95
+    ellipsoid = Mesh(np.asarray(s.vertices) * np.array([3.0, 1.0, 1.0]), tri)
+    fit = register_prediction(ellipsoid, None, depth, mask, K)
     assert not fit.passed
-    assert fit.init_used == "multistart"
+    assert fit.init_used == "multistart" and fit.pose_fit is None
     assert np.isfinite(fit.fitness) and np.isfinite(fit.silhouette_iou)

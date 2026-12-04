@@ -13,7 +13,7 @@ and target to source) so a small model cannot hide inside a large target.
 from __future__ import annotations
 
 import itertools
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import perf_counter
 from typing import Literal
 
@@ -34,7 +34,7 @@ FIT_MIN_IOU = 0.7
 # Outer rounds: (correspondence distance, ICP iterations) as fractions of the target extent.
 _ROUNDS = ((0.25, 10), (0.12, 10), (0.06, 10), (0.04, 10))
 _VOXEL_FRAC = 0.03
-_MAX_SRC = 4000
+_MAX_SRC = 6000
 _ERODE_PX = 2
 _BACK_WEIGHT = 4
 _EVAL_DIST_FRAC = 0.015
@@ -44,6 +44,9 @@ _REFINE_MAXFEV = 100
 _FD_STEPS = (0.001, 0.002, 0.005)
 _XOR_WEIGHT = 0.3
 _REFINE_TOP = 2
+_WORK_SIDE = 160  # longest side of the working view for ICP, evaluation and the fine polish
+_COARSE_SIDE = 64
+_VIEW_PAD = 0.15  # padding around the mask bounding box, as a fraction of its size
 
 _RENDERER = Open3DRaycastRenderer()
 
@@ -61,6 +64,7 @@ class FitResult:
     n_starts: int
     passed: bool
     ms: float
+    pose_fit: dict | None = None  # the model-pose attempt: fitness, IoU, failed gates
 
 
 def _cube_rotations() -> list[np.ndarray]:
@@ -83,10 +87,41 @@ def _scale_of(T: np.ndarray) -> float:
     return float(np.cbrt(np.linalg.det(T[:3, :3])))
 
 
-def _visible_points(
-    mesh: Mesh, T: np.ndarray, K: Intrinsics, voxel: float
-) -> Cloud | None:
-    """Mesh surface points (in C0, at guess T) seen by the camera, one row per kept pixel."""
+@dataclass
+class _View:
+    """Mask-cropped, subsampled copy of the frame: its intrinsics, depth and mask.
+
+    Subsampled pixel i is original pixel offset + step * i, so intrinsics scale
+    exactly (fx / step, cx shifted then divided) and odd sizes need no special case.
+    """
+
+    K: Intrinsics
+    depth: np.ndarray
+    mask: np.ndarray
+
+
+def _view(K: Intrinsics, depth: np.ndarray, mask: np.ndarray, max_side: int) -> _View:
+    ys, xs = np.nonzero(mask)
+    pad_y = int(np.ceil(_VIEW_PAD * (ys.max() - ys.min() + 1))) + 2
+    pad_x = int(np.ceil(_VIEW_PAD * (xs.max() - xs.min() + 1))) + 2
+    y0, y1 = max(ys.min() - pad_y, 0), min(ys.max() + pad_y + 1, mask.shape[0])
+    x0, x1 = max(xs.min() - pad_x, 0), min(xs.max() + pad_x + 1, mask.shape[1])
+    step = max(1, int(np.ceil(max(y1 - y0, x1 - x0) / max_side)))
+    d = np.asarray(depth, dtype=float)[y0:y1:step, x0:x1:step]
+    m = mask[y0:y1:step, x0:x1:step]
+    Kv = replace(
+        K, fx=K.fx / step, fy=K.fy / step, cx=(K.cx - x0) / step, cy=(K.cy - y0) / step,
+        width=d.shape[1], height=d.shape[0],
+    )
+    return _View(Kv, d, m)
+
+
+def _visible_points(mesh: Mesh, T: np.ndarray, K: Intrinsics, voxel: float | None) -> Cloud | None:
+    """Mesh surface points (in C0, at guess T) seen by the camera.
+
+    With `voxel=None` every hit pixel is kept (dense, for evaluation); otherwise
+    the points are voxel-downsampled. Either way at most _MAX_SRC rows are kept.
+    """
     moved = mesh.with_vertices(transform(T, mesh.vertices))
     out = _RENDERER.render(moved, np.eye(4), K)
     hit = out.hit
@@ -94,7 +129,9 @@ def _visible_points(
         return None
     points = out.obj_xyz[hit]
     pixels = np.argwhere(hit)[:, ::-1]
-    cloud = voxel_downsample(Cloud(points, None, None, pixels), voxel)
+    cloud = Cloud(points, None, None, pixels)
+    if voxel is not None:
+        cloud = voxel_downsample(cloud, voxel)
     if len(cloud.points) > _MAX_SRC:
         keep = np.linspace(0, len(cloud.points) - 1, _MAX_SRC).astype(int)
         cloud = Cloud(cloud.points[keep], None, None, cloud.pixels[keep])
@@ -106,30 +143,6 @@ def _iou(mesh: Mesh, T: np.ndarray, mask: np.ndarray, K: Intrinsics) -> float:
     hit = _RENDERER.render(moved, np.eye(4), K).hit
     union = np.logical_or(hit, mask).sum()
     return float(np.logical_and(hit, mask).sum() / union) if union else 0.0
-
-
-def _pairs(cur, src_pix, dst, pix_map, tree_dst, max_dist):
-    """Forward and backward correspondences as stacked (a, b) point arrays.
-
-    Each visible source point is paired with the target point at its own pixel
-    when there is one within the gate (projective association, which keeps scale
-    and depth pinned), otherwise with its nearest target point. Target points not
-    claimed by a source point are paired with their nearest source point, so
-    uncovered target pulls the model over it. Returns (a, b, fwd_frac, bwd_frac).
-    """
-    tgt = pix_map[src_pix[:, 1], src_pix[:, 0]]
-    d_nn, i_nn = tree_dst.query(cur)
-    idx = np.where(tgt >= 0, tgt, i_nn)
-    d_f = np.linalg.norm(cur - dst[idx], axis=1)
-    ok_f = d_f <= max_dist
-    d_b, i_b = cKDTree(cur).query(dst)
-    ok_b = d_b <= max_dist
-    claimed = np.zeros(len(dst), dtype=bool)
-    claimed[idx[ok_f]] = True
-    back = ok_b & ~claimed
-    a = np.vstack((cur[ok_f], np.repeat(cur[i_b[back]], _BACK_WEIGHT, axis=0)))
-    b = np.vstack((dst[idx[ok_f]], np.repeat(dst[back], _BACK_WEIGHT, axis=0)))
-    return a, b, float(ok_f.mean()), float(ok_b.mean())
 
 
 def _p2plane_step(cur, dst, normals, tree_dst, max_dist, center):
@@ -212,18 +225,16 @@ def _icp_rounds(mesh, T0, cloud, extent, K):
     return T
 
 
-def _refine(mesh, T0, depth0, mask0, K, extent, center, step=1, fd_steps=(0.005,)):
+def _refine(mesh, T0, view, extent, center, fd_steps=(0.005,)):
     """Polish T by least squares on rendered depth and silhouette disagreement.
 
     Residuals are clipped depth differences where both the render and the mask
     cover a pixel, plus a fixed penalty per silhouette-mismatch pixel. The render
     is piecewise constant at silhouette edges, so the finite-difference step
     matters; each step in `fd_steps` is tried and the lowest final cost wins.
-    `step` subsamples the images for a coarse pass.
+    `view` bounds the image size, hence the cost, at any frame resolution.
     """
-    Kh = K if step == 1 else K.scale_to(K.width // step, K.height // step)
-    depth_h = np.nan_to_num(np.asarray(depth0, dtype=float)[::step, ::step], nan=0.0)
-    mask_h = mask0[::step, ::step]
+    Kh, depth_h, mask_h = view.K, np.nan_to_num(view.depth, nan=0.0), view.mask
     clip = _CLIP_FRAC * extent
     steps = np.array([0.1, 0.1, 0.1, 0.1, 0.03 * extent, 0.03 * extent, 0.03 * extent])
     pivot = np.eye(4)
@@ -252,25 +263,38 @@ def _refine(mesh, T0, depth0, mask0, K, extent, center, step=1, fd_steps=(0.005,
     return delta_of(best.x) @ T0, float(best.cost)
 
 
-def _polish(mesh, T, depth0, mask0, K, extent, center):
-    """Half-resolution pass, then a full-resolution pass over several difference steps.
+def _polish(mesh, T, coarse, fine, extent, center):
+    """Coarse-view pass, then a fine-view pass over several difference steps.
 
     Returns (T, cost); costs are comparable across calls.
     """
-    T, _ = _refine(mesh, T, depth0, mask0, K, extent, center, step=2)
-    return _refine(mesh, T, depth0, mask0, K, extent, center, fd_steps=_FD_STEPS)
+    T, _ = _refine(mesh, T, coarse, extent, center)
+    return _refine(mesh, T, fine, extent, center, fd_steps=_FD_STEPS)
 
 
-def _evaluate(mesh, T, cloud, pix_map, extent, mask, K):
-    """Fitness (smaller of the two inlier fractions), RMSE and silhouette IoU at T."""
-    src = _visible_points(mesh, T, K, _VOXEL_FRAC * extent)
+def _evaluate(mesh, T, cloud, valid, extent, view):
+    """Fitness, RMSE and silhouette IoU at T, measured on the dense visible surface.
+
+    Source points are every rendered pixel (not a voxel sample, which would cap the
+    score at a perfect fit). Forward: source points on target pixels to the nearest
+    target point. Backward: target points to the nearest source point. Fitness is
+    the smaller inlier fraction, with the gate widened to 1.5 pixel spacings so
+    a noise-free exact fit scores near 1. RMSE is over the unweighted forward pairs.
+    """
+    src = _visible_points(mesh, T, view.K, None)
     if src is None:
         return 0.0, 0.0, 0.0
-    a, b, f_fwd, f_bwd = _pairs(
-        src.points, src.pixels, cloud.points, pix_map, cKDTree(cloud.points), _EVAL_DIST_FRAC * extent
-    )
-    rmse = float(np.sqrt(np.mean(np.sum((a - b) ** 2, axis=1)))) if len(a) else 0.0
-    return min(f_fwd, f_bwd), rmse, _iou(mesh, T, mask, K)
+    pixel = float(np.median(cloud.points[:, 2])) / view.K.fx
+    gate = max(_EVAL_DIST_FRAC * extent, 1.5 * pixel)
+    on_target = valid[src.pixels[:, 1], src.pixels[:, 0]]
+    if not on_target.any():
+        return 0.0, 0.0, _iou(mesh, T, view.mask, view.K)
+    d_f, _ = cKDTree(cloud.points).query(src.points[on_target])
+    d_b, _ = cKDTree(src.points).query(cloud.points)
+    ok = d_f <= gate
+    rmse = float(np.sqrt(np.mean(d_f[ok] ** 2))) if ok.any() else 0.0
+    fitness = float(min(ok.mean(), (d_b <= gate).mean()))
+    return fitness, rmse, _iou(mesh, T, view.mask, view.K)
 
 
 def _start_transform(R: np.ndarray, mesh: Mesh, target_points: np.ndarray) -> np.ndarray:
@@ -304,53 +328,75 @@ def register_prediction(
     """
     started = perf_counter()
     mask0 = np.asarray(mask0, dtype=bool)
-    cloud = masked_cloud(depth0, mask0, K, erode_px=_ERODE_PX)
-    if len(cloud.points) >= 10:
-        ext0 = float(np.linalg.norm(np.ptp(cloud.points, axis=0)))
-        cloud = estimate_normals(cloud, _NORMAL_RADIUS_FRAC * ext0)
+    if pose is not None:
+        pose = np.asarray(pose, dtype=float)
+        if pose.shape != (4, 4) or not np.all(np.isfinite(pose)) or np.linalg.det(pose[:3, :3]) <= 0:
+            raise ValueError("pose must be a finite 4x4 similarity with positive determinant")
 
-    def result(T, fitness, rmse, iou, used, n_starts):
+    def result(T, fitness, rmse, iou, used, n_starts, pose_fit):
         passed = bool(fitness >= min_fitness and iou >= min_iou)
         return FitResult(
             T, _scale_of(T), float(fitness), float(rmse), float(iou), used, n_starts,
-            passed, (perf_counter() - started) * 1000,
+            passed, (perf_counter() - started) * 1000, pose_fit,
         )
 
-    if len(cloud.points) < 10:
-        T = np.eye(4) if pose is None else np.asarray(pose, dtype=float)
-        return result(T, 0.0, 0.0, 0.0, "model_pose" if pose is not None else "multistart", 0)
-    pix_map = np.full(mask0.shape, -1, dtype=np.intp)
-    pix_map[cloud.pixels[:, 1], cloud.pixels[:, 0]] = np.arange(len(cloud.points))
-    extent = float(np.linalg.norm(np.ptp(cloud.points, axis=0)))
+    def gates(fitness, iou):
+        return [name for name, ok in (("fitness", fitness >= min_fitness), ("iou", iou >= min_iou)) if not ok]
 
+    if not mask0.any():
+        T = np.eye(4) if pose is None else pose
+        # No target, so no start was run (n_starts=0).
+        return result(T, 0.0, 0.0, 0.0, "model_pose" if pose is not None else "multistart", 0, None)
+    work = _view(K, depth0, mask0, _WORK_SIDE)
+    cloud = masked_cloud(work.depth, work.mask, work.K, erode_px=_ERODE_PX)
+    if len(cloud.points) < 10:
+        T = np.eye(4) if pose is None else pose
+        return result(T, 0.0, 0.0, 0.0, "model_pose" if pose is not None else "multistart", 0, None)
+    extent = float(np.linalg.norm(np.ptp(cloud.points, axis=0)))
+    cloud = estimate_normals(cloud, _NORMAL_RADIUS_FRAC * extent)
+    valid = np.zeros(work.mask.shape, dtype=bool)
+    valid[cloud.pixels[:, 1], cloud.pixels[:, 0]] = True
+    coarse = _view(K, depth0, mask0, _COARSE_SIDE)
     center = cloud.points.mean(axis=0)
-    depth0 = np.asarray(depth0, dtype=float)
+
+    def evaluate(T):
+        return _evaluate(mesh, T, cloud, valid, extent, work)
 
     def fit_from(T0):
         """Polish both the raw start and its ICP result; keep the lower-cost one."""
-        icp = _icp_rounds(mesh, T0, cloud, extent, K)
+        icp = _icp_rounds(mesh, T0, cloud, extent, work.K)
         T, _ = min(
-            (_polish(mesh, start, depth0, mask0, K, extent, center) for start in (icp, T0)),
+            (_polish(mesh, start, coarse, work, extent, center) for start in (icp, T0)),
             key=lambda item: item[1],
         )
-        return (T, *_evaluate(mesh, T, cloud, pix_map, extent, mask0, K))
+        return (T, *evaluate(T))
 
+    pose_fit = pose_best = None
     if pose is not None:
         T, fitness, rmse, iou = fit_from(pose)
-        if fitness >= min_fitness and iou >= min_iou:
-            return result(T, fitness, rmse, iou, "model_pose", 1)
+        pose_fit = {
+            "fitness": float(fitness), "silhouette_iou": float(iou), "rmse": float(rmse),
+            "failed_gates": gates(fitness, iou),
+        }
+        if not pose_fit["failed_gates"]:
+            return result(T, fitness, rmse, iou, "model_pose", 1, pose_fit)
+        pose_best = (fitness * iou, T, fitness, rmse, iou)
 
     starts = []
     for R in _ROTATIONS:
-        T = _icp_rounds(mesh, _start_transform(R, mesh, cloud.points), cloud, extent, K)
-        fitness, rmse, iou = _evaluate(mesh, T, cloud, pix_map, extent, mask0, K)
+        T = _icp_rounds(mesh, _start_transform(R, mesh, cloud.points), cloud, extent, work.K)
+        fitness, rmse, iou = evaluate(T)
         starts.append((fitness * iou, T))
     starts.sort(key=lambda item: -item[0])
     best = None
     for _, T0 in starts[:_REFINE_TOP]:
-        T, _ = _polish(mesh, T0, depth0, mask0, K, extent, center)
-        fitness, rmse, iou = _evaluate(mesh, T, cloud, pix_map, extent, mask0, K)
+        T, _ = _polish(mesh, T0, coarse, work, extent, center)
+        fitness, rmse, iou = evaluate(T)
         if best is None or fitness * iou > best[0]:
             best = (fitness * iou, T, fitness, rmse, iou)
+    used = "multistart"
+    # A failed model-pose fit that still beats every start is returned (as a failure) under its own label.
+    if pose_best is not None and pose_best[0] > best[0] and gates(best[2], best[4]):
+        best, used = pose_best, "model_pose"
     _, T, fitness, rmse, iou = best
-    return result(T, fitness, rmse, iou, "multistart", N_ORIENTATIONS)
+    return result(T, fitness, rmse, iou, used, N_ORIENTATIONS, pose_fit)
