@@ -11,9 +11,17 @@ Each true point is ``visible0`` if ``depth_test`` against frame 0's true depth (
 ``gt0.visible``) passes, else ``hidden0``. Per pixel the error is
 ``|S(obj_xyz) − p_true| / tile_true`` with ``tile_true = dense.diameter / 4``.
 
+Scoring follows the runner's rule: errors are scored on every ``valid`` pixel with finite
+``obj_xyz`` in ``mask ∩ gt.visible``, lost frames included (they still show texture).
 Coverage per class: covered pixels over that class's pixels in ``mask ∩ gt.visible``, summed
-over frames. A pixel is covered (and scored) when it is ``valid`` with finite ``obj_xyz`` on a
-frame that is not ``lost``: a lost frame covers 0 and scores nothing.
+over frames, where a lost frame covers 0.
+
+Memory: nothing grows with the clip in RAM, so the runner's measured peak is unaffected.
+Medians and p95 come from a fixed log-spaced histogram per class (``ERR_BIN_EDGES``: one bin
+[0, 1e-4) then bins 0.5% wide in ratio up to 1e4 tiles, plus an overflow bin capped by the
+running maximum), interpolated linearly inside the bin: accurate to 0.5% relative above
+1e-4 tiles and to 1e-4 tiles absolute below. The stride-4 grids for ``hidden_side.npz`` are
+appended to a spool file on disk (``spool_path``) and only read back by ``grids``/``save``.
 """
 from __future__ import annotations
 
@@ -29,6 +37,9 @@ HIDDEN_GRID_STRIDE = 4
 MIN_FIT_PX = 30
 CLASSES = {"visible0": 1, "hidden0": 2}
 NPZ_NAME = "hidden_side.npz"
+ERR_BIN_MIN, ERR_BIN_MAX, ERR_BIN_RATIO = 1e-4, 1e4, 1.005
+_N_LOG = int(np.ceil(np.log(ERR_BIN_MAX / ERR_BIN_MIN) / np.log(ERR_BIN_RATIO)))
+ERR_BIN_EDGES = np.concatenate([[0.0], np.geomspace(ERR_BIN_MIN, ERR_BIN_MAX, _N_LOG + 1)])
 
 
 def similarity_to_json(sim: tuple[float, np.ndarray, np.ndarray] | None) -> dict | None:
@@ -47,10 +58,49 @@ def _stats(v: np.ndarray) -> tuple[float, float]:
     return float(np.median(v)), float(np.percentile(v, 95))
 
 
-class HiddenSideScorer:
-    """Accumulates per-frame hidden-side errors and coverage; call ``add_frame`` from t = 0."""
+class _ErrHistogram:
+    """Fixed log-spaced histogram of non-negative errors; the last bin is overflow."""
 
-    def __init__(self, K: Intrinsics, dense, stride: int = HIDDEN_GRID_STRIDE):
+    def __init__(self):
+        self.counts = np.zeros(len(ERR_BIN_EDGES), np.int64)  # len(edges) - 1 bins + overflow
+        self.max = 0.0
+
+    def add(self, v: np.ndarray) -> None:
+        if v.size == 0:
+            return
+        idx = np.searchsorted(ERR_BIN_EDGES, v, side="right") - 1
+        self.counts += np.bincount(idx, minlength=len(self.counts))
+        self.max = max(self.max, float(v.max()))
+
+    @property
+    def n(self) -> int:
+        return int(self.counts.sum())
+
+    def quantile(self, q: float) -> float:
+        n = self.n
+        if n == 0:
+            return float("nan")
+        cum = np.cumsum(self.counts)
+        rank = q * n
+        i = int(np.searchsorted(cum, rank, side="left"))
+        i = min(i, len(self.counts) - 1)
+        before = cum[i - 1] if i > 0 else 0
+        lo = ERR_BIN_EDGES[i]
+        hi = ERR_BIN_EDGES[i + 1] if i + 1 < len(ERR_BIN_EDGES) else self.max
+        hi = min(hi, self.max) if self.max >= lo else hi
+        frac = (rank - before) / self.counts[i] if self.counts[i] else 0.0
+        return float(lo + np.clip(frac, 0.0, 1.0) * (hi - lo))
+
+
+class HiddenSideScorer:
+    """Accumulates per-frame hidden-side errors and coverage; call ``add_frame`` from t = 0.
+
+    ``spool_path``: file the stride-4 grids are appended to (removed by ``save``). Without
+    one the grids are kept in memory (tests, small clips).
+    """
+
+    def __init__(self, K: Intrinsics, dense, stride: int = HIDDEN_GRID_STRIDE,
+                 spool_path: Path | None = None):
         self.K = K
         self.dense = dense
         self.stride = stride
@@ -61,11 +111,15 @@ class HiddenSideScorer:
         self._started = False
         self.similarity: tuple[float, np.ndarray, np.ndarray] | None = None
         self.n_fit_px = 0
-        self._errs = {c: [] for c in CLASSES}
+        self._hist = {c: _ErrHistogram() for c in CLASSES}
         self._n_class = dict.fromkeys(CLASSES, 0)
         self._n_cov = dict.fromkeys(CLASSES, 0)
-        self._err_grid: list[np.ndarray] = []
-        self._cls_grid: list[np.ndarray] = []
+        self._spool = Path(spool_path) if spool_path is not None else None
+        if self._spool is not None:
+            self._spool.write_bytes(b"")
+        self._grid_shape: tuple[int, int] | None = None
+        self._n_frames = 0
+        self._mem_grids: list[tuple[np.ndarray, np.ndarray]] = []
 
     def add_frame(self, t: int, out, mask: np.ndarray, gt=None) -> None:
         """Score frame ``t``; ``gt`` is ``dense.frame(t)`` if the caller already loaded it."""
@@ -83,15 +137,15 @@ class HiddenSideScorer:
             _, _, vis = depth_test(self.K, p_true[region], self._depth0)
             cls[region] = np.where(vis, CLASSES["visible0"], CLASSES["hidden0"])
 
-        if out.lost or out.obj_xyz is None:
-            covered = np.zeros((H, W), bool)
+        if out.obj_xyz is None:
+            scored = np.zeros((H, W), bool)
         else:
-            covered = (region & np.asarray(out.valid, bool)
-                       & np.isfinite(out.obj_xyz).all(-1))
+            scored = region & np.asarray(out.valid, bool) & np.isfinite(out.obj_xyz).all(-1)
+        covered = scored if not out.lost else np.zeros((H, W), bool)
 
         if t == 0:
             self._started = True
-            self.n_fit_px = int(covered.sum())
+            self.n_fit_px = int(covered.sum())  # a lost frame 0 fits nothing (failed method)
             if self.n_fit_px >= MIN_FIT_PX:
                 try:
                     self.similarity = umeyama(out.obj_xyz[covered], p_true[covered],
@@ -100,40 +154,56 @@ class HiddenSideScorer:
                     self.similarity = None
 
         err = np.full((H, W), np.nan)
-        if self.similarity is not None and covered.any():
+        if self.similarity is not None and scored.any():
             s, R, tr = self.similarity
-            mapped = s * (out.obj_xyz[covered] @ R.T) + tr
-            err[covered] = np.linalg.norm(mapped - p_true[covered], axis=1) / self.tile_true
+            mapped = s * (out.obj_xyz[scored] @ R.T) + tr
+            err[scored] = np.linalg.norm(mapped - p_true[scored], axis=1) / self.tile_true
 
         for name, k in CLASSES.items():
             in_cls = cls == k
             self._n_class[name] += int(in_cls.sum())
             self._n_cov[name] += int((in_cls & covered).sum())
-            e = err[in_cls & covered]
-            self._errs[name].append(e[np.isfinite(e)].astype(np.float32))
+            e = err[in_cls & scored]
+            self._hist[name].add(e[np.isfinite(e)])
         st = self.stride
-        self._err_grid.append(err[::st, ::st].astype(np.float16))
-        self._cls_grid.append(cls[::st, ::st])
+        err_g, cls_g = err[::st, ::st].astype(np.float16), cls[::st, ::st]
+        self._grid_shape = err_g.shape
+        self._n_frames += 1
+        if self._spool is None:
+            self._mem_grids.append((err_g, cls_g))
+        else:
+            with open(self._spool, "ab") as f:
+                f.write(err_g.tobytes())
+                f.write(cls_g.tobytes())
 
     def grids(self) -> tuple[np.ndarray, np.ndarray]:
         """``(err float16, cls uint8)``, each ``(T, ceil(H/stride), ceil(W/stride))``."""
-        return np.stack(self._err_grid), np.stack(self._cls_grid)
+        if self._spool is None:
+            return (np.stack([g[0] for g in self._mem_grids]),
+                    np.stack([g[1] for g in self._mem_grids]))
+        h, w = self._grid_shape
+        rec = np.dtype([("err", np.float16, (h, w)), ("cls", np.uint8, (h, w))])
+        data = np.fromfile(self._spool, dtype=rec, count=self._n_frames)
+        return data["err"].copy(), data["cls"].copy()
 
     def save(self, path: Path) -> Path:
         err, cls = self.grids()
         np.savez_compressed(path, err=err, cls=cls, stride=np.int64(self.stride),
                             tile_true=np.float64(self.tile_true))
+        if self._spool is not None:
+            self._spool.unlink(missing_ok=True)
         return Path(path)
 
     def summary(self) -> dict:
         out = {"similarity": similarity_to_json(self.similarity), "n_fit_px": self.n_fit_px,
                "tile_true": self.tile_true, "stride": self.stride,
-               "n_frames": len(self._err_grid), "unit": "tiles of the true object (diameter / 4)"}
+               "n_frames": self._n_frames, "unit": "tiles of the true object (diameter / 4)",
+               "err_quantile": "log-binned histogram, 0.5% relative (1e-4 tiles absolute below 1e-4)"}
         for name in CLASSES:
-            parts = self._errs[name]
-            med, p95 = _stats(np.concatenate(parts) if parts else np.zeros(0))
+            h = self._hist[name]
             n = self._n_class[name]
-            out[name] = {"err_median": med, "err_p95": p95,
+            out[name] = {"err_median": h.quantile(0.5), "err_p95": h.quantile(0.95),
+                         "n_scored": h.n,
                          "coverage": self._n_cov[name] / n if n else float("nan"),
                          "n_px": n}
         return out
@@ -142,7 +212,10 @@ class HiddenSideScorer:
 def common_pixel_summary(run_dirs: list[Path]) -> dict:
     """Per run and class, errors on the pixels every run scored (finite ``err`` in all runs).
 
-    All runs must share one ``cls`` grid (same clip). Returns
+    All runs must share one ``cls`` grid: the same clip AND the same mask source (``cls`` is
+    built inside the runner's input mask, so runs with a mask policy or maskless methods
+    falling back to their own ``valid``/silhouette will differ). A mismatch raises
+    ``ValueError``. Returns
     ``{str(run_dir): {class: {err_median, err_p95, n_px}}}``; an empty intersection gives
     NaN statistics and ``n_px = 0``. Pass only non-failed runs: one run that scored nothing
     empties the intersection for all.

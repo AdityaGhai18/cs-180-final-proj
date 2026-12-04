@@ -99,7 +99,10 @@ def mesh_stretch(ref_vertices: np.ndarray, vertices: np.ndarray, faces: np.ndarr
     ``log(area ratio) = log det`` and anisotropy ``sigma1/sigma2``. Faces whose reference
     triangle is degenerate are excluded (``n_degenerate``); faces collapsed in the current
     mesh are excluded from the statistics too (``n_collapsed``). ``n_flipped``: faces whose
-    current normal points against the reference normal (dot < 0).
+    current normal points against the reference normal (dot < 0), compared in the shared
+    coordinate frame of both vertex sets (e.g. startup vs nudged vertices, both in C0). Unlike
+    log-area and anisotropy it is NOT invariant to a rigid motion of ``vertices``: a 180°
+    rotation of an unchanged mesh counts every face.
     """
     faces = np.asarray(faces, int)
     ref = np.asarray(ref_vertices, float)[faces]

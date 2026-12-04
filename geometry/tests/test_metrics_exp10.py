@@ -78,7 +78,8 @@ def test_hidden_side_zero_for_oracle(tiny_scene):
     assert s["n_fit_px"] >= 30
     assert s["tile_true"] == pytest.approx(clip.dense_gt.diameter / 4)
     for c in ("visible0", "hidden0"):
-        assert s[c]["err_median"] < 1e-6 and s[c]["err_p95"] < 1e-6, c
+        # histogram quantiles resolve 1e-4 tiles below 1e-4 (ERR_BIN_MIN)
+        assert s[c]["err_median"] < 1e-4 and s[c]["err_p95"] < 1e-4, c
         assert s[c]["coverage"] > 0.99, c
     assert s["hidden0"]["n_px"] > 100  # the turntable turns hidden surface into view
 
@@ -86,24 +87,89 @@ def test_hidden_side_zero_for_oracle(tiny_scene):
 def test_hidden_side_offset(tiny_scene):
     clip = tiny_scene("cylinder", "turntable")
     s = _run_scorer(clip, offset_hidden_tiles=0.5).summary()
-    assert s["hidden0"]["err_median"] == pytest.approx(0.5, abs=1e-6)
-    assert s["visible0"]["err_median"] < 1e-6
+    assert s["hidden0"]["err_median"] == pytest.approx(0.5, rel=0.005)  # 0.5% bins
+    assert s["visible0"]["err_median"] < 1e-4
 
 
 def test_hidden_side_lost_frames_cover_zero_and_nan(tiny_scene):
+    """Lost frames that return coordinates are scored (runner rule) but cover 0."""
+    clip = tiny_scene("cylinder", "turntable")
+    sc = HiddenSideScorer(clip.K, clip.dense_gt)
+    for t in range(clip.n_frames):
+        out, mask = _scaled_oracle_out(clip, t, offset_hidden_tiles=0.5)
+        out.lost = t > 0  # tracking lost after frame 0, coordinates still shown
+        sc.add_frame(t, out, mask)
+    s = sc.summary()
+    assert s["similarity"] is not None
+    assert s["hidden0"]["n_scored"] > 100  # hidden0 appears only on the lost frames
+    assert s["hidden0"]["err_median"] == pytest.approx(0.5, rel=0.005)
+    assert s["visible0"]["err_median"] < 1e-4
+    assert s["hidden0"]["coverage"] < 0.05
+    assert 0 < s["visible0"]["coverage"] < 0.2  # frame 0 only, of 12 frames
+    err, cls = sc.grids()
+    assert np.isfinite(err[1:][cls[1:] == 2]).mean() > 0.99
+
+
+def test_hidden_side_lost_frame0_has_no_similarity(tiny_scene):
     clip = tiny_scene("cylinder", "turntable")
     sc = HiddenSideScorer(clip.K, clip.dense_gt)
     for t in range(clip.n_frames):
         out, mask = _scaled_oracle_out(clip, t)
-        out.lost = True  # a failed method: every frame lost, coordinates still returned
+        out.lost = t == 0
         sc.add_frame(t, out, mask)
+    s = sc.summary()
+    assert s["similarity"] is None and s["n_fit_px"] == 0
+    for c in ("visible0", "hidden0"):
+        assert np.isnan(s[c]["err_median"]) and np.isnan(s[c]["err_p95"])
+        assert s[c]["coverage"] > 0.8  # later frames still cover
+
+
+def test_hidden_side_failed_run_all_invalid(tiny_scene):
+    """A failed method returns WrapOutput.invalid (as img3d does): NaN errors, coverage 0."""
+    clip = tiny_scene("cylinder", "turntable")
+    sc = HiddenSideScorer(clip.K, clip.dense_gt)
+    for t in range(clip.n_frames):
+        _, mask = _scaled_oracle_out(clip, t)
+        sc.add_frame(t, WrapOutput.invalid(*mask.shape, lost=True), mask)
     s = sc.summary()
     assert s["similarity"] is None
     for c in ("visible0", "hidden0"):
-        assert s[c]["coverage"] == 0.0
+        assert s[c]["coverage"] == 0.0 and s[c]["n_scored"] == 0
         assert np.isnan(s[c]["err_median"]) and np.isnan(s[c]["err_p95"])
     err, cls = sc.grids()
     assert np.isnan(err).all() and (cls > 0).any()
+
+
+def test_hidden_side_histogram_quantiles_match_numpy():
+    from wrap3d.metrics.hidden_side import _ErrHistogram
+
+    rng = np.random.default_rng(0)
+    v = np.concatenate([rng.lognormal(-1.0, 1.5, 50_000), [0.0, 3e4]])
+    h = _ErrHistogram()
+    h.add(v[:20_000])
+    h.add(v[20_000:])
+    assert h.n == v.size
+    for q in (0.5, 0.95):
+        assert h.quantile(q) == pytest.approx(np.quantile(v, q), rel=0.005)
+    assert h.quantile(1.0) <= 3e4
+    assert np.isnan(_ErrHistogram().quantile(0.5))
+
+
+def test_hidden_side_spool_matches_memory(tiny_scene, tmp_path):
+    clip = tiny_scene("cylinder", "turntable")
+    spool = tmp_path / "grids.spool"
+    a = HiddenSideScorer(clip.K, clip.dense_gt)
+    b = HiddenSideScorer(clip.K, clip.dense_gt, spool_path=spool)
+    for t in range(clip.n_frames):
+        out, mask = _scaled_oracle_out(clip, t, offset_hidden_tiles=0.5)
+        a.add_frame(t, out, mask)
+        b.add_frame(t, out, mask)
+    (ea, ca), (eb, cb) = a.grids(), b.grids()
+    np.testing.assert_array_equal(ea, eb)
+    np.testing.assert_array_equal(ca, cb)
+    b.save(tmp_path / "hidden_side.npz")
+    assert not spool.exists()
+    assert a.summary() == b.summary()
 
 
 def test_hidden_side_too_few_fit_pixels_gives_nan(tiny_scene):
@@ -243,8 +309,10 @@ def test_stretch_identity_zero():
 
 def test_stretch_uniform_scale():
     m = _plane()
-    R = np.linalg.qr(np.random.default_rng(1).normal(size=(3, 3)))[0]
-    R *= np.sign(np.linalg.det(R))
+    a = np.deg2rad(60.0)  # under 90 deg: n_flipped compares normals in a shared frame
+    axis = np.array([1.0, 2.0, 2.0]) / 3.0
+    Kx = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
+    R = np.eye(3) + np.sin(a) * Kx + (1 - np.cos(a)) * Kx @ Kx
     cur = 2.0 * m.vertices @ R.T + np.array([0.3, -1.0, 2.0])  # rigid motion + x2
     s = mesh_stretch(m.vertices, cur, m.faces)
     assert s["logarea_abs_median"] == pytest.approx(np.log(4))
@@ -311,6 +379,7 @@ def test_runner_hidden_side_writes_metrics_and_npz(tiny_scene, tmp_path):
     assert hs["hidden0"]["err_median"] < 1e-5 and hs["hidden0"]["coverage"] > 0.99
     z = np.load(run_dir / "hidden_side.npz")
     assert z["err"].shape[0] == clip.n_frames
+    assert not list(run_dir.glob("*.spool"))  # spool removed once the npz is written
     out = common_pixel_summary([run_dir, run_dir])
     assert out[str(run_dir)]["hidden0"]["n_px"] > 0
 

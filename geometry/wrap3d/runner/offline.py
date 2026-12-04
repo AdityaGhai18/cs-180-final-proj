@@ -48,6 +48,8 @@ Scoring rules decided here (plan, Metric definitions):
   - ``hidden_side`` (Exp 10, only when ``cfg.hidden_side``; else the key is absent): needs
     dense GT and object-mode output, else null. ``HiddenSideScorer`` with the clip's dataset
     ``K``; writes ``hidden_side.npz`` (stride-4 ``err``/``cls`` grids) beside metrics.json.
+    Its grids are spooled to disk during the loop and its medians are histogram-based, so
+    scoring adds nothing to the measured peak memory.
 - ``prepass`` / ``prepass_incomplete`` go into run.json for methods exposing a pre-pass cache
   (``method.prepass``); frames missing from the cache are the method's to report ``lost``.
 - Videos: ``grid.mp4`` (numbered-grid diagnostic) and ``material.mp4``
@@ -82,6 +84,7 @@ from ..metrics import (AUX_DEPTH, AUX_MESH_FACES, AUX_MESH_VERTS, MemoryMonitor,
                        jandf, jump_count, landmark_3d_positions, occlusion_frame,
                        occlusion_summary, pose_errors, pose_errors_axis, reappearance,
                        sample_uv, slip_from_samples, update_discontinuity)
+from ..metrics.hidden_side import NPZ_NAME as HIDDEN_SIDE_NPZ
 from ..texture import Placement, checkerboard, composite, lookup, numbered_grid, shade, triplanar
 from ..async_worker import DeferredWorker, WorkerAdapter
 from .runlog import RUNS_DIR, JsonlWriter, git_info, make_run_dir, package_versions, write_json
@@ -91,7 +94,6 @@ ORANGE_PEEL_PNG = Path(__file__).parents[3] / "data" / "textures" / "procedural_
 INTRINSICS_MODES = ("dataset", "estimated", "guess")
 N_FAILURES = 5
 MAX_DIAGNOSTIC_ARRAY_SIZE = 64
-HIDDEN_SIDE_NPZ = "hidden_side.npz"
 
 
 @dataclass
@@ -611,7 +613,9 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
                     jump_series.append(dense_err)
                     if cfg.hidden_side and coord_kind == "obj":
                         if t == 0:
-                            hidden_scorer = HiddenSideScorer(_scoring_K(clip), dense)
+                            hidden_scorer = HiddenSideScorer(
+                                _scoring_K(clip), dense,
+                                spool_path=run_dir / (HIDDEN_SIDE_NPZ + ".spool"))
                         hidden_scorer.add_frame(t, out, mask, gt=gt)
                     if t == 0:
                         Z = _method_depth(out, mask)
