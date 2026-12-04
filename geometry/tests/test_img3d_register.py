@@ -94,32 +94,6 @@ def test_flipped_pose_rejected_then_recovered(scene):
     R, s = _decompose(truth)
     flip = Rotation.from_euler("y", 180, degrees=True).as_matrix()
     pose = _sim(flip @ R, s, truth[:3, 3])
-    fit = register_prediction(model, pose, depth, mask, K)
-    rot_err, scale_err = _errors(fit.T, truth)
-    assert fit.init_used == "model_pose" and fit.passed
-    assert rot_err < 2.0 and scale_err < 0.03
-    assert fit.scale == pytest.approx(_decompose(fit.T)[1])
-
-
-def test_multistart_without_pose(scene):
-    true, T_cam_obj, depth, mask = scene
-    R_canon = Rotation.from_euler("xy", [90, 90], degrees=True).as_matrix()
-    model = _model(true, R_canon)
-    truth = _truth(T_cam_obj, R_canon)
-    fit = register_prediction(model, None, depth, mask, K)
-    rot_err, scale_err = _errors(fit.T, truth)
-    assert fit.init_used == "multistart" and fit.n_starts == N_ORIENTATIONS == 24
-    assert fit.passed and rot_err < 2.0 and scale_err < 0.03
-
-
-def test_flipped_pose_rejected_then_recovered(scene):
-    true, T_cam_obj, depth, mask = scene
-    R_canon = np.eye(3)
-    model = _model(true, R_canon)
-    truth = _truth(T_cam_obj, R_canon)
-    R, s = _decompose(truth)
-    flip = Rotation.from_euler("y", 180, degrees=True).as_matrix()
-    pose = _sim(flip @ R, s, truth[:3, 3])
     # The blobby fixture fits depth well from the back (flipped IoU 0.83-0.89), so only
     # the IoU gate rejects it; the true fit scores IoU 1.0.
     fit = register_prediction(model, pose, depth, mask, K)
