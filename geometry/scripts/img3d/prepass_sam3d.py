@@ -73,12 +73,16 @@ Pipeline facts this relies on (fork fhijaz/sam3d-objects-mac @ 8c8cf31, read fro
 Each job runs in two fresh processes, as the fork does (``run.sh``: ``cli.py`` then
 ``ply2glb.py``): macOS returns MPS memory only when a process exits. ``generate`` runs the
 pipeline (stage 1, pose, stage 2) with ``free_stage_models=True`` and writes the sparse latent;
-``mesh`` decodes and cleans the mesh (on the CPU for SLATs of >= 30,000 voxels, the fork's
-``SAM3D_CPU_DECODE_VOXELS`` rule). The parent never imports torch.
+``mesh`` decodes and cleans the mesh (on the CPU for SLATs of >= ``CPU_DECODE_VOXELS`` = 22,000
+voxels, lower than the fork's 30,000, see the constant; an MPS decode that runs out of memory or
+stalls is retried once on the CPU from the saved ``slat.pt``). Each worker has a timeout; a job
+that times out is killed and recorded (``error.json`` ``cause: "timeout"``). The parent never
+imports torch.
 """
 from __future__ import annotations
 
 import argparse
+import re
 import hashlib
 import json
 import os
@@ -108,7 +112,15 @@ MODEL = "sam3d"
 FORK_URL = "https://github.com/fhijaz/sam3d-objects-mac"
 SEED = 0
 STEPS = 10                     # the fork's "Low" quality, both stages
-CPU_DECODE_VOXELS = 30_000     # ply2glb.py choose_mesh_decode_device default
+# Mesh decode on the CPU from this many SLAT voxels. The fork's ply2glb.py uses 30,000, but the
+# smoke build peaked at 17.4 GB MPS for an fp32 decode of 20,111 voxels (~0.87 MB/voxel, roughly
+# linear in voxels). On 24 GB unified memory, with ~5 GB for macOS and other processes, about
+# 19 GB is usable: ~22,000 voxels. An MPS decode that still fails (out of memory, killed, or
+# stalled past MESH_MPS_TIMEOUT_S) is retried once on the CPU from the saved slat.pt.
+CPU_DECODE_VOXELS = 22_000
+GENERATE_TIMEOUT_S = 45 * 60   # smoke: 256 s
+MESH_MPS_TIMEOUT_S = 20 * 60   # smoke: 109 s on MPS; a thrashing MPS decode is cut short
+MESH_CPU_TIMEOUT_S = 45 * 60
 MESH_GLB_ARGS = dict(          # to_glb(...) as ply2glb.py calls it for mesh.glb, on MPS
     simplify=True, simplify_ratio=0.90, fill_holes=True, fill_holes_max_hole_size=0.04,
     fill_holes_max_hole_nbe=int(250 * np.sqrt(1 - 0.90)), fill_holes_resolution=512,
@@ -489,7 +501,7 @@ def worker_generate(export: Path, work: Path, probe: bool = False) -> int:
     return 0
 
 
-def worker_mesh(work: Path) -> int:
+def worker_mesh(work: Path, device: str) -> int:
     _setup_worker_env()
     _block_network()
     t_start = time.perf_counter()
@@ -508,7 +520,8 @@ def worker_mesh(work: Path) -> int:
     if not bool(torch.isfinite(slat.feats).all()):
         raise FloatingPointError("slat.pt contains NaN/Inf")
     n_vox = int(slat.feats.shape[0])
-    device = "cpu" if n_vox >= CPU_DECODE_VOXELS else "mps"
+    if device not in ("cpu", "mps"):
+        raise ValueError(f"mesh decode device {device!r}")
 
     # ply2glb.py load_mesh_decoder: fp32 (fp16 NaNs in the swin attention on MPS), strict load.
     cfg = OmegaConf.merge(OmegaConf.load(CKPT_DIR / "slat_decoder_mesh.yaml"),
@@ -745,14 +758,57 @@ def is_current(out: Path, manifest: dict, fork: dict) -> bool:
             and meta.get("settings") == settings_key(fork))
 
 
-def run_worker(args: list[str], log, cwd: Path) -> int:
+class WorkerFailed(RuntimeError):
+    def __init__(self, msg: str, cause: str, rc: int | None):
+        super().__init__(msg)
+        self.cause, self.rc = cause, rc
+
+
+def run_worker(args: list[str], log, cwd: Path, timeout_s: float) -> tuple[int | None, bool]:
+    """``(returncode, timed_out)``. On timeout the worker is killed (``subprocess.run``)."""
     env = os.environ.copy()
     env.update(ENV_VARS)
-    log.write(f"\n===== {now_iso()} {' '.join(args)}\n")
+    log.write(f"\n===== {now_iso()} {' '.join(args)} (timeout {timeout_s:.0f} s)\n")
     log.flush()
-    p = subprocess.run([sys.executable, "-u", str(Path(__file__).resolve()), *args],
-                       stdout=log, stderr=subprocess.STDOUT, env=env, cwd=str(cwd))
-    return p.returncode
+    try:
+        p = subprocess.run([sys.executable, "-u", str(Path(__file__).resolve()), *args],
+                           stdout=log, stderr=subprocess.STDOUT, env=env, cwd=str(cwd),
+                           timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        log.write(f"\n===== {now_iso()} worker killed after the {timeout_s:.0f} s timeout\n")
+        log.flush()
+        return None, True
+    return p.returncode, False
+
+
+def _tail_since_marker(log_path: Path, n: int = 40) -> str:
+    """Tail of the latest worker's output only (after the last ``=====`` header)."""
+    try:
+        text = log_path.read_text(errors="replace")
+    except OSError:
+        return ""
+    last = text.rfind("\n===== ")
+    lines = text[last:].splitlines() if last >= 0 else text.splitlines()
+    return "\n".join(lines[-n:])
+
+
+def classify_failure(rc: int | None, timed_out: bool, tail: str) -> str:
+    """``"timeout"``, ``"oom"`` or ``"error"`` for one worker attempt.
+
+    Out of memory: an allocator message in the worker's own output (``OOM_PATTERNS``), or the
+    worker killed by SIGKILL (-9, macOS's memory killer; our timeout is reported separately), or
+    SIGABRT (-6, "Abort trap: 6") with a Metal/MPS message in the tail.
+    """
+    if timed_out:
+        return "timeout"
+    low = tail.lower()
+    if any(re.search(pat, low) for pat in OOM_PATTERNS):
+        return "oom"
+    if rc == -9:
+        return "oom"
+    if rc == -6 and re.search(r"\bmtl|metal|\bmps\b", low):
+        return "oom"
+    return "error"
 
 
 def _log_tail(path: Path, n: int = 40) -> str:
@@ -762,82 +818,155 @@ def _log_tail(path: Path, n: int = 40) -> str:
         return ""
 
 
-OOM_MARKERS = ("out of memory", "mps backend out of memory", "failed to allocate",
-               "mtlbuffer", "allocation", "abort trap", "killed")
+OOM_PATTERNS = (
+    r"mps backend out of memory",                 # torch MPS allocator RuntimeError
+    r"\bout of memory\b",                          # torch allocator OutOfMemoryError
+    r"can't allocate memory",                     # torch DefaultCPUAllocator
+    r"not enough memory: you tried to allocate",  # torch CPU allocator
+    r"insufficient memory",                       # Metal command buffer error
+    r"outofmemory",                               # kIOGPUCommandBufferCallbackErrorOutOfMemory
+)
 
 
 def build_job(export: Path, cache_root: Path, ckpt: dict, fork: dict, force: bool,
               probe: bool = False) -> dict:
-    manifest = read_json(export / "manifest.json")
-    clip_id, src = manifest["clip_id"], manifest["mask_source"]
-    out = cache_dir(clip_id, src, cache_root)
-    if not force and not probe and is_current(out, manifest, fork):
-        return {"status": "skip", "clip_id": clip_id, "mask_source": src}
-    out.mkdir(parents=True, exist_ok=True)
-    work = out / "_work"
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir()
+    """Build one cache. Never raises: every failure is written to ``error.json`` and returned.
+
+    The attempt logs to ``_work/build.log``; on success it becomes ``build.log``, on failure
+    ``build_failed.log`` (a finished cache's ``build.log`` is never overwritten by a failure).
+    """
+    # From the export path alone, so a broken manifest still gets an error.json.
+    clip_id, src = export.parent.name.replace("__", "/"), export.name
+    out = Path(cache_root) / MODEL / export.parent.name / export.name
     t0 = time.perf_counter()
-    stage = "generate"
-    log_path = out / ("probe.log" if probe else "build.log")
+    stage, cause = "prepare", "error"
+    work = out / "_work"
+    log_path = work / "build.log"
+    decode = {"device": None, "retry": None}
     try:
+        manifest = read_json(export / "manifest.json")
+        clip_id, src = manifest["clip_id"], manifest["mask_source"]
+        if cache_dir(clip_id, src, cache_root) != out:
+            raise RuntimeError(f"manifest says {clip_id} [{src}] but the export is at {export}")
+        if not force and not probe and is_current(out, manifest, fork):
+            return {"status": "skip", "clip_id": clip_id, "mask_source": src}
+        out.mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir()
         with open(log_path, "w") as log:
-            rc = run_worker(["--worker", "generate", "--export", str(export), "--work", str(work)]
-                            + (["--probe"] if probe else []), log, work)
+            stage = "generate"
+            rc, to = run_worker(["--worker", "generate", "--export", str(export), "--work", str(work)]
+                                + (["--probe"] if probe else []), log, work, GENERATE_TIMEOUT_S)
             if rc != 0:
-                raise RuntimeError(f"generate worker exited with {rc}")
+                cause = classify_failure(rc, to, _tail_since_marker(log_path))
+                raise WorkerFailed(f"generate worker {'timed out' if to else f'exited with {rc}'}",
+                                   cause, rc)
             gen = read_json(work / "generate.json")
             if probe:
-                return _probe_result(export, work, gen, manifest, clip_id, src, t0)
+                res = _probe_result(export, work, gen, manifest, clip_id, src, t0)
+                log.close()
+                os.replace(log_path, out / "probe.log")
+                return res
             stage = "mesh"
-            rc = run_worker(["--worker", "mesh", "--work", str(work)], log, work)
+            device = "cpu" if gen["n_slat_voxels"] >= CPU_DECODE_VOXELS else "mps"
+            decode["device"] = device
+            rc, to = run_worker(["--worker", "mesh", "--work", str(work), "--device", device], log,
+                                work, MESH_MPS_TIMEOUT_S if device == "mps" else MESH_CPU_TIMEOUT_S)
             if rc != 0:
-                raise RuntimeError(f"mesh worker exited with {rc}")
+                first = classify_failure(rc, to, _tail_since_marker(log_path))
+                if device == "mps" and first in ("oom", "timeout"):
+                    decode.update(device="cpu", retry={
+                        "from": "mps", "cause": first, "returncode": rc,
+                        "log_tail": _tail_since_marker(log_path, 15)})
+                    log.write(f"\n===== MPS mesh decode failed ({first}); retrying on the CPU "
+                              "from the saved slat.pt\n")
+                    rc, to = run_worker(["--worker", "mesh", "--work", str(work), "--device", "cpu"],
+                                        log, work, MESH_CPU_TIMEOUT_S)
+                    if rc != 0:
+                        cause = classify_failure(rc, to, _tail_since_marker(log_path))
+                        raise WorkerFailed(f"mesh worker failed on MPS ({first}) and on the CPU "
+                                           f"({'timed out' if to else f'exit {rc}'})", cause, rc)
+                else:
+                    cause = first
+                    raise WorkerFailed(f"mesh worker on {device} "
+                                       f"{'timed out' if to else f'exited with {rc}'}", cause, rc)
         stage = "finalize"
         mesh_info = read_json(work / "mesh.json")
+        mesh_info["decode_retry"] = decode["retry"]
         meta, smoke = _finalize(export, work, out, gen, mesh_info, manifest, ckpt, fork, t0)
+        os.replace(log_path, out / "build.log")
         shutil.rmtree(work, ignore_errors=True)
-        _mark_runnable(cache_root, True, f"{clip_id} [{src}] built")
+        _record_runnable(cache_root, f"{clip_id} [{src}]", built=True)
         return {"status": "ok", "clip_id": clip_id, "mask_source": src,
-                "build_ms": meta["build_ms"], "peak_mem_mb": meta["peak_mem_mb"], "smoke": smoke}
+                "build_ms": meta["build_ms"], "peak_mem_mb": meta["peak_mem_mb"], "smoke": smoke,
+                "decode": decode}
     except Exception as e:  # noqa: BLE001 - every failure is recorded, the sweep goes on
-        tail = _log_tail(log_path)
-        err = {"error": f"{type(e).__name__}: {e}", "at": now_iso(), "stage": stage,
-               "clip_id": clip_id, "mask_source": src,
-               "elapsed_s": round(time.perf_counter() - t0, 1), "log_tail": tail,
-               "traceback": traceback.format_exc()}
-        if not probe:
-            write_json(out / "error.json", err)
-        low = (tail + str(e)).lower()
-        oom = any(mark in low for mark in OOM_MARKERS) or "exited with -9" in str(e) \
-            or "exited with -6" in str(e)
-        if oom:
-            _mark_runnable(cache_root, False, err["error"], tail=tail)
+        if isinstance(e, WorkerFailed):
+            cause = e.cause
+        tail = _tail_since_marker(log_path)
+        err = {"error": f"{type(e).__name__}: {e}", "cause": cause, "oom": cause == "oom",
+               "at": now_iso(), "stage": stage, "clip_id": clip_id, "mask_source": src,
+               "decode": decode, "elapsed_s": round(time.perf_counter() - t0, 1),
+               "log": None, "log_tail": tail, "traceback": traceback.format_exc()}
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+            if log_path.is_file():
+                failed_log = out / ("probe_failed.log" if probe else "build_failed.log")
+                os.replace(log_path, failed_log)
+                err["log"] = failed_log.name
+            if not probe:
+                write_json(out / "error.json", err)
+                if cause == "oom":
+                    _record_runnable(cache_root, f"{clip_id} [{src}]", built=False,
+                                     error=err["error"], stage=stage, tail=tail)
+        except Exception as e2:  # noqa: BLE001
+            err["record_error"] = f"{type(e2).__name__}: {e2}"
         return {"status": "failed", "clip_id": clip_id, "mask_source": src, "error": err["error"],
-                "stage": stage, "oom": oom, "elapsed_s": err["elapsed_s"]}
+                "stage": stage, "cause": cause, "oom": cause == "oom",
+                "elapsed_s": err["elapsed_s"]}
 
 
-def _mark_runnable(cache_root: Path, ok: bool, note: str, tail: str = "") -> None:
+RUNNABLE_TRIED = [
+    "fork's MPS settings: " + json.dumps({k: ENV_VARS[k] for k in (
+        "PYTORCH_MPS_HIGH_WATERMARK_RATIO", "PYTORCH_ENABLE_MPS_FALLBACK")}),
+    "fp16 storage of backbones (fork default on MPS), lazy model loading",
+    "free_stage_models=True (each stage's models freed before the next)",
+    "generate and mesh decode in separate processes",
+    f"mesh decode on CPU for SLATs >= {CPU_DECODE_VOXELS} voxels; MPS decode out of memory or "
+    "stalled -> retried on the CPU",
+    f"quality Low ({STEPS} steps)"]
+
+
+def _record_runnable(cache_root: Path, job: str, built: bool, error: str = "", stage: str = "",
+                     tail: str = "") -> dict:
+    """Accumulate per-job outcomes in ``_runnable.json``; ``runnable`` is derived, never last-wins.
+
+    ``runnable``: true if any job has ever built; false if none has and at least one ran out of
+    memory; null otherwise. ``built`` and ``oom`` keep one entry per job (latest), so a later
+    success never erases an out-of-memory record and one job's OOM never hides other builds.
+    """
     path = Path(cache_root) / MODEL / "_runnable.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    if ok and path.is_file():
+    rec: dict = {}
+    if path.is_file():
         try:
-            if read_json(path).get("runnable") is True:
-                return
+            rec = read_json(path)
         except (OSError, ValueError):
-            pass
-    rec = {"runnable": ok, "at": now_iso(), "note": note,
-           "machine": f"{platform.machine()} {platform.mac_ver()[0]}"}
-    if not ok:
-        rec["log_tail"] = tail
-        rec["tried"] = ["fork's MPS settings: " + json.dumps({k: ENV_VARS[k] for k in (
-            "PYTORCH_MPS_HIGH_WATERMARK_RATIO", "PYTORCH_ENABLE_MPS_FALLBACK")}),
-            "fp16 storage of backbones (fork default on MPS), lazy model loading",
-            "free_stage_models=True (each stage's models freed before the next)",
-            "generate and mesh decode in separate processes",
-            f"mesh decode on CPU for SLATs >= {CPU_DECODE_VOXELS} voxels",
-            f"quality Low ({STEPS} steps)"]
+            rec = {}
+    built_l = rec.get("built") if isinstance(rec.get("built"), list) else []
+    oom_l = rec.get("oom") if isinstance(rec.get("oom"), list) else []
+    if built:
+        built_l = [b for b in built_l if b.get("job") != job] + [{"job": job, "at": now_iso()}]
+    else:
+        oom_l = [o for o in oom_l if o.get("job") != job] + [
+            {"job": job, "at": now_iso(), "stage": stage, "error": error, "log_tail": tail}]
+    runnable = True if built_l else (False if oom_l else None)
+    rec = {"runnable": runnable,
+           "rule": "true if any job built; false if none built and at least one ran out of memory",
+           "updated_at": now_iso(), "machine": f"{platform.machine()} {platform.mac_ver()[0]}",
+           "built": built_l, "oom": oom_l, "tried": RUNNABLE_TRIED}
     write_json(path, rec)
+    return rec
 
 
 def _layout_cv(gen: dict) -> tuple[np.ndarray, np.ndarray, float]:
@@ -922,6 +1051,9 @@ def _finalize(export, work, out, gen, mesh_info, manifest, ckpt, fork, t0):
         "settings": settings_key(fork),
         "device": {"pipeline": "mps", "dtype": "float16 (backbones stored fp16)",
                    "mesh_decode": mesh_info["decode_device"] + " fp32"},
+        "decode_device": mesh_info["decode_device"],
+        "decode_retry": mesh_info.get("decode_retry"),
+        "cpu_decode_voxels": CPU_DECODE_VOXELS,
         "python_version": gen["versions"]["python"], "torch_version": gen["versions"]["torch"],
         "versions": gen["versions"],
         "build_ms": build_ms,
@@ -978,12 +1110,13 @@ def main(argv=None) -> int:
     ap.add_argument("--worker", choices=["generate", "mesh"], help=argparse.SUPPRESS)
     ap.add_argument("--export", type=Path, help=argparse.SUPPRESS)
     ap.add_argument("--work", type=Path, help=argparse.SUPPRESS)
+    ap.add_argument("--device", choices=["cpu", "mps"], help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
 
     if args.worker == "generate":
         return worker_generate(args.export, args.work, probe=args.probe)
     if args.worker == "mesh":
-        return worker_mesh(args.work)
+        return worker_mesh(args.work, args.device)
     if not (args.exp10 or args.clips):
         ap.error("one of --exp10 or --clips is required")
 
@@ -994,7 +1127,12 @@ def main(argv=None) -> int:
     ckpt = checkpoint_hashes()
     n_fail = 0
     for export in jobs:
-        r = build_job(export, args.cache_root, ckpt, fork, args.force, probe=args.probe)
+        try:
+            r = build_job(export, args.cache_root, ckpt, fork, args.force, probe=args.probe)
+        except Exception as e:  # noqa: BLE001 - build_job records its own failures; belt and braces
+            r = {"status": "failed", "clip_id": str(export), "mask_source": "?", "stage": "?",
+                 "cause": "error", "oom": False, "elapsed_s": 0.0,
+                 "error": f"{type(e).__name__}: {e}"}
         tag = f"{r['clip_id']} [{r['mask_source']}]"
         if r["status"] == "skip":
             print(f"{now_iso()} skip {tag}: current cache", flush=True)
@@ -1006,11 +1144,13 @@ def main(argv=None) -> int:
             print(f"{now_iso()} ok {tag}: {r['build_ms'] / 1000:.0f} s, MPS peak "
                   f"{m['mps_driver_allocated']:.0f} MB, RSS peak {m['process_rss']:.0f} MB, "
                   f"IoU {sc['iou_vertices']} (faces {sc['iou_faces']}), depth ratio "
-                  f"{sc['depth_ratio_median']}", flush=True)
+                  f"{sc['depth_ratio_median']}, mesh decode {r['decode']['device']}"
+                  f"{' (retried after MPS ' + r['decode']['retry']['cause'] + ')' if r['decode']['retry'] else ''}",
+                  flush=True)
         else:
             n_fail += 1
             print(f"{now_iso()} FAILED {tag} at {r['stage']} after {r['elapsed_s']:.0f} s: "
-                  f"{r['error']}{' (out of memory)' if r['oom'] else ''}", flush=True)
+                  f"{r['error']} [cause: {r['cause']}]", flush=True)
     print(f"{now_iso()} done: {len(jobs) - n_fail} ok or skipped, {n_fail} failed", flush=True)
     return 1 if n_fail else 0
 

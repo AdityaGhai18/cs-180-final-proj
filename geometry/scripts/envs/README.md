@@ -256,8 +256,17 @@ CUDA version, which Apple silicon does not have; no GPU node is used (decision-l
   `--clips <clip id>...` builds only those clips (every exported mask source); `--force`
   rebuilds; `--probe` runs stage 1 only (pose and sparse voxels) and prints the voxel silhouette
   IoU, caching nothing. A complete cache with the same input sha256s, seed, steps and fork commit
-  is skipped. A failed job writes `error.json` and the sweep goes on (exit 1 at the end). One log
-  line per job: time, MPS and RSS peaks, smoke-check IoU and depth ratio.
+  is skipped. A failed job writes `error.json` and the sweep goes on (exit 1 at the end); this
+  includes a broken export manifest. One log line per job: time, MPS and RSS peaks, smoke-check
+  IoU and depth ratio, mesh decode device.
+- **Timeouts and the mesh-decode fallback:** each worker has a timeout (generate 45 min, MPS mesh
+  decode 20 min, CPU mesh decode 45 min; smoke: 4.3 min and 1.8 min); a worker past it is
+  killed and the job fails with `error.json` `cause: "timeout"`. The mesh decoder runs in fp32
+  and is the memory peak: 17.4 GB of MPS memory at 20,111 voxels on the smoke clip, about
+  0.87 MB per voxel. With about 19 GB usable on a 24 GB Mac, latents of 22,000 voxels or more
+  decode on the CPU (the fork's `ply2glb.py` switches at 30,000). An MPS decode that runs out of
+  memory or times out is retried once on the CPU from the saved `slat.pt` (no regeneration);
+  `meta.json` records `decode_device`, `decode_retry` and `cpu_decode_voxels`.
 - **Environment variables** (the script sets them for its workers): `SPARSE_BACKEND=native`,
   `ATTN_BACKEND=sdpa`, `SPARSE_ATTN_BACKEND=sdpa`, `PYTORCH_ENABLE_MPS_FALLBACK=1`,
   `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.0` (the fork's `run.sh`/`cli.py` setting: without it the
@@ -299,8 +308,15 @@ CUDA version, which Apple silicon does not have; no GPU node is used (decision-l
     IoU under rejected conventions (mirror, untransposed rotation, GLB y-up frame).
   - `stage1_voxels.npy`: stage-1 sparse-structure voxel centres (`coords / 64 - 0.5`), same
     local frame as the mesh.
-  - `error.json` (`error`, `at`, `stage`, log tail) after a failed attempt; a finished cache is
-    never deleted by a failure, and a later success removes `error.json`. `build.log` holds the
-    workers' output.
-  - `data/cache/img3d/sam3d/_runnable.json`: `runnable: false` with the error and what was tried
-    after an out-of-memory failure; `true` after the first successful build.
+  - `error.json` (`error`, `cause`: `oom` / `timeout` / `error`, `at`, `stage`, decode device
+    and retry, log tail) after a failed attempt. A failure never deletes a finished cache's files,
+    but its newer `error.json` makes the reader report the job as failed until a rebuild
+    succeeds; a later success removes `error.json`. `build.log` is the successful build's worker
+    output; a failed attempt's output goes to `build_failed.log`, never over `build.log`.
+    Out of memory means an allocator message in the worker's own output (`MPS backend out of
+    memory`, `out of memory`, `can't allocate memory`, `insufficient memory`, ...), a SIGKILL
+    (macOS's memory killer), or a SIGABRT with a Metal/MPS message.
+  - `data/cache/img3d/sam3d/_runnable.json` accumulates per-job outcomes: `built` and `oom` lists
+    (one entry per job, the latest), and `runnable` derived from them: true if any job has
+    built, false only if none has and at least one ran out of memory. A later success never
+    erases an out-of-memory record, and one job's out-of-memory failure never hides builds.
