@@ -88,6 +88,8 @@ TUNE_EXPERIMENT = "exp10_tune"
 PROTOCOL = "exp10-img3d-v1"
 MODEL = "sam3d"
 REPEATS = 3
+# user decision 2026-12-04: the machine is in use during Exp 10 timing; the process markers still apply
+TIMING_MAX_LOAD = 8.0
 TUNING_CLIP = "synthetic/asymmetric_turn_return_seed0"
 TUNING_MASK = "gt"
 NUDGE_SIGMA_GRID = (0.02, 0.05, 0.10)
@@ -381,7 +383,7 @@ def _exp5():
 
 
 def _assert_timing_host_idle() -> None:
-    _exp5()._assert_timing_host_idle()
+    _exp5()._assert_timing_host_idle(max_load=TIMING_MAX_LOAD)
 
 
 def _caffeinate() -> subprocess.Popen | None:
@@ -570,7 +572,7 @@ def _run_timing(args, specs, manifest, manifest_path, nudge) -> None:
         return
     keep_awake = _caffeinate()
     manifest.update(timing_gate_passed=True, timing_gate_note="fresh R19 idle-host check passed",
-                    caffeinate=keep_awake is not None)
+                    timing_max_load=TIMING_MAX_LOAD, caffeinate=keep_awake is not None)
     _save_manifest(manifest_path, manifest)
     pending_ids = {id(r) for r in pending}
     try:
@@ -584,6 +586,7 @@ def _run_timing(args, specs, manifest, manifest_path, nudge) -> None:
                     try:
                         method = cond.method(mask, cache_root, nudge)
                         cfg = _config(spec, mask, row["label"], intrinsics)
+                        row["load1_at_start"] = round(os.getloadavg()[0], 2)  # 3 repeats follow
                         path = run_realtime(clip, method, cfg, worker_kind="thread",
                                             repeats=REPEATS, out_root=root)
                         if cond.is_img3d:

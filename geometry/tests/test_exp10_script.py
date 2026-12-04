@@ -501,3 +501,23 @@ def test_gate_blocks_plain_pytest(monkeypatch):
     other = _FakeProc(3, ["/proj/.venv/bin/python", "-m", "pytest", "-q"])
     with pytest.raises(RuntimeError, match="another benchmark/test process"):
         _gate(monkeypatch, OWN, [other])._assert_timing_host_idle()
+
+
+def test_gate_max_load_parameter(monkeypatch):
+    gate = _gate(monkeypatch, OWN, [])
+    monkeypatch.setattr(gate.os, "getloadavg", lambda: (6.0, 6.0, 6.0))
+    with pytest.raises(RuntimeError, match="must be < 4"):
+        gate._assert_timing_host_idle()
+    gate._assert_timing_host_idle(max_load=8.0)
+    with pytest.raises(RuntimeError, match="must be < 8"):
+        monkeypatch.setattr(gate.os, "getloadavg", lambda: (8.0, 8.0, 8.0))
+        gate._assert_timing_host_idle(max_load=8.0)
+
+
+def test_exp10_gate_uses_load_cap(monkeypatch, exp10):
+    seen = []
+    fake = type("E", (), {"_assert_timing_host_idle": staticmethod(
+        lambda max_load=4.0: seen.append(max_load))})
+    monkeypatch.setattr(exp10, "_exp5", lambda: fake)
+    exp10._assert_timing_host_idle()
+    assert seen == [8.0] == [exp10.TIMING_MAX_LOAD]

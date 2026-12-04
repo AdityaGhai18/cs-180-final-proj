@@ -107,15 +107,16 @@ def _is_own_caffeinate_wrapper(process, own_cmdline: list[str]) -> bool:
     return _same_interpreter(own_cmdline[0], wrapped[0], cwd)
 
 
-def _assert_timing_host_idle() -> None:
+def _assert_timing_host_idle(max_load: float = 4.0) -> None:
     """Enforce the Plan 1 R19 timing gate before any new realtime batch.
 
     Exp 10 added the ``"prepass"`` marker: an image-to-3D pre-pass (``prepass_sam3d.py``)
     holds the GPU and most of the memory, so no timing run may overlap it.
     """
     load1 = os.getloadavg()[0]
-    if load1 >= 4.0:
-        raise RuntimeError(f"R19 timing gate: 1-minute host load is {load1:.2f} (must be < 4)")
+    if load1 >= max_load:
+        raise RuntimeError(f"R19 timing gate: 1-minute host load is {load1:.2f} "
+                           f"(must be < {max_load:g})")
     active = []
     markers = TIMING_GATE_MARKERS
     lineage = _own_lineage()
