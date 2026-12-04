@@ -28,8 +28,14 @@ from .pointcloud import Cloud, estimate_normals, masked_cloud, voxel_downsample
 from .render import Open3DRaycastRenderer
 
 N_ORIENTATIONS = 24
-FIT_MIN_FITNESS = 0.5
-FIT_MIN_IOU = 0.7
+# Starting values; X7 retunes them on the tuning clip. Measured on the synthetic
+# fixture (blobby asymmetric mesh, 160x120): the true pose with 1%-of-diameter depth
+# noise scores fitness 0.84-0.85 / IoU 1.0; a 180-degree flipped fit scores IoU
+# 0.83-0.89 (fitness 0.57-0.96); a scaled sphere scores fitness 0.65 / IoU 0.86.
+# IoU 0.93 and fitness 0.75 sit between those with margin on both sides. Real masks
+# are noisier than the synthetic ones, so the IoU gate will likely need lowering.
+FIT_MIN_FITNESS = 0.75
+FIT_MIN_IOU = 0.93
 
 # Outer rounds: (correspondence distance, ICP iterations) as fractions of the target extent.
 _ROUNDS = ((0.25, 10), (0.12, 10), (0.06, 10), (0.04, 10))
@@ -325,6 +331,10 @@ def register_prediction(
     is no pose, or its fit misses the thresholds, runs ICP from the 24 axis-aligned
     rotations and keeps the start with the best fitness x silhouette IoU. A failed
     fit is returned with `passed=False`; no other surface is substituted.
+
+    When a pose is given, `pose_fit` records that attempt (fitness, IoU, RMSE and the
+    gates it failed, if any); it is None without a pose. If both paths fail, the
+    better by fitness x IoU is returned, and `init_used` names the one returned.
     """
     started = perf_counter()
     mask0 = np.asarray(mask0, dtype=bool)
