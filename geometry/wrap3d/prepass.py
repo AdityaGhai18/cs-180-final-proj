@@ -70,6 +70,9 @@ class PrepassCache:
         timing = _read_json(self.dir / "timing.json") or {}
         self._ms = list(timing.get("ms", []))
         self.peak_mem_mb: float | None = timing.get("peak_mem_mb")
+        # error.json: the latest attempt at this job failed before it could rebuild the cache
+        # (scripts/ff3d/prepass_cut3r.py); the cache here, if any, is from an earlier attempt.
+        self.last_attempt_error: dict | None = _read_json(self.dir / "error.json")
 
     @property
     def n_expected(self) -> int | None:
@@ -124,7 +127,10 @@ class PrepassCache:
         return {**self.meta, "model": self.model, "variant": self.variant, "dir": str(self.dir),
                 "n_expected": self.n_expected, "n_clip_frames": expected_n,
                 "n_present": None if n is None else n - len(miss),
-                "peak_mem_mb": self.peak_mem_mb}
+                "peak_mem_mb": self.peak_mem_mb,
+                "last_attempt_error": None if self.last_attempt_error is None else {
+                    k: self.last_attempt_error.get(k)
+                    for k in ("error", "error_stage", "attempted", "existing_cache")}}
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
@@ -172,6 +178,8 @@ def prepass_run_info(cache: PrepassCache, clip: Clip, cfg: RunConfig) -> dict:
     recorded as ``prepass_mask_source``); it must equal ``cfg.mask_source``, else the run is a
     control and ``prepass_mask_source_mismatch`` is set. A privileged export source (CONTROL_MASKS)
     also makes the run a control. The ``full`` variant uses no mask, so none is compared.
+    ``prepass_last_attempt_failed`` is set when the pre-pass's latest attempt at this cache failed
+    before rebuilding it (``error.json``); the cache read is then from an earlier attempt.
     """
     n = clip.n_frames
     masked = cache.variant != "full" and cache.meta.get("input_mode", cache.variant) != "full"
@@ -179,7 +187,8 @@ def prepass_run_info(cache: PrepassCache, clip: Clip, cfg: RunConfig) -> dict:
     mismatch = bool(masked and src != cfg.mask_source)
     info = {"prepass": cache.provenance(n), "prepass_incomplete": not cache.complete_for(n),
             "prepass_frame_count_mismatch": cache.frame_count_mismatch(n),
-            "prepass_mask_source": src, "prepass_mask_source_mismatch": mismatch}
+            "prepass_mask_source": src, "prepass_mask_source_mismatch": mismatch,
+            "prepass_last_attempt_failed": cache.last_attempt_error is not None}
     if mismatch or (masked and src in CONTROL_MASKS):
         info["control"] = True
     return info
@@ -210,6 +219,7 @@ def run_replay_recorded(clip: Clip, method: WrapMethod, cfg: RunConfig, cache: P
              "prepass_incomplete": prov["prepass_incomplete"],
              "prepass_frame_count_mismatch": prov["prepass_frame_count_mismatch"],
              "prepass_mask_source_mismatch": prov["prepass_mask_source_mismatch"],
+             "prepass_last_attempt_failed": prov["prepass_last_attempt_failed"],
              "missing_ms_imputed_median": fill if n_untimed else None,
              "n_frames_untimed": n_untimed, "timing_complete": n_untimed == 0}
     if "control" in prov:

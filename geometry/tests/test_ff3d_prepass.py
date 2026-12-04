@@ -421,13 +421,64 @@ def test_main_job_failure_is_recorded_and_the_sweep_continues(sweep):
     assert run() == 0 and len(FakeRunner.runs) == 3
 
 
+def _error(root, clip, variant):
+    path = root / "ff3d" / "cut3r" / clip.id.replace("/", "__") / variant / "error.json"
+    return json.loads(path.read_text()) if path.is_file() else None
+
+
 def test_main_prepare_failure_is_recorded(sweep, tmp_path):
     mod, clip, root, run = sweep
     (tmp_path / "exports" / "gt" / clip.id.replace("/", "__") / "masked_blur" / "000003.png").unlink()
     assert run() == 1
-    bad = _meta(root, clip, "masked_blur@gt")
+    bad = _error(root, clip, "masked_blur@gt")
     assert bad["error_stage"] == "prepare" and "missing input frames" in bad["error"]
+    assert bad["existing_cache"] == "none" and bad["variant"] == "masked_blur@gt"
     assert FakeRunner.runs == ["full", "masked@gt"]
+    c = PrepassCache("ff3d/cut3r", clip.id, "masked_blur@gt", root=root)
+    assert not c.complete_for(clip.n_frames) and c.last_attempt_error["error_stage"] == "prepare"
+
+
+def test_complete_cache_survives_a_later_prepare_failure(sweep, tmp_path):
+    """Fix round 2: a transient prepare failure never deletes a finished cache, and the job is
+    still reported as failed (exit 1, error.json, PrepassCache/run info), never as fine."""
+    mod, clip, root, run = sweep
+    assert run() == 0
+    d = root / "ff3d" / "cut3r" / clip.id.replace("/", "__") / "masked@gt"
+    before = {p.name: p.read_bytes() for p in d.rglob("*") if p.is_file()}
+    png = tmp_path / "exports" / "gt" / clip.id.replace("/", "__") / "masked" / "000005.png"
+    moved = png.with_name("moved.bin")
+    png.rename(moved)                                          # the export goes missing
+    FakeRunner.runs = []
+    assert run() == 1 and FakeRunner.runs == []                # nothing was rebuilt
+    after = {p.name: p.read_bytes() for p in d.rglob("*") if p.is_file() and p.name != "error.json"}
+    assert after == before                                     # the cache is byte-for-byte intact
+    err = _error(root, clip, "masked@gt")
+    assert err["error_stage"] == "prepare" and err["existing_cache"] == "finished"
+    c = PrepassCache("ff3d/cut3r", clip.id, "masked@gt", root=root)
+    assert c.complete_for(clip.n_frames)
+    assert c.provenance(clip.n_frames)["last_attempt_error"]["error_stage"] == "prepare"
+    cfg = RunConfig(experiment="exp9", mask_source="gt", landmark_source=None, write_videos=False)
+    info = prepass_run_info(c, clip, cfg)
+    assert info["prepass_last_attempt_failed"] is True and info["prepass_incomplete"] is False
+    # The export comes back: the next attempt succeeds, finds the cache current, clears the error.
+    moved.rename(png)
+    FakeRunner.runs = []
+    assert run() == 0 and FakeRunner.runs == []
+    assert _error(root, clip, "masked@gt") is None
+    c = PrepassCache("ff3d/cut3r", clip.id, "masked@gt", root=root)
+    assert c.last_attempt_error is None
+    assert prepass_run_info(c, clip, cfg)["prepass_last_attempt_failed"] is False
+
+
+def test_a_rebuild_supersedes_an_old_error_record(cut3r, tmp_path):
+    d = cut3r.cache_dir("kubric/movi_e_1", "full", tmp_path)
+    try:
+        raise OSError("export moved")
+    except OSError as e:
+        rec = cut3r.record_job_error(d, {"variant": "full"}, "prepare", e)
+    assert rec["existing_cache"] == "none" and (d / "error.json").is_file()
+    cut3r.CacheWriter(d, {"variant": "full"})
+    assert not (d / "error.json").exists()
 
 
 def test_main_unrunnable_only_from_the_device_check(sweep):

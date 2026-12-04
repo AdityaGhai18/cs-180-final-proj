@@ -81,9 +81,13 @@ first source's export. Current exports are reused; `--force` redoes them. 24 cli
 - **Failures:** the model load plus a device check (two streaming steps on a synthetic frame) decide
   whether CUT3R runs at all; the result goes to `data/cache/ff3d/cut3r/_runnable.json`
   (`runnable`, error, traceback) and a failure there stops the sweep (exit 2). Any other error
-  belongs to one job: its cache directory gets `error`, `error_stage` (`prepare` or `run`) and the
-  traceback in `meta.json` (partial frames kept, never resumed), and the sweep goes on (exit 1 at
-  the end). A rerun redoes only those jobs.
+  fails only its job; the sweep goes on and exits 1. An error while streaming is in the rebuilt
+  cache's `meta.json` (`error`, `error_stage: "run"`, traceback; partial frames kept, never
+  resumed). An error before streaming (`error_stage: "prepare"`: an export missing or unreadable)
+  goes to `error.json` beside the cache and never touches it: a finished cache survives, and
+  `PrepassCache.last_attempt_error` / run-info `prepass_last_attempt_failed` report that the
+  latest attempt failed. A cache is cleared only to rebuild it (inputs or configuration changed);
+  a later successful attempt removes `error.json`. A rerun redoes only failed or stale jobs.
 - **Streaming:** frame by frame with CUT3R's persistent state and pose memory, the per-frame body
   of the repository's `forward_recurrent` (`_encode_image`, then `_forward_decoder_step`).
   `--check-batch` confirms it equals the repository's all-at-once `inference` (difference 0 on MPS).

@@ -19,8 +19,11 @@ the decoder step and heads, and the pose readback, ending after ``torch.mps.sync
 An untimed warm-up (frame 0 twice, throw-away state) runs first (MPS kernel compilation).
 CUT3R is "not runnable" only if the model load or the device check (``Runner.smoke_check``)
 fails: that goes to ``<root>/ff3d/cut3r/_runnable.json`` and stops the sweep. Any other error
-is recorded in that job's ``meta.json`` (``error``, ``error_stage``, traceback) and the sweep
-goes on.
+fails only its job, is counted in the exit code (1) and the sweep goes on: an error while
+streaming is in the rebuilt cache's ``meta.json`` (``error``, ``error_stage``, traceback); an
+error before streaming (preparing the job) goes to ``error.json`` beside the cache and leaves any
+existing cache untouched. A cache is cleared only to rebuild it, when its inputs or configuration
+changed; a later successful attempt removes ``error.json``.
 
 Cache: ``<cache root>/ff3d/cut3r/<clip id "/" -> "__">/<variant>/`` with ``meta.json``,
 ``frames/{t:06d}.npz`` (``cam2world`` (4,4) float32 as CUT3R returns it; frame 0 also
@@ -69,6 +72,7 @@ MODES = ("full", "masked", "masked_blur")
 FORMAT_VERSION = 2          # bump when the cache contents change; older caches are rebuilt
 #                             2: frame-0 mask fraction in view, MPS fallback state, 2 warm-up steps
 RUNNABLE_NAME = "_runnable.json"   # <root>/ff3d/cut3r/: the device check, not tied to a job
+ERROR_NAME = "error.json"          # beside a job's cache: its latest attempt failed (cache kept)
 RUNTIME_PATCHES = [
     "checkpoint loaded by this script (same steps as dust3r.model.load_model) with "
     "torch.load(weights_only=False): torch>=2.6 defaults to weights_only=True, which cannot "
@@ -220,7 +224,7 @@ class CacheWriter:
         frames = self.dir / "frames"
         if frames.exists():          # an old or partial run of this script: rebuilt from frame 0
             shutil.rmtree(frames)
-        for name in ("timing.json", "meta.json"):
+        for name in ("timing.json", "meta.json", ERROR_NAME):   # a rebuild supersedes them
             (self.dir / name).unlink(missing_ok=True)
         frames.mkdir(parents=True)
         self.meta = {"model": MODEL_KEY, **meta}
@@ -688,15 +692,44 @@ def write_runnable(root: Path, record: dict) -> Path:
     return path
 
 
-def record_job_error(out: Path, meta: dict, stage: str, exc: BaseException) -> None:
-    """A job that failed before or after streaming: its cache directory says so (frames and
-    timing cleared, ``error`` in meta.json), so a reader reports it incomplete, never stale."""
-    err = {"error": f"{type(exc).__name__}: {exc}", "error_stage": stage,
-           "traceback": traceback.format_exc(), "finished": False}
+def record_job_error(out: Path, meta: dict, stage: str, exc: BaseException) -> dict:
+    """Record that a job's latest attempt failed in ``<out>/error.json`` WITHOUT touching the
+    cache beside it: a transient failure (an export moved, a PNG missing) must never destroy a
+    finished cache. ``wrap3d.prepass.PrepassCache`` reports the file (``last_attempt_error``), and
+    the sweep counts the job as failed. A cache is cleared only by a rebuild (``CacheWriter``),
+    which happens only when the inputs or configuration changed; a successful attempt removes the
+    file. Returns the record, with the state of the cache it left in place."""
+    record = {"model": MODEL_KEY, **meta, "error": f"{type(exc).__name__}: {exc}",
+              "error_stage": stage, "traceback": traceback.format_exc(),
+              "attempted": datetime.now(timezone.utc).isoformat(),
+              "existing_cache": existing_cache_state(out)}
     try:
-        CacheWriter(out, {**meta, **err})
+        Path(out).mkdir(parents=True, exist_ok=True)
+        write_json(Path(out) / ERROR_NAME, record)
     except Exception as e2:  # noqa: BLE001 - cannot even write the record: say so loudly
         print(f"  could not record the error in {out}: {type(e2).__name__}: {e2}")
+    return record
+
+
+def existing_cache_state(out: Path) -> str:
+    """``none``, ``finished`` (meta says finished, no error) or ``unfinished``, for reports."""
+    meta_p = Path(out) / "meta.json"
+    if not meta_p.is_file():
+        return "none"
+    try:
+        meta = json.loads(meta_p.read_text())
+    except ValueError:
+        return "unfinished"
+    return "finished" if meta.get("finished") and not meta.get("error") else "unfinished"
+
+
+def clear_job_error(out: Path) -> bool:
+    """Remove a stale ``error.json`` after a successful attempt; True if there was one."""
+    path = Path(out) / ERROR_NAME
+    if path.is_file():
+        path.unlink()
+        return True
+    return False
 
 
 def start_runner(args) -> "Runner | None":
@@ -772,15 +805,17 @@ def main(argv=None) -> int:
             geom = frame_geometry(frames[0], args.square_policy)
             meta.update(src, n_frames_expected=len(frames), **frame0_mask_info(src, geom))
         except Exception as e:  # noqa: BLE001
-            failed.append(job["variant"])
-            print(f"{tag}: FAILED preparing the job: {type(e).__name__}: {e}")
-            record_job_error(out, meta, "prepare", e)
+            failed.append(f"{job['clip_id']} {job['variant']}")
+            rec = record_job_error(out, meta, "prepare", e)
+            print(f"{tag}: FAILED preparing the job: {type(e).__name__}: {e} "
+                  f"(existing cache: {rec['existing_cache']}, kept; see {out / ERROR_NAME})")
             continue
         expect = {**base, "clip_id": job["clip_id"], "input_mode": job["input_mode"],
                   "mask_source": job["mask_source"], "n_frames_expected": len(frames),
                   "export_manifest_sha1": src["export_manifest_sha1"], "input_geometry": geom}
         if not args.force and cache_is_current(out, expect):
-            print(f"{tag}: current, skipped ({out})")
+            note = " (cleared an earlier failed attempt's error.json)" if clear_job_error(out) else ""
+            print(f"{tag}: current, skipped ({out}){note}")
             continue
         print(f"{tag} ({len(frames)} frames, mask in view "
               f"{meta['frame0_mask_fraction_in_view']}) -> {out}")
@@ -791,7 +826,7 @@ def main(argv=None) -> int:
         try:
             summary = runner.run(frames, out, meta, geom)
         except Exception as e:  # noqa: BLE001 - Runner.run already wrote error + traceback
-            failed.append(job["variant"])
+            failed.append(f"{job['clip_id']} {job['variant']}")
             print(f"  FAILED: {type(e).__name__}: {e}")
             meta_p = out / "meta.json"
             if not (meta_p.is_file() and json.loads(meta_p.read_text()).get("error")):
@@ -810,7 +845,8 @@ def main(argv=None) -> int:
             write_json(meta_p, m)
             print(f"  batch check: {chk}")
     if failed:
-        print(f"{len(failed)} job(s) failed; see their meta.json 'error'")
+        print(f"{len(failed)} job(s) failed: {', '.join(failed)}; each has 'error' in its "
+              f"meta.json (a failed rebuild) or an {ERROR_NAME} beside a kept cache")
     return 1 if failed else 0
 
 
