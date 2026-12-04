@@ -262,10 +262,12 @@ CUDA version, which Apple silicon does not have; no GPU node is used (decision-l
 - **Timeouts and the mesh-decode fallback:** each worker has a timeout (generate 45 min, MPS mesh
   decode 20 min, CPU mesh decode 45 min; smoke: 4.3 min and 1.8 min); a worker past it is
   killed and the job fails with `error.json` `cause: "timeout"`. The mesh decoder runs in fp32
-  and is the memory peak: 17.4 GB of MPS memory at 20,111 voxels on the smoke clip, about
-  0.87 MB per voxel. With about 19 GB usable on a 24 GB Mac, latents of 22,000 voxels or more
-  decode on the CPU (the fork's `ply2glb.py` switches at 30,000). An MPS decode that runs out of
-  memory or times out is retried once on the CPU from the saved `slat.pt` (no regeneration);
+  and is the memory peak. On the smoke clip (20,111 voxels) it took 50-60 s at a 17.4 GB MPS
+  peak on MPS (about 0.87 MB per voxel; MPS would fail from about 22,000 voxels on 24 GB) and
+  39 s at an 11.7 GB RSS peak on the CPU, with the same mesh (median vertex distance 3e-5).
+  So the mesh is decoded on the CPU always (`CPU_DECODE_VOXELS = 0`; the fork's `ply2glb.py`
+  switches at 30,000). With a positive threshold, an MPS decode that runs out of memory or times
+  out is retried once on the CPU from the saved `slat.pt` (no regeneration);
   `meta.json` records `decode_device`, `decode_retry` and `cpu_decode_voxels`.
 - **Environment variables** (the script sets them for its workers): `SPARSE_BACKEND=native`,
   `ATTN_BACKEND=sdpa`, `SPARSE_ATTN_BACKEND=sdpa`, `PYTORCH_ENABLE_MPS_FALLBACK=1`,
@@ -277,7 +279,7 @@ CUDA version, which Apple silicon does not have; no GPU node is used (decision-l
   backbones (the fork's MPS default), no `torch.compile`, layout post-optimisation off (as the
   fork's CLI). Each job runs in two fresh processes, as the fork does (`cli.py`, then
   `ply2glb.py`): `generate` (stage 1, pose, stage 2, `free_stage_models=True`) and `mesh` (mesh
-  decoder in fp32, on the CPU for sparse latents of >= 30,000 voxels, then the clean-up the fork
+  decoder in fp32 on the CPU, then the clean-up the fork
   applies for `mesh.glb`). Skipped: gaussian decode, UV unwrap and texture baking, the game mesh.
 - **Point-map convention** (read from the fork, `inference_pipeline_pointmap.py`): an (H, W, 3)
   map in the PyTorch3D camera frame, `(-x, -y, z)` of OpenCV camera points, any units (the

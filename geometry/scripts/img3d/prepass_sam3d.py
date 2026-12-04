@@ -73,9 +73,9 @@ Pipeline facts this relies on (fork fhijaz/sam3d-objects-mac @ 8c8cf31, read fro
 Each job runs in two fresh processes, as the fork does (``run.sh``: ``cli.py`` then
 ``ply2glb.py``): macOS returns MPS memory only when a process exits. ``generate`` runs the
 pipeline (stage 1, pose, stage 2) with ``free_stage_models=True`` and writes the sparse latent;
-``mesh`` decodes and cleans the mesh (on the CPU for SLATs of >= ``CPU_DECODE_VOXELS`` = 22,000
-voxels, lower than the fork's 30,000, see the constant; an MPS decode that runs out of memory or
-stalls is retried once on the CPU from the saved ``slat.pt``). Each worker has a timeout; a job
+``mesh`` decodes and cleans the mesh (decode on the CPU: faster and lighter than MPS on this
+machine, see ``CPU_DECODE_VOXELS``; if the threshold is raised, an MPS decode that runs out of
+memory or stalls is retried once on the CPU from the saved ``slat.pt``). Each worker has a timeout; a job
 that times out is killed and recorded (``error.json`` ``cause: "timeout"``). The parent never
 imports torch.
 """
@@ -112,12 +112,14 @@ MODEL = "sam3d"
 FORK_URL = "https://github.com/fhijaz/sam3d-objects-mac"
 SEED = 0
 STEPS = 10                     # the fork's "Low" quality, both stages
-# Mesh decode on the CPU from this many SLAT voxels. The fork's ply2glb.py uses 30,000, but the
-# smoke build peaked at 17.4 GB MPS for an fp32 decode of 20,111 voxels (~0.87 MB/voxel, roughly
-# linear in voxels). On 24 GB unified memory, with ~5 GB for macOS and other processes, about
-# 19 GB is usable: ~22,000 voxels. An MPS decode that still fails (out of memory, killed, or
-# stalled past MESH_MPS_TIMEOUT_S) is retried once on the CPU from the saved slat.pt.
-CPU_DECODE_VOXELS = 22_000
+# Mesh decode on the CPU from this many SLAT voxels (0 = always). The fork's ply2glb.py uses
+# 30,000. Measured on the smoke clip (20,111 voxels, fp32 decoder): MPS decode 50-60 s at a 17.4 GB
+# MPS peak (~0.87 MB/voxel; about 19 GB is usable on a 24 GB Mac, so MPS would fail from ~22k
+# voxels); CPU decode 39 s at an 11.7 GB RSS peak, mesh identical to 3e-5 (median vertex distance,
+# object ~1). The CPU is faster and lighter, so it is used always. With a positive threshold, an
+# MPS decode that fails (out of memory, killed, or past MESH_MPS_TIMEOUT_S) is retried once on
+# the CPU from the saved slat.pt.
+CPU_DECODE_VOXELS = 0
 GENERATE_TIMEOUT_S = 45 * 60   # smoke: 256 s
 MESH_MPS_TIMEOUT_S = 20 * 60   # smoke: 109 s on MPS; a thrashing MPS decode is cut short
 MESH_CPU_TIMEOUT_S = 45 * 60
