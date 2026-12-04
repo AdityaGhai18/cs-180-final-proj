@@ -1183,12 +1183,350 @@ def exp8_report(root: Path, layer1_dir: Path = LAYER1_OUTPUTS) -> tuple[str, int
     return "\n\n".join(sections) + "\n", len(evaluation) + len(dev)
 
 
+EXP9_POSE_COLUMNS = [
+    "clip", "mask", "method", "source", "status", "pose.rot_deg_median", "pose.rot_deg_p95",
+    "pose.trans_frac_median", "symmetry_axis.twist_deg_p95", "slip.median", "slip.p95",
+    "slip.missing_frac", "coverage.mean", "lost_frac", "model_ms_p50", "update_ms_p50",
+    "replay.fps", "replay.latency_p50_ms", "replay.latency_p95_ms", "timing_label",
+    "model_peak_mem_mb", "memory.peak_rss_mb", "controls", "run_id", "replay.run_id",
+]
+EXP9_PREPASS_COLUMNS = [
+    "clip", "mask", "method", "variant", "frame0_mask_fraction_in_view", "scale_s",
+    "scale_n_px", "scale_n_mask_px", "z_model_median", "z_depthpro_median", "scale_status",
+    "prepass_incomplete", "prepass_last_attempt_failed", "prepass_last_attempt_error",
+    "model_device", "model_ms_p50", "model_peak_mem_mb", "pose_loader", "alignment",
+    "controls", "run_id",
+]
+
+
+def _exp9_runner():
+    import importlib.util
+    import sys
+
+    runner_path = Path(__file__).with_name("run_exp9.py")
+    spec = importlib.util.spec_from_file_location("wrap3d_exp9_report_runner", runner_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot import Experiment 9 runner at {runner_path}")
+    runner = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = runner
+    spec.loader.exec_module(runner)
+    return runner
+
+
+def _exp9_records(root: Path) -> tuple[list[dict], list[tuple[Path, dict]], str]:
+    """Manifest rows per (clip, mask, method): the newest unfiltered ``--all`` manifest, else
+    every manifest merged newest-first (each condition from its most recent attempt)."""
+    manifests = []
+    for path in sorted((Path(root) / "exp9").glob("manifest_*.json"), reverse=True):
+        doc = _load_json(path)
+        if doc and isinstance(doc.get("runs"), list):
+            manifests.append((path, doc))
+    full = next(((p, d) for p, d in manifests if d.get("mode") == "all"
+                 and not d.get("clips_filter") and not d.get("models_filter")), None)
+    if full is not None:
+        path, doc = full
+        note = (f"Rows are pinned to `{path.name}`, the newest unfiltered `--all` manifest (git "
+                f"`{doc.get('git_commit')}`, dirty: {doc.get('git_dirty')}).")
+        return list(doc["runs"]), [full], note
+    seen, rows = set(), []
+    for _, doc in manifests:
+        for r in doc["runs"]:
+            key = (r.get("clip"), r.get("mask"), r.get("method"))
+            if key not in seen:
+                seen.add(key)
+                rows.append(r)
+    note = ("No unfiltered `--all` manifest yet: rows merge every manifest, each condition "
+            f"from its newest attempt ({len(manifests)} manifest(s)).") if manifests else (
+            "No Experiment 9 manifest yet: nothing has run.")
+    return rows, manifests, note
+
+
+def _exp9_alignment(align: dict | None) -> str | None:
+    if not align:
+        return None
+    if align.get("chunks") is None:
+        return align.get("method")
+    chunks = align.get("chunks") or []
+    resid = [c.get("residual_rel_spread") for c in chunks if c.get("residual_rel_spread") is not None]
+    fits = align.get("fits") or {}
+    return (f"{len(chunks)} chunks, fits {fits}, max residual/spread "
+            f"{max(resid):.3g}" if resid else f"{len(chunks)} chunks, fits {fits}") + (
+            f", unaligned {align.get('unaligned_frames')}" if align.get("unaligned_frames") else "")
+
+
+def _exp9_cache_ms(cache_dir: str | None) -> float | None:
+    """Median recorded model ms of a pre-pass cache (its ``timing.json``), or None."""
+    doc = _load_json(Path(cache_dir) / "timing.json") if cache_dir else None
+    return _finite_median((doc or {}).get("ms") or [])
+
+
+def _exp9_ff3d_row(record: dict) -> tuple[dict, dict]:
+    """(pose-table row, pre-pass-table row) for one manifest record."""
+    base = {"clip": record.get("clip"), "mask": record.get("mask"), "method": record.get("method")}
+    status = record.get("cache_status")
+    if status == "complete":
+        status = ", ".join(f"{k} {record.get(f'{k}_status')}" for k in ("quality", "timing"))
+    row = {**base, "source": "Exp 9", "status": status, "timing_label": record.get("timing_label")}
+    pre = {**base, "variant": record.get("variant"),
+           "prepass_last_attempt_failed": record.get("prepass_last_attempt_failed"),
+           "prepass_last_attempt_error": record.get("prepass_last_attempt_error")}
+    qdir = record.get("quality_run_dir")
+    if qdir:
+        metrics, run = _load_json(Path(qdir) / "metrics.json"), _load_json(Path(qdir) / "run.json")
+        if metrics is None or run is None:
+            row["status"] = f"quality run `{qdir}` missing or unreadable"
+        metrics, run = metrics or {}, run or {}
+        row.update(_flatten_metrics(metrics))
+        row["update_ms_p50"] = (metrics.get("timing_ms") or {}).get("update_p50")
+        row["run_id"] = pre["run_id"] = Path(qdir).name
+        row["controls"] = pre["controls"] = "control" if run.get("control") else ""
+        row["landmark_strength"] = run.get("landmark_strength")
+        params = run.get("method_params") or {}
+        scale = params.get("scale") or {}
+        prepass = run.get("prepass") or {}
+        pre.update(frame0_mask_fraction_in_view=prepass.get("frame0_mask_fraction_in_view"),
+                   scale_s=params.get("scale_s"), scale_n_px=scale.get("n_px"),
+                   scale_n_mask_px=scale.get("n_mask_px"),
+                   z_model_median=scale.get("z_model_median"),
+                   z_depthpro_median=scale.get("z_ref_median"),
+                   scale_status=params.get("scale_status"),
+                   prepass_incomplete=run.get("prepass_incomplete"),
+                   prepass_last_attempt_failed=run.get("prepass_last_attempt_failed"),
+                   model_device=prepass.get("device"),
+                   model_peak_mem_mb=prepass.get("peak_mem_mb"),
+                   pose_loader=params.get("pose_loader"),
+                   alignment=_exp9_alignment(params.get("alignment")))
+        err = prepass.get("last_attempt_error") or {}
+        if err.get("error"):
+            pre["prepass_last_attempt_error"] = err.get("error")
+        row["model_peak_mem_mb"] = pre["model_peak_mem_mb"]
+        row["model_ms_p50"] = pre["model_ms_p50"] = _exp9_cache_ms(prepass.get("dir"))
+    tdir = record.get("timing_run_dir")
+    if tdir:
+        doc = _load_json(Path(tdir) / "replay.json")
+        if doc is None:
+            row["status"] = f"{row['status']}; timing run `{tdir}` missing or unreadable"
+        doc = doc or {}
+        for key in ("fps", "latency_p50_ms", "latency_p95_ms"):
+            row[f"replay.{key}"] = doc.get(key)
+        row["replay.run_id"] = Path(tdir).name
+        if row.get("model_ms_p50") is None:
+            row["model_ms_p50"] = pre["model_ms_p50"] = _exp9_cache_ms(
+                (doc.get("prepass") or {}).get("dir"))
+    return row, pre
+
+
+def _exp9_comparison_rows(compare_root: Path, specs, runner) -> tuple[list[dict], list[str]]:
+    """Exp 3 ``pnp`` (Depth Pro, same K mode) and Exp 4 selected-estimator ICP rows on the
+    Exp 9 clips, read from their existing run directories (as ``exp4_report`` reuses Exp 3)."""
+    from run_exp3 import Condition as Exp3Condition
+    from run_exp4 import (ICP_GRAD_THRESH, NORMAL_RADIUS_VOXELS, Condition as Exp4Condition,
+                          _latest_full_offline_manifest, _latest_full_replay_manifest)
+    from wrap3d.runner.matrix import EVAL_MATRIX
+
+    notes = []
+    exp3_ids = {s.clip_id for s in EVAL_MATRIX["exp3"]}
+    exp4_ids = {s.clip_id for s in EVAL_MATRIX["exp4"]}
+    try:
+        _, selection = _latest_full_offline_manifest(compare_root)
+        best = selection["best_rigid_estimator"]
+        icp = Exp4Condition(best)
+        notes.append(f"Exp 4 rows: the selected rigid estimator `{best}` in its reference "
+                     f"configuration (`{icp.method}`), from the completed Q17 manifest.")
+    except (RuntimeError, KeyError) as exc:
+        icp = None
+        notes.append(f"Exp 4 rows unavailable: {exc}")
+    expected3, expected4, slots = [], [], []
+    for spec in specs:
+        if spec.skip_reason:
+            continue
+        K = runner.intrinsics_mode(spec)
+        for mask in spec.mask_sources:
+            key3 = (spec.clip_id, "pnp", Exp3Condition("pnp", "depthpro", K).label(mask, spec))
+            key4 = ((spec.clip_id, icp.method, icp.label(mask, spec, K, ICP_GRAD_THRESH,
+                                                          NORMAL_RADIUS_VOXELS))
+                    if icp is not None else None)
+            slots.append((spec.clip_id, mask, key3, key4))
+            expected3.append(key3)
+            if key4 is not None:
+                expected4.append(key4)
+    rows3 = {(r["clip"], r["method"], r["label"]): r
+             for r in collect_runs("exp3", compare_root, expected=expected3)}
+    rows4 = {(r["clip"], r["method"], r["label"]): r
+             for r in collect_runs("exp4", compare_root, expected=expected4)} if expected4 else {}
+    replay3 = _replay_paths(compare_root, "exp3", expected3)
+    replay4 = {}
+    if icp is not None:
+        complete = _latest_full_replay_manifest(compare_root, best)
+        if complete is not None:
+            allowed = {(r["clip"], r["method"], r["label"]): r["run_id"]
+                       for r in complete[1].get("replay_run_refs", [])
+                       if all(k in r for k in ("clip", "method", "label", "run_id"))}
+            replay4 = _replay_paths(compare_root, "exp4", expected4, allowed_run_ids=allowed)
+        else:
+            notes.append("Exp 4 replay timing: no completed full-matrix replay manifest; "
+                         "its timing cells are blank.")
+
+    def one(key, rows, replays, source, in_matrix):
+        clip, method, _ = key
+        found = rows.get(key) or {}
+        row = {"method": method, "source": source}
+        if not in_matrix:
+            row["status"] = f"clip not in the {source} matrix"
+            return row
+        if not found.get("run_dir"):
+            row["status"] = "no matching run"
+            return row
+        row.update({k: v for k, v in found.items() if k not in ("clip", "method", "label")})
+        row["status"] = "complete"
+        row["update_ms_p50"] = found.get("timing_ms.update_p50")
+        row["run_id"] = Path(found["run_dir"]).name
+        rep = replays.get(key)
+        if rep:
+            doc = rep["doc"]
+            for k in ("fps", "latency_p50_ms", "latency_p95_ms"):
+                row[f"replay.{k}"] = doc.get(k)
+            row["replay.run_id"] = rep["run_id"]
+            row["timing_label"] = f"{source} live replay, 3 repeats"
+        return row
+
+    out = []
+    for clip, mask, key3, key4 in slots:
+        out.append({"clip": clip, "mask": mask,
+                    **one(key3, rows3, replay3, "Exp 3", clip in exp3_ids)})
+        if key4 is not None:
+            out.append({"clip": clip, "mask": mask,
+                        **one(key4, rows4, replay4, "Exp 4", clip in exp4_ids)})
+    return out, notes
+
+
+def exp9_report(root: Path, compare_root: Path | None = None,
+                cache_root: Path | None = None) -> tuple[str, int]:
+    """Spec 8.9 tables: pose error, slip, ms per frame and memory per model x input mode, with
+    Exp 3/4 rows on the same clips; model status (MASt3R-SLAM included); frame-0 mask fraction
+    and scale ``s``; ``prepass_last_attempt_failed``; conditions not run and why."""
+    from wrap3d.prepass import CACHE_ROOT
+    from wrap3d.runner.matrix import EVAL_MATRIX
+
+    runner = _exp9_runner()
+    compare_root = Path(compare_root) if compare_root is not None else Path(root)
+    cache_root = Path(cache_root) if cache_root is not None else CACHE_ROOT
+    specs = EVAL_MATRIX["exp9"]
+    records, manifests, note = _exp9_records(root)
+    by_key = {(r.get("clip"), r.get("mask"), r.get("method")): r for r in records}
+    ff3d_rows, prepass_rows = {}, []
+    for key, record in by_key.items():
+        row, pre = _exp9_ff3d_row(record)
+        ff3d_rows[key] = row
+        if record.get("cache_status") == "complete":
+            prepass_rows.append(pre)
+    comparison, compare_notes = _exp9_comparison_rows(compare_root, specs, runner)
+    pose_rows = []
+    for spec in specs:
+        if spec.skip_reason:
+            continue
+        for mask in spec.mask_sources:
+            for cond in runner.conditions():
+                key = (spec.clip_id, mask, cond.method_name)
+                pose_rows.append(ff3d_rows.get(key) or {
+                    "clip": spec.clip_id, "mask": mask, "method": cond.method_name,
+                    "source": "Exp 9", "timing_label": runner.TIMING_LABEL[cond.model],
+                    "status": cond.by_design or "not in any manifest (not run)"})
+            pose_rows += [r for r in comparison if (r["clip"], r["mask"]) == (spec.clip_id, mask)]
+
+    statuses = [runner.model_status(m, cache_root)
+                for m in [*runner.MODEL_MODES, *runner.OTHER_MODELS]]
+    not_run = [{"clip": r.get("clip"), "mask": r.get("mask"), "method": r.get("method"),
+                "variant": r.get("variant"), "cache_status": r.get("cache_status"),
+                "prepass_last_attempt_failed": r.get("prepass_last_attempt_failed")}
+               for r in records if r.get("cache_status") != "complete"]
+    attempt_failed = [{"clip": r.get("clip"), "mask": r.get("mask"), "method": r.get("method"),
+                       "variant": r.get("variant"), "cache_status": r.get("cache_status"),
+                       "error": r.get("prepass_last_attempt_error")}
+                      for r in records if r.get("prepass_last_attempt_failed")]
+    summaries, errors, skipped = [], [], []
+    for path, doc in manifests:
+        summaries.append({"manifest": path.name, "protocol": doc.get("protocol"),
+                          "mode": doc.get("mode"),
+                          "clips_filter": " ".join(doc.get("clips_filter") or []),
+                          "models_filter": " ".join(doc.get("models_filter") or []),
+                          "n_complete_quality": doc.get("n_complete_quality"),
+                          "n_complete_timing": doc.get("n_complete_timing"),
+                          "n_not_run": doc.get("n_not_run"),
+                          "n_prepass_last_attempt_failed": doc.get("n_prepass_last_attempt_failed"),
+                          "n_errors": doc.get("n_errors"), "git_commit": doc.get("git_commit")})
+        errors += [{"manifest": path.name, **{k: e.get(k) for k in
+                                              ("phase", "clip", "mask", "method", "error")}}
+                   for e in doc.get("errors") or []]
+        skipped += [{"manifest": path.name, "clip": s.get("clip"), "mask": s.get("mask"),
+                     "reason": s.get("reason")} for s in doc.get("skipped") or []]
+    sections = [
+        "# Experiment 9 tables",
+        "`ff3d_<model>_<mode>` reads the model's pre-pass cache: `T_cam_obj(t) = "
+        "inv(cam2world(t)) · cam2world(0)` with the translation times `s = median(Z_depthpro / "
+        "Z_model)` on the eroded frame-0 mask, rendered on Exp 3's fixed Depth Pro surface with "
+        "`pnp`'s validity rule. `full` assumes a static object (the model's camera motion is "
+        "relative to the whole scene); the masked modes take the model's camera motion relative "
+        "to frame 0 as the object's pose. A frame missing from the cache is lost (never "
+        "interpolated).",
+        "Timing: `model_ms_p50` is the model's recorded per-frame time from its pre-pass "
+        "(`replay.*` replays that recorded clock, one repeat: it is deterministic). CUT3R rows "
+        "are labelled \"pre-pass timing, no contention\"; VGGT rows \"offline reference\" (it "
+        "runs chunks of 24 frames, so its per-frame ms is not a streaming latency). "
+        "`update_ms_p50` is this process's own per-frame cost (cache read and render) in the "
+        "offline run, which the recorded replay clock does not include. `model_peak_mem_mb` is "
+        "the model's peak in its pre-pass (`peak_mem_kind` in the cache meta, MPS driver memory "
+        "on MPS); `memory.peak_rss_mb` is this process. Exp 3/4 rows are reused from their run "
+        "directories; their `replay.*` is a live three-repeat replay.",
+        markdown_table(summaries, ["manifest", "protocol", "mode", "clips_filter",
+                                   "models_filter", "n_complete_quality", "n_complete_timing",
+                                   "n_not_run", "n_prepass_last_attempt_failed", "n_errors",
+                                   "git_commit"]),
+        "## Model status",
+        "Read from each model's status file under the cache root (`_runnable.json`, or "
+        "`meta.json` for MASt3R-SLAM).",
+        markdown_table(statuses, ["model", "status", "runnable", "device", "label", "error",
+                                  "checked", "status_file"]),
+        "## Pose error, slip, ms per frame and memory",
+        note,
+        "\n".join(f"- {n}" for n in compare_notes),
+        markdown_table(pose_rows, EXP9_POSE_COLUMNS),
+        "## Frame-0 mask fraction and translation scale",
+        "`frame0_mask_fraction_in_view` is the share of the eroded frame-0 mask inside the "
+        "region the model saw (CUT3R crops square frames to 4:3, ruling Q48). `s` is the median "
+        "over `scale_n_px` pixels (eroded mask ∩ both depths finite and positive) of "
+        "`scale_n_mask_px`.",
+        markdown_table(prepass_rows, EXP9_PREPASS_COLUMNS),
+        "## prepass_last_attempt_failed",
+        ("The pre-pass's latest attempt at these caches failed before rebuilding them "
+         "(`error.json`); a complete cache from an earlier attempt was run."
+         if attempt_failed else "None: no cache has a failed latest attempt."),
+        markdown_table(attempt_failed, ["clip", "mask", "method", "variant", "cache_status",
+                                        "error"]) if attempt_failed else "",
+        "## Conditions not run",
+        "Cache missing, partial, failed, from an unrunnable model, or not run by design "
+        "(VGGT `masked_blur`, ruling Q51).",
+        markdown_table(not_run, ["clip", "mask", "method", "variant", "cache_status",
+                                 "prepass_last_attempt_failed"]),
+        "## Errors and skips",
+        markdown_table(errors, ["manifest", "phase", "clip", "mask", "method", "error"])
+        if errors else "No errors.",
+        markdown_table(skipped, ["manifest", "clip", "mask", "reason"]) if skipped else "No skips.",
+    ]
+    return "\n\n".join(s for s in sections if s != "") + "\n", len(pose_rows)
+
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--exp", required=True)
     ap.add_argument("--root", type=Path, default=RUNS_DIR, help="runs directory")
     ap.add_argument("--out", type=Path, default=RESULTS_DIR)
     ap.add_argument("--columns", nargs="*")
+    ap.add_argument("--compare-root", type=Path, default=None,
+                    help="exp9: runs directory holding the Exp 3/4 comparison runs (default --root)")
+    ap.add_argument("--cache-root", type=Path, default=None,
+                    help="exp9: pre-pass cache root for the model status files (default data/cache)")
     ap.add_argument("--clips", nargs="*", default=[], help="expected clip ids")
     ap.add_argument("--methods", nargs="*", default=[], help="expected method names")
     ap.add_argument("--labels", nargs="*", default=[""], help="expected labels (default: one empty label)")
@@ -1204,6 +1542,8 @@ def main() -> None:
         doc, n_rows = exp6_report(args.root)
     elif args.exp == "exp8":
         doc, n_rows = exp8_report(args.root)
+    elif args.exp == "exp9":
+        doc, n_rows = exp9_report(args.root, args.compare_root, args.cache_root)
     else:
         rows = collect_runs(args.exp, args.root, expected=expected)
         columns = DEFAULT_COLUMNS if args.columns is None else args.columns
@@ -1234,6 +1574,8 @@ def main() -> None:
         path = args.out / "exp6_tables.md"
     elif args.exp == "exp8":
         path = args.out / "exp8_tables.md"
+    elif args.exp == "exp9":
+        path = args.out / "exp9_tables.md"
     else:
         path = args.out / f"{args.exp}_tables.md"
     path.write_text(doc)
