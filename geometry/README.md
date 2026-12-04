@@ -103,8 +103,9 @@ Most experiments follow the same pattern:
 | 5: surface memory | `run_exp5.py --tune`, then `--all` (timing, quality and budget-matched runs) |
 | 6: bundle adjustment | `run_exp6.py --all` (timing, then quality) |
 | 8: rendered masks | `tune_exp8.py` (freezes the occlusion-check thresholds), then `run_exp8.py --all` and `run_exp8.py --all --dev` |
+| 10: shape completion | the SAM 3D Objects pre-pass first (`scripts/img3d/prepass_sam3d.py --exp10`, in its own environment; see `scripts/envs/README.md`), then `run_exp10.py --tune` (nudge settings and fit check on the tuning clip, written to `data/cache/exp10_tuning.json`), then `--all` (timing, then quality) |
 
-Most scripts take `--clips` to run a subset (matching part of the clip id), and all take `--help`. The Experiment 4–8 sweeps resume where they left off unless you pass `--no-skip-done`. Experiments 1 and 3 resume only when you pass `--skip-done`.
+Most scripts take `--clips` to run a subset (matching part of the clip id), and all take `--help`. The Experiment 4–10 sweeps resume where they left off unless you pass `--no-skip-done`. Experiments 1 and 3 resume only when you pass `--skip-done`.
 
 A few details worth knowing:
 

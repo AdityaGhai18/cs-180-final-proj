@@ -1,6 +1,7 @@
 """Write results/<exp>_tables.md from the run directories.
 
     python scripts/report.py --exp exp1
+    python scripts/report.py --exp exp10
 """
 from __future__ import annotations
 
@@ -1516,6 +1517,416 @@ def exp9_report(root: Path, compare_root: Path | None = None,
     return "\n\n".join(s for s in sections if s != "") + "\n", len(pose_rows)
 
 
+# --- Experiment 10 ---------------------------------------------------------------------------
+
+EXP10_FAILED = ("failed (build)", "failed (fit)")
+EXP10_NO_TRUE_MESH = "undefined (no true mesh)"
+# Error metrics: a failed row shows its label here and is left out of medians across clips.
+EXP10_CORE_ERRORS = [
+    "slip.median", "slip.p95", "heldout_reproj_px.median", "pose.rot_deg_p95",
+    "pose.trans_frac_median", "jumps.count", "preservation_changed_px",
+    "reappearance.reappear_err_median", "reappearance.recovery_frames_median",
+    "update_discontinuity.jumps_on_update_frames", "update_discontinuity.jumps_other_frames",
+]
+EXP10_HIDDEN_ERRORS = ["visible0.err_median", "visible0.err_p95", "hidden0.err_median",
+                       "hidden0.err_p95"]
+EXP10_HIDDEN_COVERAGE = ["visible0.coverage", "hidden0.coverage"]
+EXP10_SHAPE = ["startup.visible0.median", "startup.hidden0.median", "startup.pred_to_true_median",
+               "final.visible0.median", "final.hidden0.median", "final.pred_to_true_median"]
+EXP10_STRETCH = ["stretch.logarea_abs_median", "stretch.logarea_abs_p95", "stretch.aniso_p95",
+                 "stretch.n_flipped", "stretch.n_collapsed", "stretch.n_degenerate",
+                 "stretch.n_faces"]
+EXP10_RUNTIME = ["build_ms", "build_peak_mps_mb", "build_peak_rss_mb", "decode_device",
+                 "registration_ms", "realtime.startup_ms", "foreground_ms_per_frame",
+                 "background_ms_per_100", "realtime.fps", "realtime.latency_p95_ms",
+                 "realtime.peak_rss_mb", "realtime.peak_mps_driver_mb"]
+
+
+def _exp10_runner():
+    import importlib.util
+    import sys
+
+    runner_path = Path(__file__).with_name("run_exp10.py")
+    spec = importlib.util.spec_from_file_location("wrap3d_exp10_report_runner", runner_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot import Experiment 10 runner at {runner_path}")
+    runner = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = runner
+    spec.loader.exec_module(runner)
+    return runner
+
+
+def _exp10_records(root: Path) -> tuple[dict, list[tuple[Path, dict]]]:
+    """Per (clip, mask, condition): the label of its newest manifest row, and the newest
+    quality and timing records made with that label. Manifests of ``--tune`` are skipped."""
+    manifests = []
+    for path in (Path(root) / "exp10").glob("manifest_*.json"):
+        doc = _load_json(path)
+        if doc and isinstance(doc.get("runs"), list) and doc.get("mode") != "tune":
+            manifests.append((path, doc))
+    manifests.sort(key=lambda item: (item[1].get("started") or "", item[0].name), reverse=True)
+    records: dict[tuple, dict] = {}
+    for _, doc in manifests:
+        for r in doc["runs"]:
+            key = (r.get("clip"), r.get("mask"), r.get("condition"))
+            rec = records.setdefault(key, {"label": r.get("label"), "first": r,
+                                           "quality": None, "timing": None})
+            if r.get("label") != rec["label"]:
+                continue
+            if rec["quality"] is None and r.get("quality_status") not in (None, "not run"):
+                rec["quality"] = r
+            if rec["timing"] is None and r.get("timing_status") == "complete":
+                rec["timing"] = r
+    return records, manifests
+
+
+def _exp10_status(rec: dict | None) -> tuple[str, str | None]:
+    if rec is None:
+        return "not run", "not in any manifest"
+    q, t = rec["quality"], rec["timing"]
+    if q is not None and q.get("quality_status") == "error":
+        return "error", q.get("quality_error")
+    src = q or t or rec["first"]
+    return src.get("status") or "not run", src.get("reason")
+
+
+def _exp10_heldout(run_dir: Path) -> float | None:
+    path = run_dir / "per_frame.jsonl"
+    if not path.is_file():
+        return None
+    values = []
+    for line in path.read_text().splitlines():
+        try:
+            frame = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        values.append((frame.get("diagnostics") or {}).get("heldout_reproj_median_px"))
+    return _finite_median(values)
+
+
+def _exp10_runtime(doc: dict) -> dict:
+    """Per-frame foreground ms (median over every frame of every repeat), background ms per
+    100 frames (each repeat's completed job ms over its processed frames; median over repeats)
+    and the realtime peak memory."""
+    repeats = doc.get("per_repeat") or []
+    fg = [f.get("foreground_ms") for r in repeats for f in (r.get("per_frame") or [])]
+    bg = []
+    for r in repeats:
+        n = len(r.get("per_frame") or [])
+        if n:
+            bg.append(sum(float(j["ms"]) for j in (r.get("per_job") or [])
+                          if j.get("ms") is not None and math.isfinite(float(j["ms"])))
+                      * 100.0 / n)
+    memory = doc.get("memory") or {}
+    return {"foreground_ms_per_frame": _finite_median(fg),
+            "background_ms_per_100": _finite_median(bg),
+            "realtime.fps": doc.get("fps"), "realtime.latency_p95_ms": doc.get("latency_p95_ms"),
+            "realtime.startup_ms": doc.get("startup_ms"),
+            "realtime.peak_rss_mb": memory.get("peak_rss_mb"),
+            "realtime.peak_mps_driver_mb": memory.get("peak_mps_driver_mb")}
+
+
+def _exp10_build(stamp: dict | None) -> dict:
+    meta = (stamp or {}).get("meta") or {}
+    peak = meta.get("peak_mem_mb")
+    if isinstance(peak, dict):
+        mps, rss = peak.get("mps_driver_allocated"), peak.get("process_rss")
+    else:
+        mps, rss = peak, None
+    return {"build_ms": meta.get("build_ms"), "build_peak_mps_mb": mps,
+            "build_peak_rss_mb": rss, "decode_device": meta.get("decode_device"),
+            "build_error": ((stamp or {}).get("error") or {}).get("error")}
+
+
+def _exp10_row(runner, clip: str, mask: str, cond, rec: dict | None, cache_root: Path) -> dict:
+    status, reason = _exp10_status(rec)
+    row = {"clip": clip, "mask": mask, "method": cond.name, "status": status,
+           "reason": reason if reason != status else None, "is_oracle": cond.is_oracle,
+           "is_img3d": cond.is_img3d, "label": (rec or {}).get("label"),
+           "quality_run_dir": None, "hidden_npz": None}
+    q, t = (rec or {}).get("quality"), (rec or {}).get("timing")
+    params: dict = {}
+    stamp = None
+    qdir = q.get("quality_run_dir") if q and q.get("quality_status") == "complete" else None
+    if qdir:
+        qdir = Path(qdir)
+        row["quality_run_dir"] = str(qdir)
+        row["run_id"] = qdir.name
+        metrics = _load_json(qdir / "metrics.json") or {}
+        run = _load_json(qdir / "run.json") or {}
+        params = run.get("method_params") or {}
+        row["nominal_kind"] = q.get("nominal_kind")
+        for key in ("coverage.mean", "lost_frac", *EXP10_CORE_ERRORS):
+            value = metrics
+            for part in key.split("."):
+                value = value.get(part) if isinstance(value, dict) else None
+            row[key] = value
+        row["heldout_reproj_px.median"] = _exp10_heldout(qdir)
+        hidden = metrics.get("hidden_side")
+        row["hidden_defined"] = hidden is not None
+        for cls in ("visible0", "hidden0"):
+            for k in ("err_median", "err_p95", "coverage"):
+                row[f"{cls}.{k}"] = ((hidden or {}).get(cls) or {}).get(k)
+        from wrap3d.metrics.hidden_side import NPZ_NAME
+        npz = qdir / NPZ_NAME
+        row["hidden_npz"] = str(npz) if npz.is_file() else None
+        shape = _load_json(qdir / runner.SHAPE_NAME)
+        stretch = _load_json(qdir / runner.STRETCH_NAME)
+        row["shape_undefined"] = (shape or {}).get("undefined")
+        for part in ("startup", "final"):
+            doc = (shape or {}).get(part) or {}
+            row[f"{part}.visible0.median"] = (doc.get("visible0") or {}).get("median")
+            row[f"{part}.hidden0.median"] = (doc.get("hidden0") or {}).get("median")
+            row[f"{part}.pred_to_true_median"] = doc.get("pred_to_true_median")
+        row["stretch_undefined"] = (stretch or {}).get("undefined")
+        for k in EXP10_STRETCH:
+            row[k] = ((stretch or {}).get("final") or {}).get(k.split(".", 1)[1])
+        stamp = _load_json(qdir / runner.STAMP_NAME)
+    if t:
+        tdir = Path(t["timing_run_dir"])
+        doc = _load_json(tdir / "realtime.json") or {}
+        row.update(_exp10_runtime(doc))
+        row["timing_run_id"] = tdir.name
+        params = params or (doc.get("method_params") or {})
+        stamp = stamp or _load_json(tdir / runner.STAMP_NAME)
+    if cond.is_img3d:
+        if stamp is None:
+            stamp = runner.cache_stamp(clip, mask, cache_root)
+        row.update(_exp10_build(stamp))
+        row["registration_ms"] = params.get("registration_ms")
+        row["fit"] = (f"fitness {params.get('fitness'):.3g}, IoU {params.get('silhouette_iou'):.3g}"
+                      if isinstance(params.get("fitness"), (int, float))
+                      and isinstance(params.get("silhouette_iou"), (int, float)) else None)
+    return row
+
+
+def _exp10_display(row: dict, tuning_clip: str, columns: list[str]) -> dict:
+    """A table row: failed rows show their label in every error cell and 0 coverage;
+    undefined hidden-side and shape cells say why."""
+    out = dict(row)
+    if out["clip"] == tuning_clip:
+        out["clip"] = f"{out['clip']} (tuning clip)"
+    status = row["status"]
+    for key in columns:
+        if key in ("clip", "mask", "method", "status", "reason", "label", "run_id",
+                   "timing_run_id", "nominal_kind", "fit", *EXP10_RUNTIME):
+            continue
+        hidden_key = key in (*EXP10_HIDDEN_ERRORS, *EXP10_HIDDEN_COVERAGE)
+        if hidden_key and row.get("hidden_defined") is False:
+            out[key] = EXP10_NO_TRUE_MESH
+        elif status in EXP10_FAILED:
+            out[key] = 0.0 if key in ("coverage.mean", *EXP10_HIDDEN_COVERAGE) else status
+        elif status == "ok":
+            if key in EXP10_SHAPE and row.get("shape_undefined"):
+                out[key] = row["shape_undefined"]
+            elif key in EXP10_STRETCH and row.get("stretch_undefined"):
+                out[key] = row["stretch_undefined"]
+    return out
+
+
+def _exp10_medians(rows: list[dict], keys: list[str], coverage_keys: list[str]) -> list[dict]:
+    """Per method, medians across clips: error keys over ``ok`` rows only (failed rows are left
+    out); coverage keys over ``ok`` and failed rows, a failed row counting 0."""
+    out = []
+    for method in dict.fromkeys(r["method"] for r in rows):
+        mine = [r for r in rows if r["method"] == method]
+        ok = [r for r in mine if r["status"] == "ok"]
+        failed = [r for r in mine if r["status"] in EXP10_FAILED]
+        med = {"method": method, "n_ok": len(ok), "n_failed": len(failed),
+               "n_other": len(mine) - len(ok) - len(failed)}
+        for key in keys:
+            if key == "coverage.mean":
+                values = [r.get(key) for r in ok] + [0.0] * len(failed)
+            elif key in coverage_keys:      # hidden-side coverage: clips with a true mesh only
+                values = ([r.get(key) for r in ok if r.get("hidden_defined")]
+                          + [0.0 for r in failed if r.get("hidden_defined")])
+            else:
+                values = [r.get(key) for r in ok]
+            med[key] = _finite_median(values)
+        out.append(med)
+    return out
+
+
+def _exp10_common(groups: dict, tuning_clip: str) -> tuple[list[dict], list[dict], list[str]]:
+    """Common-pixel hidden-side errors per (clip, mask): the set is defined by the non-failed,
+    non-oracle rows; the oracle is scored on it too (on the pixels of it the oracle covers).
+    Returns ``(rows, oracle_rows, notes)``: the oracle's rows go under its own heading."""
+    from wrap3d.metrics import common_pixel_summary
+
+    rows, oracle_rows, notes = [], [], []
+    for (clip, mask), members in groups.items():
+        if not any(r.get("quality_run_dir") for r in members):
+            continue                     # nothing ran: the status table says so
+        shown = f"{clip} (tuning clip)" if clip == tuning_clip else clip
+        if not any(r.get("hidden_npz") for r in members) and any(
+                r["status"] == "ok" and r.get("hidden_defined") is False for r in members):
+            rows.append({"clip": shown, "mask": mask, "method": "all",
+                         "set": EXP10_NO_TRUE_MESH})
+            continue
+        defining = [r for r in members if r["status"] == "ok" and not r["is_oracle"]
+                    and r.get("hidden_npz")]
+        for r in members:
+            if r["status"] in EXP10_FAILED:
+                rows.append({"clip": shown, "mask": mask, "method": r["method"],
+                             "set": f"excluded: {r['status']}"})
+        if not defining:
+            notes.append(f"{clip} / {mask}: no non-failed rows, no common set")
+            continue
+        dirs = [Path(r["quality_run_dir"]) for r in defining]
+        summary = common_pixel_summary(dirs)
+        scored = [(r, summary[str(d)], "defines the set") for r, d in zip(defining, dirs)]
+        for r in members:
+            if r["is_oracle"] and r["status"] == "ok" and r.get("hidden_npz"):
+                d = Path(r["quality_run_dir"])
+                joint = common_pixel_summary([*dirs, d])
+                scored.append((r, joint[str(d)], "oracle, scored on the set"))
+        for r, stats, role in scored:
+            (oracle_rows if r["is_oracle"] else rows).append(
+                {"clip": shown, "mask": mask, "method": r["method"], "set": role,
+                 **{f"{cls}.{k}": stats[cls][k] for cls in ("visible0", "hidden0")
+                    for k in ("err_median", "err_p95", "n_px")}})
+    return rows, oracle_rows, notes
+
+
+def exp10_report(root: Path, tuning_path: Path | None = None,
+                 cache_root: Path | None = None) -> tuple[str, int]:
+    """Exp 10 tables (Task X6): every (clip, mask, condition) of the matrix with its status;
+    failed rows count as zero coverage and are left out of error medians; the oracle is listed
+    under its own heading only."""
+    from wrap3d.runner.matrix import EVAL_MATRIX
+
+    runner = _exp10_runner()
+    root = Path(root)
+    tuning_path = Path(tuning_path) if tuning_path is not None else runner.TUNING_CACHE
+    cache_root = Path(cache_root) if cache_root is not None else runner.CACHE_ROOT_IMG3D
+    records, manifests = _exp10_records(root)
+    rows, groups = [], {}
+    for spec in EVAL_MATRIX[runner.EXPERIMENT]:
+        if spec.skip_reason:
+            continue
+        for mask in spec.mask_sources:
+            for cond in runner.CONDITIONS:
+                rec = records.get((spec.clip_id, mask, cond.name))
+                row = _exp10_row(runner, spec.clip_id, mask, cond, rec, cache_root)
+                rows.append(row)
+                groups.setdefault((spec.clip_id, mask), []).append(row)
+    tuning_clip = runner.TUNING_CLIP
+    headline = [r for r in rows if not r["is_oracle"]]
+    oracle = [r for r in rows if r["is_oracle"]]
+    img3d = [r for r in headline if r["is_img3d"]]
+
+    def table(subset, columns):
+        return markdown_table([_exp10_display(r, tuning_clip, columns) for r in subset], columns)
+
+    core_cols = ["clip", "mask", "method", "status", "coverage.mean", "lost_frac",
+                 *EXP10_CORE_ERRORS, "run_id"]
+    hidden_cols = ["clip", "mask", "method", "status", *EXP10_HIDDEN_COVERAGE,
+                   *EXP10_HIDDEN_ERRORS]
+    shape_cols = ["clip", "mask", "method", "status", "fit", *EXP10_SHAPE]
+    stretch_cols = ["clip", "mask", "method", "status", *EXP10_STRETCH]
+    runtime_cols = ["clip", "mask", "method", "status", *EXP10_RUNTIME, "timing_run_id"]
+    status_cols = ["clip", "mask", "method", "status", "reason", "nominal_kind", "label"]
+    median_keys = ["coverage.mean", *EXP10_CORE_ERRORS, *EXP10_HIDDEN_COVERAGE,
+                   *EXP10_HIDDEN_ERRORS]
+    medians = _exp10_medians(headline, median_keys, ["coverage.mean", *EXP10_HIDDEN_COVERAGE])
+    common, common_oracle, common_notes = _exp10_common(groups, tuning_clip)
+    common_cols = ["clip", "mask", "method", "set", "visible0.err_median", "visible0.err_p95",
+                   "visible0.n_px", "hidden0.err_median", "hidden0.err_p95", "hidden0.n_px"]
+    tuning = _load_json(tuning_path)
+    tuning_rows = (tuning or {}).get("candidates") or []
+    fit = (tuning or {}).get("fit_check") or {}
+    summaries = [{"manifest": p.name, "mode": d.get("mode"),
+                  "clips_filter": " ".join(d.get("clips_filter") or []),
+                  "n_complete_timing": d.get("n_complete_timing"),
+                  "n_complete_quality": d.get("n_complete_quality"),
+                  "n_errors": d.get("n_errors"), "timing_gate": d.get("timing_gate_note"),
+                  "git_commit": d.get("git_commit")} for p, d in manifests]
+    errors = [{"manifest": p.name, **{k: e.get(k) for k in ("phase", "clip", "mask",
+                                                              "condition", "error")}}
+              for p, d in manifests for e in d.get("errors") or []]
+    sections = [
+        "# Experiment 10 tables",
+        "Methods: `img3d_sam3d_fixed` (the SAM 3D Objects mesh built once at startup, "
+        "registered on the frame-0 Depth Pro surface, never reshaped) and `img3d_sam3d_nudge` "
+        "(nudged toward keyframe depth), against `pnp_tri` (Exp 3, frame-0 surface) and "
+        "`memory_keyframes_triggered` (Exp 5). The `gt_mesh` oracle is a control and is listed "
+        "only under its own heading. Every (clip, mask, method) of the matrix has a row. A "
+        "failed build or fit keeps its row with its label (`failed (build)`, `failed (fit)`) in "
+        "every error cell; it counts as zero coverage and is left out of the error medians "
+        "across clips. `(tuning clip)` marks the clip the nudge settings were chosen on.",
+        markdown_table(summaries, ["manifest", "mode", "clips_filter", "n_complete_timing",
+                                   "n_complete_quality", "n_errors", "timing_gate",
+                                   "git_commit"]) if summaries
+        else "No Experiment 10 manifest yet: nothing has run.",
+        "## Row status",
+        table(headline, status_cols),
+        "## Coverage, slip, held-out reprojection, pose, jumps, preservation, reappearance, "
+        "update discontinuity",
+        "`heldout_reproj_px.median` is the median over frames of each frame's held-out feature "
+        "reprojection median (px).",
+        table(headline, core_cols),
+        "## Medians across clips",
+        "Error medians use `ok` rows only; coverage medians count failed rows as 0. Hidden-side "
+        "medians use clips with a true mesh only.",
+        markdown_table(medians, ["method", "n_ok", "n_failed", "n_other", *median_keys]),
+        "## Hidden-side placement error and coverage by class",
+        "Error in tiles of the true object (`diameter / 4`) after one frame-0 similarity fit; "
+        "classes by frame-0 visibility of the true surface. Coverage is shown beside error "
+        "because the baselines never texture hidden surface at frame 0.",
+        table(headline, hidden_cols),
+        "## Common-pixel set",
+        "Per clip and mask: the pixels every non-failed, non-oracle row scored (finite error in "
+        "all of them). Failed rows are left out of the set (they score nothing, so including "
+        "them would empty it). The oracle is scored on the set too; its rows are under the "
+        "oracle heading.",
+        "\n".join(f"- {n}" for n in common_notes),
+        markdown_table(common, common_cols) if common else "No common-pixel rows.",
+        "## Shape error of the predicted mesh",
+        "Distance between the placed predicted mesh and the true mesh, as a fraction of the "
+        "true mesh's bounding-box diagonal, split by frame-0 visibility of the true surface; "
+        "`startup` after registration, `final` (nudge only) at the end of the run. The final "
+        "mesh is scored on its first `n_startup_vertices` vertices and the faces among them: "
+        "Exp 5's surface extensions (appended after the predicted mesh) are not scored.",
+        table(img3d, shape_cols),
+        "## Stretch from nudging",
+        "Per-triangle distortion of the final mesh's startup vertices against the startup "
+        "mesh (`fixed` is 0 by construction). Faces collapsed by the nudge are left out of the "
+        "percentiles, so `n_collapsed` is shown beside them.",
+        table(img3d, stretch_cols),
+        "## Runtime",
+        "Startup is reported apart from per-frame time: `build_ms` and the build's peak memory "
+        "come from the pre-pass cache (`meta.json`; MPS driver memory and process RSS), "
+        "`registration_ms` from the method (the fit on the frame-0 Depth Pro surface). "
+        "Per-frame and background time and peak memory come from the three-repeat realtime "
+        "runs: `foreground_ms_per_frame` is the median update time, `background_ms_per_100` "
+        "the completed job time per 100 processed frames (median over repeats).",
+        table(headline, runtime_cols),
+        "## Oracle (control, not a headline row)",
+        "`pnp_tri` on the true mesh at the true frame-0 pose (`controls[\"gt_mesh\"]`), only on "
+        "clips with a true mesh: the best a perfect shape could do with the same tracker.",
+        table(oracle, status_cols),
+        table(oracle, core_cols),
+        table(oracle, hidden_cols),
+        "The oracle on each clip's common-pixel set (defined by the headline rows above):",
+        markdown_table(common_oracle, common_cols) if common_oracle
+        else "No oracle common-pixel rows.",
+        "## Tuning",
+        (f"Tuning clip `{tuning_clip}`, file `{tuning_path}`: selected "
+         f"`{json.dumps((tuning or {}).get('selected'), sort_keys=True)}`. Fit check: "
+         f"{fit.get('status')}, fitness {fit.get('fitness')}, IoU {fit.get('silhouette_iou')} "
+         f"(thresholds {fit.get('thresholds')}); flipped start rejected: "
+         f"{(fit.get('flip') or {}).get('rejected')}. Rule: {(tuning or {}).get('selection_rule')}"
+         if tuning else f"No tuning file at `{tuning_path}` yet."),
+        markdown_table(tuning_rows, ["nudge_sigma_frac", "nudge_cap_frac", "status",
+                                     "hidden0_err_median", "hidden0_coverage",
+                                     "visible0_err_median", "logarea_abs_p95", "n_collapsed",
+                                     "coverage_mean"]) if tuning_rows else "",
+        "## Errors",
+        markdown_table(errors, ["manifest", "phase", "clip", "mask", "condition", "error"])
+        if errors else "No errors.",
+    ]
+    return "\n\n".join(s for s in sections if s != "") + "\n", len(rows)
+
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1526,7 +1937,10 @@ def main() -> None:
     ap.add_argument("--compare-root", type=Path, default=None,
                     help="exp9: runs directory holding the Exp 3/4 comparison runs (default --root)")
     ap.add_argument("--cache-root", type=Path, default=None,
-                    help="exp9: pre-pass cache root for the model status files (default data/cache)")
+                    help="exp9: pre-pass cache root for the model status files (default "
+                         "data/cache); exp10: the image-to-3D cache root (default data/cache/img3d)")
+    ap.add_argument("--tuning", type=Path, default=None,
+                    help="exp10: tuning file (default data/cache/exp10_tuning.json)")
     ap.add_argument("--clips", nargs="*", default=[], help="expected clip ids")
     ap.add_argument("--methods", nargs="*", default=[], help="expected method names")
     ap.add_argument("--labels", nargs="*", default=[""], help="expected labels (default: one empty label)")
@@ -1544,6 +1958,8 @@ def main() -> None:
         doc, n_rows = exp8_report(args.root)
     elif args.exp == "exp9":
         doc, n_rows = exp9_report(args.root, args.compare_root, args.cache_root)
+    elif args.exp == "exp10":
+        doc, n_rows = exp10_report(args.root, args.tuning, args.cache_root)
     else:
         rows = collect_runs(args.exp, args.root, expected=expected)
         columns = DEFAULT_COLUMNS if args.columns is None else args.columns
@@ -1576,6 +1992,8 @@ def main() -> None:
         path = args.out / "exp8_tables.md"
     elif args.exp == "exp9":
         path = args.out / "exp9_tables.md"
+    elif args.exp == "exp10":
+        path = args.out / "exp10_tables.md"
     else:
         path = args.out / f"{args.exp}_tables.md"
     path.write_text(doc)

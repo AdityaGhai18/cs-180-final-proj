@@ -55,16 +55,36 @@ TRIGGER_TUNING_GRID = {
 }
 
 
+TIMING_GATE_MARKERS = ("pytest", "run_exp", "benchmark", "torchrun", "prepass")
+
+
+def _own_lineage() -> set[int]:
+    """This process and its ancestors: a wrapper such as ``caffeinate python run_expN.py``
+    (or the shell that started it) carries this script's name and is not a competing run."""
+    pids = {os.getpid()}
+    try:
+        process = psutil.Process()
+        pids.update(p.pid for p in process.parents())
+    except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+        pass
+    return pids
+
+
 def _assert_timing_host_idle() -> None:
-    """Enforce the Plan 1 R19 timing gate before any new realtime batch."""
+    """Enforce the Plan 1 R19 timing gate before any new realtime batch.
+
+    Exp 10 added the ``"prepass"`` marker: an image-to-3D pre-pass (``prepass_sam3d.py``)
+    holds the GPU and most of the memory, so no timing run may overlap it.
+    """
     load1 = os.getloadavg()[0]
     if load1 >= 4.0:
         raise RuntimeError(f"R19 timing gate: 1-minute host load is {load1:.2f} (must be < 4)")
     active = []
-    markers = ("pytest", "run_exp", "benchmark", "torchrun")
+    markers = TIMING_GATE_MARKERS
+    lineage = _own_lineage()
     for process in psutil.process_iter(["pid", "cmdline"]):
         try:
-            if process.info["pid"] == os.getpid():
+            if process.info["pid"] in lineage:
                 continue
             command = " ".join(process.info.get("cmdline") or []).lower()
             if any(marker in command for marker in markers):

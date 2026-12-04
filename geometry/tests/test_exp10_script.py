@@ -1,0 +1,321 @@
+"""Experiment 10 run script, matrix row and report section (Task X6), on fake run directories."""
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from wrap3d.camera import transform
+from wrap3d.data.davis import davis_clip_id
+from wrap3d.data.davis_targets import DAVIS_TARGETS
+from wrap3d.data.ycbv import YCBV_SELECTION
+from wrap3d.exp2.harness import true_object_mesh, true_pose
+from wrap3d.metrics import common_pixel_summary
+from wrap3d.metrics.hidden_side import NPZ_NAME
+from wrap3d.runner.matrix import EVAL_MATRIX, ClipSpec
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+CLIP_A = "synthetic/asymmetric_turn_return_seed0"     # the tuning clip
+CLIP_B = "synthetic/asymmetric_turn_return_seed1"
+FIXED, NUDGE, ORACLE = "img3d_sam3d_fixed", "img3d_sam3d_nudge", "oracle_pnp_tri_gt_mesh"
+
+
+def _load(name: str):
+    spec = importlib.util.spec_from_file_location(f"{name}_under_test", SCRIPTS / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def exp10():
+    return _load("run_exp10")
+
+
+@pytest.fixture(scope="module")
+def report(exp10):
+    return _load("report")
+
+
+# --- fake run directories ----------------------------------------------------------------------
+
+CLS = np.zeros((4, 6, 8), np.uint8)
+CLS[:, 1:5, 1:7] = 1
+CLS[:, 3:5, 4:7] = 2          # hidden0 pixels, inside the mask region
+
+
+def _err(seed: int, nan_frac: float, all_nan: bool = False) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    err = rng.uniform(0.01, 1.0, CLS.shape).astype(np.float16)
+    err[CLS == 0] = np.nan
+    err[rng.random(CLS.shape) < nan_frac] = np.nan
+    if all_nan:
+        err[:] = np.nan
+    return err
+
+
+def _fake_run(root: Path, clip: str, cond: str, *, status: str = "ok",
+              coverage: float = 0.8, slip: float = 0.1, err: np.ndarray | None = None) -> Path:
+    method = "pnp_tri" if cond == ORACLE else cond
+    run_dir = root / "exp10" / clip.replace("/", "__") / method / f"20261204-1200{len(cond):02d}-abc"
+    run_dir.mkdir(parents=True)
+    params = {"status": status} if cond.startswith("img3d") else None
+    (run_dir / "run.json").write_text(json.dumps({
+        "status": "complete", "clip_id": clip, "method": method, "method_params": params,
+        "config": {"label": f"label {cond}", "hidden_side": True}}))
+    hidden = None
+    if err is not None:
+        np.savez_compressed(run_dir / NPZ_NAME, err=err, cls=CLS, stride=np.int64(4),
+                            tile_true=np.float64(0.05))
+        e = err.astype(float)
+        hidden = {"similarity": None,
+                  **{c: {"err_median": float(np.nanmedian(e[CLS == k])) if np.isfinite(
+                      e[CLS == k]).any() else None, "err_p95": None, "coverage": coverage,
+                      "n_px": int((CLS == k).sum()), "n_scored": 0}
+                     for c, k in (("visible0", 1), ("hidden0", 2))}}
+    (run_dir / "metrics.json").write_text(json.dumps({
+        "coverage": {"mean": coverage}, "slip": {"median": slip, "p95": 2 * slip},
+        "lost_frac": 1.0 if status != "ok" else 0.0, "jumps": {"count": 0},
+        "hidden_side": hidden}))
+    return run_dir
+
+
+def _manifest(root: Path, rows: list[tuple[str, str, str, Path]], started="20261204-120000"):
+    runs = [{"clip": clip, "mask": "gt", "condition": cond, "method": None,
+             "label": f"label {cond}", "is_oracle": cond == ORACLE,
+             "status": status, "reason": None, "timing_status": "not run",
+             "quality_status": "complete", "quality_run_dir": str(run_dir),
+             "nominal_kind": "measured"}
+            for clip, cond, status, run_dir in rows]
+    folder = root / "exp10"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"manifest_quality_{started}.json").write_text(json.dumps(
+        {"experiment": "exp10", "mode": "quality", "started": started, "runs": runs,
+         "errors": [], "clips_filter": []}))
+
+
+def _table(doc: str, heading: str, nth: int = 0) -> list[dict]:
+    """The ``nth`` markdown table after ``heading`` (until the next ``## `` heading)."""
+    body = doc.split(heading, 1)[1]
+    body = body.split("\n## ", 1)[0]
+    tables, current = [], []
+    for line in body.splitlines():
+        if line.startswith("|"):
+            current.append(line)
+        elif current:
+            tables.append(current)
+            current = []
+    if current:
+        tables.append(current)
+    lines = tables[nth]
+    cols = [c.strip() for c in lines[0].strip("|").split("|")]
+    return [dict(zip(cols, (c.strip() for c in line.strip("|").split("|"))))
+            for line in lines[2:]]
+
+
+def _row(rows: list[dict], **match) -> dict:
+    found = [r for r in rows if all(r.get(k) == v for k, v in match.items())]
+    assert len(found) == 1, (match, rows)
+    return found[0]
+
+
+# --- tests --------------------------------------------------------------------------------------
+
+def test_exp10_matrix_rows(exp10):
+    specs = EVAL_MATRIX["exp10"]
+    synthetic = [f"synthetic/{name}_seed{seed}"
+                 for name in ("asymmetric_turn_away_return_long", "asymmetric_turn_return")
+                 for seed in (0, 1)]
+    # Ruling R11: the YCB-Video set is YCBV_SELECTION (3 clips), not the plan's "5".
+    assert len(YCBV_SELECTION) == 3
+    ycbv = [ClipSpec("ycbv", {"scene": p["scene"], "obj": p["obj"],
+                              "frame_range": p["frame_range"]}, ["gt"], "ycbv_render",
+                     False).clip_id for p in YCBV_SELECTION]
+    davis = [davis_clip_id("car-roundabout", i) for i, _ in DAVIS_TARGETS["car-roundabout"]]
+    assert [s.clip_id for s in specs] == synthetic + ycbv + davis
+    for spec in specs:
+        assert spec.skip_reason is None
+        if spec.loader == "davis":
+            assert spec.mask_sources == ["gt", "edgetam_cached"]
+            assert spec.landmark_source == "tapvid"
+        else:
+            assert spec.mask_sources == ["gt"]
+            assert spec.landmark_source == {"synthetic": "synthetic",
+                                            "ycbv": "ycbv_render"}[spec.loader]
+    tuning = [s for s in specs if s.clip_id == exp10.TUNING_CLIP]
+    assert exp10.TUNING_CLIP == CLIP_A and len(tuning) == 1 and tuning[0].dev
+    assert exp10.TUNING_MASK in tuning[0].mask_sources
+
+
+def test_conditions_and_labels(exp10):
+    spec = next(s for s in EVAL_MATRIX["exp10"] if s.clip_id == CLIP_A)
+    names = [c.name for c in exp10.CONDITIONS]
+    assert names == [FIXED, NUDGE, "pnp_tri", "memory_keyframes_triggered", ORACLE]
+    nudge = {"nudge_sigma_frac": 0.1, "nudge_cap_frac": 0.01}
+    oracle = exp10.CONDITION_BY_NAME[ORACLE]
+    assert "oracle" in oracle.label("gt", spec, "dataset")
+    assert not any("oracle" in c.label("gt", spec, "dataset", nudge)
+                   for c in exp10.CONDITIONS if not c.is_oracle)
+    method = exp10.CONDITION_BY_NAME[NUDGE].method("gt", Path("/nowhere"), nudge)
+    # Tuned values reach the method through its constructor, never module globals.
+    assert (method.nudge_sigma_frac, method.nudge_cap_frac) == (0.1, 0.01)
+    from wrap3d.methods import img3d
+    assert (img3d.NUDGE_SIGMA_FRAC, img3d.NUDGE_CAP_FRAC) == (0.05, 0.02)
+    cfg = exp10._config(spec, "gt", "x", "dataset", controls={"gt_mesh": object()})
+    assert cfg.hidden_side and cfg.depth_source is None
+    assert exp10._config(spec, "gt", "x", "dataset").hidden_side
+
+
+def test_failed_rows_reported_and_excluded_from_medians(tmp_path, exp10, report):
+    root = tmp_path / "runs"
+    ok = _fake_run(root, CLIP_A, FIXED, coverage=0.8, slip=0.1)
+    # A failed row's own numbers (here a deliberately absurd slip) must never reach a median.
+    failed = _fake_run(root, CLIP_B, FIXED, status="failed (fit)", coverage=0.0, slip=99.0)
+    _manifest(root, [(CLIP_A, FIXED, "ok", ok), (CLIP_B, FIXED, "failed (fit)", failed)])
+    doc, _ = report.exp10_report(root, tuning_path=tmp_path / "none.json",
+                                 cache_root=tmp_path / "cache")
+
+    status = _table(doc, "## Row status")
+    assert _row(status, clip=CLIP_B, method=FIXED)["status"] == "failed (fit)"
+    assert _row(status, clip=f"{CLIP_A} (tuning clip)", method=FIXED)["status"] == "ok"
+    core = _table(doc, "## Coverage, slip")
+    bad = _row(core, clip=CLIP_B, method=FIXED)
+    assert bad["slip.median"] == "failed (fit)" and bad["coverage.mean"] == "0"
+    assert _row(core, clip=f"{CLIP_A} (tuning clip)", method=FIXED)["slip.median"] == "0.1"
+    medians = _row(_table(doc, "## Medians across clips"), method=FIXED)
+    assert medians["n_ok"] == "1" and medians["n_failed"] == "1"
+    assert medians["slip.median"] == "0.1"           # failed row left out
+    assert medians["coverage.mean"] == "0.4"         # failed row counted as 0 coverage
+
+
+def test_common_set_uses_non_failed_rows(tmp_path, exp10, report):
+    root = tmp_path / "runs"
+    fixed = _fake_run(root, CLIP_A, FIXED, err=_err(1, 0.2))
+    pnp = _fake_run(root, CLIP_A, "pnp_tri", err=_err(2, 0.2))
+    failed = _fake_run(root, CLIP_A, NUDGE, status="failed (build)", coverage=0.0,
+                       err=_err(3, 0.0, all_nan=True))
+    oracle = _fake_run(root, CLIP_A, ORACLE, err=_err(4, 0.3))
+    _manifest(root, [(CLIP_A, FIXED, "ok", fixed), (CLIP_A, "pnp_tri", "ok", pnp),
+                     (CLIP_A, NUDGE, "failed (build)", failed),
+                     (CLIP_A, ORACLE, "ok", oracle)])
+    # Review Focus 5: with the failed run in, the intersection is empty for everyone.
+    with_failed = common_pixel_summary([fixed, pnp, failed])
+    assert with_failed[str(fixed)]["hidden0"]["n_px"] == 0
+    expected = common_pixel_summary([fixed, pnp])
+    joint = common_pixel_summary([fixed, pnp, oracle])
+    assert expected[str(fixed)]["hidden0"]["n_px"] > 0
+
+    doc, _ = report.exp10_report(root, tuning_path=tmp_path / "none.json",
+                                 cache_root=tmp_path / "cache")
+    common = _table(doc, "## Common-pixel set")
+    clip = f"{CLIP_A} (tuning clip)"
+    assert _row(common, clip=clip, method=NUDGE)["set"] == "excluded: failed (build)"
+    for run_dir, method in ((fixed, FIXED), (pnp, "pnp_tri")):
+        row = _row(common, clip=clip, method=method)
+        assert row["set"] == "defines the set"
+        for cls in ("visible0", "hidden0"):
+            assert row[f"{cls}.n_px"] == str(expected[str(run_dir)][cls]["n_px"])
+            assert row[f"{cls}.err_median"] == f"{expected[str(run_dir)][cls]['err_median']:.4g}"
+    assert not any(r["method"] == ORACLE for r in common)     # the oracle has its own heading
+    oracle_rows = _table(doc, "## Oracle", nth=3)
+    row = _row(oracle_rows, clip=clip, method=ORACLE)
+    assert row["set"] == "oracle, scored on the set"
+    assert row["hidden0.n_px"] == str(joint[str(oracle)]["hidden0"]["n_px"])
+    assert int(row["hidden0.n_px"]) <= expected[str(fixed)]["hidden0"]["n_px"]
+
+
+def test_oracle_never_headline(tmp_path, exp10, report):
+    root = tmp_path / "runs"
+    fixed = _fake_run(root, CLIP_A, FIXED, err=_err(1, 0.1))
+    oracle = _fake_run(root, CLIP_A, ORACLE, coverage=0.99, slip=0.001, err=_err(4, 0.1))
+    _manifest(root, [(CLIP_A, FIXED, "ok", fixed), (CLIP_A, ORACLE, "ok", oracle)])
+    doc, _ = report.exp10_report(root, tuning_path=tmp_path / "none.json",
+                                 cache_root=tmp_path / "cache")
+    head, _, tail = doc.partition("## Oracle (control, not a headline row)")
+    assert tail, "no oracle heading"
+    assert ORACLE not in head and "label oracle" not in head
+    tail = tail.split("\n## ", 1)[0]
+    assert ORACLE in tail
+    row = _row(_table(doc, "## Oracle", nth=1), clip=f"{CLIP_A} (tuning clip)", method=ORACLE)
+    assert row["slip.median"] == "0.001"
+
+
+@pytest.mark.parametrize("mode", ["--quality", "--timing", "--all"])
+def test_tuning_required_before_quality(tmp_path, exp10, mode, capsys):
+    root = tmp_path / "runs"
+    code = exp10.main([mode, "--root", str(root), "--tuning", str(tmp_path / "missing.json"),
+                       "--cache-root", str(tmp_path / "cache")])
+    assert code != 0
+    err = capsys.readouterr().err
+    assert "--tune" in err and "missing.json" in err
+    assert not (root / "exp10").exists()             # nothing ran, no manifest
+
+
+def test_stale_tuning_file_refused(tmp_path, exp10):
+    path = tmp_path / "tuning.json"
+    good = {"selected": {"nudge_sigma_frac": 0.05, "nudge_cap_frac": 0.02},
+            "fit_check": {"passed": True}, "fit_thresholds": exp10._fit_thresholds()}
+    path.write_text(json.dumps(good))
+    assert exp10.require_tuning(path) == {"nudge_sigma_frac": 0.05, "nudge_cap_frac": 0.02}
+    for change in ({"fit_thresholds": {"min_fitness": 0.1, "min_iou": 0.1}},
+                   {"selected": {"nudge_sigma_frac": 0.07, "nudge_cap_frac": 0.02}},
+                   {"fit_check": {"passed": False}}):
+        path.write_text(json.dumps({**good, **change}))
+        with pytest.raises(exp10.TuningMissing):
+            exp10.require_tuning(path)
+
+
+def test_select_nudge_rule(exp10):
+    def cand(sigma, cap, err, stretch, status="ok"):
+        return {"nudge_sigma_frac": sigma, "nudge_cap_frac": cap, "status": status,
+                "hidden0_err_median": err, "logarea_abs_p95": stretch}
+
+    rows = [cand(0.02, 0.01, 0.200, 0.05), cand(0.05, 0.02, 0.2005, 0.01),
+            cand(0.10, 0.05, 0.150, 0.30, status="failed (fit)"), cand(0.10, 0.01, None, 0.0),
+            cand(0.05, 0.05, 0.30, 0.0)]
+    best = exp10.select_nudge(rows)
+    # 0.2005 is within the 0.5% tie band of 0.200: the lower stretch wins; failed rows and
+    # rows without a hidden0 median are not candidates.
+    assert (best["nudge_sigma_frac"], best["nudge_cap_frac"]) == (0.05, 0.02)
+    rows[1]["hidden0_err_median"] = 0.21
+    best = exp10.select_nudge(rows)
+    assert (best["nudge_sigma_frac"], best["nudge_cap_frac"]) == (0.02, 0.01)
+    assert exp10.select_nudge([cand(0.02, 0.01, 0.1, 0.0, status="failed (build)")]) is None
+
+
+def test_shape_files_score_startup_vertices_only(tmp_path, tiny_scene, exp10):
+    """The nudge's final shape error excludes Exp 5's extension (appended after the predicted
+    mesh); stretch compares the startup vertices only."""
+    clip = tiny_scene("asymmetric", "turn_return")
+    mesh = true_object_mesh(clip)
+    truth = transform(true_pose(clip, 0), mesh.vertices)
+    n0 = len(truth)
+    far = truth.mean(axis=0) + np.array([[5.0, 0, 0], [5.0, 5.0, 0], [5.0, 0, 5.0]])
+    final_v = np.vstack([truth, far])
+    final_f = np.vstack([mesh.faces, [[n0, n0 + 1, n0 + 2]]])
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    for name, (v, f) in {"mesh_startup.npz": (truth, mesh.faces),
+                         "mesh_final.npz": (final_v, final_f)}.items():
+        np.savez(run_dir / name, vertices=v, faces=f, obj_ref=v)
+    (run_dir / "mesh_status.json").write_text(json.dumps(
+        {"method": NUDGE, "status": "ok", "files": [], "n_startup_vertices": n0,
+         "n_final_vertices": n0 + 3}))
+    (run_dir / "run.json").write_text(json.dumps({"method_params": {"correction": "nudge"}}))
+    sim = {"s": 1.0, "R": np.eye(3).tolist(), "t": [0, 0, 0], "matrix": np.eye(4).tolist()}
+    (run_dir / "metrics.json").write_text(json.dumps({"hidden_side": {"similarity": sim}}))
+
+    shape, stretch = exp10.write_shape_files(run_dir, clip)
+    assert shape["final"]["pred_to_true_median"] < 1e-3      # the far extension is not scored
+    assert shape["startup"]["hidden0"]["median"] < 1e-3
+    assert "first n_startup_vertices" in shape["final_scope"]
+    assert stretch["final"]["logarea_abs_p95"] < 1e-9 and stretch["final"]["n_collapsed"] == 0
+    assert json.loads((run_dir / "shape.json").read_text())["final"]["n_samples"] > 0
+    # A failed run: no meshes, undefined with its label.
+    (run_dir / "mesh_status.json").write_text(json.dumps(
+        {"method": NUDGE, "status": "failed (fit)", "files": []}))
+    shape, stretch = exp10.write_shape_files(run_dir, clip)
+    assert shape["undefined"] == stretch["undefined"] == "failed (fit)"
