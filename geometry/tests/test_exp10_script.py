@@ -1,5 +1,6 @@
 """Experiment 10 run script, matrix row and report section (Task X6), on fake run directories."""
 import importlib.util
+import itertools
 import json
 import sys
 from pathlib import Path
@@ -19,6 +20,9 @@ from wrap3d.runner.matrix import EVAL_MATRIX, ClipSpec
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 CLIP_A = "synthetic/asymmetric_turn_return_seed0"     # the tuning clip
 CLIP_B = "synthetic/asymmetric_turn_return_seed1"
+CLIP_C = "synthetic/asymmetric_turn_away_return_long_seed0"
+CAR = next(s.clip_id for s in EVAL_MATRIX["exp10"] if s.loader == "davis")
+_IDS = itertools.count()
 FIXED, NUDGE, ORACLE = "img3d_sam3d_fixed", "img3d_sam3d_nudge", "oracle_pnp_tri_gt_mesh"
 
 
@@ -58,11 +62,13 @@ def _err(seed: int, nan_frac: float, all_nan: bool = False) -> np.ndarray:
 
 
 def _fake_run(root: Path, clip: str, cond: str, *, status: str = "ok",
-              coverage: float = 0.8, slip: float = 0.1, err: np.ndarray | None = None) -> Path:
+              coverage: float = 0.8, slip: float = 0.1, err: np.ndarray | None = None,
+              params: dict | None = None) -> Path:
     method = "pnp_tri" if cond == ORACLE else cond
-    run_dir = root / "exp10" / clip.replace("/", "__") / method / f"20261204-1200{len(cond):02d}-abc"
+    run_dir = (root / "exp10" / clip.replace("/", "__") / method
+               / f"20261204-1200{next(_IDS):02d}-abc")
     run_dir.mkdir(parents=True)
-    params = {"status": status} if cond.startswith("img3d") else None
+    params = ({"status": status, **(params or {})} if cond.startswith("img3d") else None)
     (run_dir / "run.json").write_text(json.dumps({
         "status": "complete", "clip_id": clip, "method": method, "method_params": params,
         "config": {"label": f"label {cond}", "hidden_side": True}}))
@@ -83,17 +89,26 @@ def _fake_run(root: Path, clip: str, cond: str, *, status: str = "ok",
     return run_dir
 
 
-def _manifest(root: Path, rows: list[tuple[str, str, str, Path]], started="20261204-120000"):
-    runs = [{"clip": clip, "mask": "gt", "condition": cond, "method": None,
-             "label": f"label {cond}", "is_oracle": cond == ORACLE,
-             "status": status, "reason": None, "timing_status": "not run",
-             "quality_status": "complete", "quality_run_dir": str(run_dir),
-             "nominal_kind": "measured"}
-            for clip, cond, status, run_dir in rows]
+def _manifest(root: Path, rows: list[tuple], started="20261204-120000", mode="quality"):
+    """Rows ``(clip, cond, status, run_dir[, mask[, label]])``: quality runs, or timing runs
+    when ``mode == "timing"``."""
+    runs = []
+    for clip, cond, status, run_dir, *rest in rows:
+        mask = rest[0] if rest else "gt"
+        label = rest[1] if len(rest) > 1 else f"label {cond}"
+        row = {"clip": clip, "mask": mask, "condition": cond, "method": None, "label": label,
+               "is_oracle": cond == ORACLE, "status": status, "reason": None,
+               "timing_status": "not run", "quality_status": "not run"}
+        if mode == "timing":
+            row.update(timing_status="complete", timing_run_dir=str(run_dir))
+        else:
+            row.update(quality_status="complete", quality_run_dir=str(run_dir),
+                       nominal_kind="measured")
+        runs.append(row)
     folder = root / "exp10"
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / f"manifest_quality_{started}.json").write_text(json.dumps(
-        {"experiment": "exp10", "mode": "quality", "started": started, "runs": runs,
+    (folder / f"manifest_{mode}_{started}.json").write_text(json.dumps(
+        {"experiment": "exp10", "mode": mode, "started": started, "runs": runs,
          "errors": [], "clips_filter": []}))
 
 
@@ -171,24 +186,33 @@ def test_conditions_and_labels(exp10):
 
 def test_failed_rows_reported_and_excluded_from_medians(tmp_path, exp10, report):
     root = tmp_path / "runs"
-    ok = _fake_run(root, CLIP_A, FIXED, coverage=0.8, slip=0.1)
+    ok = _fake_run(root, CLIP_B, FIXED, coverage=0.8, slip=0.1)
     # A failed row's own numbers (here a deliberately absurd slip) must never reach a median.
-    failed = _fake_run(root, CLIP_B, FIXED, status="failed (fit)", coverage=0.0, slip=99.0)
-    _manifest(root, [(CLIP_A, FIXED, "ok", ok), (CLIP_B, FIXED, "failed (fit)", failed)])
+    failed = _fake_run(root, CLIP_C, FIXED, status="failed (fit)", coverage=0.0, slip=99.0)
+    # The tuning clip and car-roundabout's second mask source stay out of the headline medians.
+    tuning = _fake_run(root, CLIP_A, FIXED, coverage=0.1, slip=5.0)
+    car_gt = _fake_run(root, CAR, FIXED, coverage=0.6, slip=0.3)
+    car_edge = _fake_run(root, CAR, FIXED, coverage=0.2, slip=7.0)
+    _manifest(root, [(CLIP_B, FIXED, "ok", ok), (CLIP_C, FIXED, "failed (fit)", failed),
+                     (CLIP_A, FIXED, "ok", tuning), (CAR, FIXED, "ok", car_gt, "gt"),
+                     (CAR, FIXED, "ok", car_edge, "edgetam_cached")])
     doc, _ = report.exp10_report(root, tuning_path=tmp_path / "none.json",
                                  cache_root=tmp_path / "cache")
 
     status = _table(doc, "## Row status")
-    assert _row(status, clip=CLIP_B, method=FIXED)["status"] == "failed (fit)"
+    assert _row(status, clip=CLIP_C, method=FIXED)["status"] == "failed (fit)"
     assert _row(status, clip=f"{CLIP_A} (tuning clip)", method=FIXED)["status"] == "ok"
     core = _table(doc, "## Coverage, slip")
-    bad = _row(core, clip=CLIP_B, method=FIXED)
+    bad = _row(core, clip=CLIP_C, method=FIXED)
     assert bad["slip.median"] == "failed (fit)" and bad["coverage.mean"] == "0"
-    assert _row(core, clip=f"{CLIP_A} (tuning clip)", method=FIXED)["slip.median"] == "0.1"
-    medians = _row(_table(doc, "## Medians across clips"), method=FIXED)
-    assert medians["n_ok"] == "1" and medians["n_failed"] == "1"
-    assert medians["slip.median"] == "0.1"           # failed row left out
-    assert medians["coverage.mean"] == "0.4"         # failed row counted as 0 coverage
+    assert _row(core, clip=CLIP_B, method=FIXED)["slip.median"] == "0.1"
+    medians = _table(doc, "## Medians across clips")
+    head = _row(medians, scope="gt mask, all clips but the tuning clip", method=FIXED)
+    assert head["n_ok"] == "2" and head["n_failed"] == "1"
+    assert head["slip.median"] == "0.2"              # median(0.1, 0.3): failed and tuning out
+    assert head["coverage.mean"] == "0.6"            # median(0.8, 0.6, 0): failed counts 0
+    edge = _row(medians, scope="edgetam_cached mask (clips run with it)", method=FIXED)
+    assert edge["n_ok"] == "1" and edge["slip.median"] == "7"
 
 
 def test_common_set_uses_non_failed_rows(tmp_path, exp10, report):
@@ -319,3 +343,112 @@ def test_shape_files_score_startup_vertices_only(tmp_path, tiny_scene, exp10):
         {"method": NUDGE, "status": "failed (fit)", "files": []}))
     shape, stretch = exp10.write_shape_files(run_dir, clip)
     assert shape["undefined"] == stretch["undefined"] == "failed (fit)"
+
+
+def _realtime(run_dir: Path, registration_ms: float) -> Path:
+    run_dir.mkdir(parents=True)
+    repeats = [{"per_frame": [{"foreground_ms": v} for v in (10.0, 20.0, 30.0)],
+                "per_job": [{"ms": 100.0}, {"ms": 50.0}, {"ms": None}]},
+               {"per_frame": [{"foreground_ms": v} for v in (20.0, 40.0)],
+                "per_job": [{"ms": 30.0}]}]
+    (run_dir / "realtime.json").write_text(json.dumps({
+        "per_repeat": repeats, "fps": 29.0, "latency_p95_ms": 12.0, "startup_ms": 900.0,
+        "memory": {"peak_rss_mb": 2048.0, "peak_mps_driver_mb": None},
+        "method_params": {"status": "ok", "registration_ms": registration_ms}}))
+    return run_dir
+
+
+def test_runtime_table_sources(tmp_path, exp10, report):
+    """Build time from the cache stamp (meta.json), registration from the gated timing run
+    (never the ungated quality run), and the per-frame / background arithmetic."""
+    root = tmp_path / "runs"
+    quality = _fake_run(root, CLIP_B, FIXED, params={"registration_ms": 999.0,
+                                                     "fitness": 0.9, "silhouette_iou": 0.95})
+    (quality / exp10.STAMP_NAME).write_text(json.dumps({"meta": {
+        "build_ms": 1234.0, "decode_device": "cpu",
+        "peak_mem_mb": {"mps_driver_allocated": 6000.0, "process_rss": 12000.0}}}))
+    timing = _realtime(root / "exp10" / "t" / "20261204-130000-tim", registration_ms=11.0)
+    _manifest(root, [(CLIP_B, FIXED, "ok", quality)], started="20261204-120000")
+    _manifest(root, [(CLIP_B, FIXED, "ok", timing)], started="20261204-110000", mode="timing")
+    doc, _ = report.exp10_report(root, tuning_path=tmp_path / "none.json",
+                                 cache_root=tmp_path / "cache")
+    row = _row(_table(doc, "## Runtime"), clip=CLIP_B, method=FIXED)
+    assert row["registration_ms"] == "11"                     # the timing run, not 999
+    assert (row["build_ms"], row["build_peak_mps_mb"], row["build_peak_rss_mb"],
+            row["decode_device"]) == ("1234", "6000", "1.2e+04", "cpu")
+    assert row["foreground_ms_per_frame"] == "20"             # median of 10,20,30,20,40
+    # Per repeat: (100 + 50) * 100 / 3 = 5000 and 30 * 100 / 2 = 1500; median 3250.
+    assert row["background_ms_per_100"] == "3250"
+    assert (row["realtime.startup_ms"], row["realtime.peak_rss_mb"]) == ("900", "2048")
+    assert row["timing_run_id"] == timing.name
+    assert _row(_table(doc, "## Shape error"), clip=CLIP_B,
+                method=FIXED)["fit"] == "fitness 0.9, IoU 0.95"
+
+
+def test_records_use_newest_label(tmp_path, exp10, report):
+    """A newer manifest's label wins; records made with an older label are not mixed in."""
+    root = tmp_path / "runs"
+    old_quality = _fake_run(root, CLIP_B, NUDGE, slip=0.5)
+    new_timing = _realtime(root / "exp10" / "t" / "20261204-140000-new", registration_ms=7.0)
+    _manifest(root, [(CLIP_B, NUDGE, "ok", old_quality, "gt", "sigma 0.05")],
+              started="20261204-100000")
+    _manifest(root, [(CLIP_B, NUDGE, "ok", new_timing, "gt", "sigma 0.1")],
+              started="20261204-120000", mode="timing")
+    records, _ = report._exp10_records(root)
+    rec = records[(CLIP_B, "gt", NUDGE)]
+    assert rec["label"] == "sigma 0.1"
+    assert rec["quality"] is None and rec["timing"]["timing_run_dir"] == str(new_timing)
+    doc, _ = report.exp10_report(root, tuning_path=tmp_path / "none.json",
+                                 cache_root=tmp_path / "cache")
+    row = _row(_table(doc, "## Coverage, slip"), clip=CLIP_B, method=NUDGE)
+    assert row["slip.median"] == ""                          # the old-label quality run is not used
+    assert _row(_table(doc, "## Row status"), clip=CLIP_B, method=NUDGE)["label"] == "sigma 0.1"
+
+
+def test_common_set_error_is_a_note(tmp_path, exp10, report):
+    root = tmp_path / "runs"
+    a = _fake_run(root, CLIP_B, FIXED, err=_err(1, 0.1))
+    b = _fake_run(root, CLIP_B, "pnp_tri", err=_err(2, 0.1))
+    with np.load(b / NPZ_NAME) as z:                         # a grid from another clip
+        np.savez_compressed(b / NPZ_NAME, err=z["err"][:2], cls=z["cls"][:2])
+    _manifest(root, [(CLIP_B, FIXED, "ok", a), (CLIP_B, "pnp_tri", "ok", b)])
+    doc, _ = report.exp10_report(root, tuning_path=tmp_path / "none.json",
+                                 cache_root=tmp_path / "cache")
+    assert f"{CLIP_B} / gt: no common set (" in doc
+    assert "## Shape error" in doc                           # the rest of the report is there
+
+
+def _tuning_file(path: Path, exp10) -> Path:
+    path.write_text(json.dumps({
+        "selected": {"nudge_sigma_frac": 0.05, "nudge_cap_frac": 0.02},
+        "fit_check": {"passed": True}, "fit_thresholds": exp10._fit_thresholds()}))
+    return path
+
+
+def test_timing_gate_refusal_exits_nonzero(tmp_path, exp10, monkeypatch):
+    def busy():
+        raise RuntimeError("R19 timing gate: 1-minute host load is 9.00 (must be < 4)")
+
+    monkeypatch.setattr(exp10, "_assert_timing_host_idle", busy)
+    monkeypatch.setenv("WRAP3D_ALLOW_DOWNLOAD", "0")
+    monkeypatch.setenv("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+    root = tmp_path / "runs"
+    tuning = _tuning_file(tmp_path / "tuning.json", exp10)
+    code = exp10.main(["--timing", "--clips", CLIP_B, "--root", str(root),
+                       "--tuning", str(tuning), "--cache-root", str(tmp_path / "cache")])
+    assert code == 2
+    (manifest,) = (root / "exp10").glob("manifest_timing_*.json")
+    doc = json.loads(manifest.read_text())
+    assert doc["timing_gate_passed"] is False
+    assert all(r["timing_status"] == "not run" for r in doc["runs"] if r["condition"] != ORACLE)
+
+
+def test_tune_refuses_to_overwrite(tmp_path, exp10, capsys):
+    tuning = _tuning_file(tmp_path / "tuning.json", exp10)
+    before = tuning.read_text()
+    code = exp10.main(["--tune", "--root", str(tmp_path / "runs"), "--tuning", str(tuning),
+                       "--cache-root", str(tmp_path / "cache")])
+    assert code != 0 and tuning.read_text() == before
+    err = capsys.readouterr().err
+    assert "--force" in err and "0.05" in err
+    assert not (tmp_path / "runs" / "exp10").exists()

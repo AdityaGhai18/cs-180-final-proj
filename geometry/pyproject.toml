@@ -10,3 +10,9 @@ requires-python = "==3.12.*"
 
 [tool.setuptools.packages.find]
 include = ["wrap3d*"]
+
+[tool.pytest.ini_options]
+# A bare `pytest` from geometry/ runs our tests only, never the isolated environments'
+# own test suites under data/envs (e.g. the SAM 3D Objects fork).
+testpaths = ["tests"]
+norecursedirs = ["data", ".*", "__pycache__"]

@@ -1645,7 +1645,8 @@ def _exp10_row(runner, clip: str, mask: str, cond, rec: dict | None, cache_root:
            "is_img3d": cond.is_img3d, "label": (rec or {}).get("label"),
            "quality_run_dir": None, "hidden_npz": None}
     q, t = (rec or {}).get("quality"), (rec or {}).get("timing")
-    params: dict = {}
+    params: dict = {}           # quality run's method_params (fit quality)
+    timing_params: dict = {}    # the gated timing run's (registration time)
     stamp = None
     qdir = q.get("quality_run_dir") if q and q.get("quality_status") == "complete" else None
     if qdir:
@@ -1687,13 +1688,16 @@ def _exp10_row(runner, clip: str, mask: str, cond, rec: dict | None, cache_root:
         doc = _load_json(tdir / "realtime.json") or {}
         row.update(_exp10_runtime(doc))
         row["timing_run_id"] = tdir.name
-        params = params or (doc.get("method_params") or {})
+        timing_params = doc.get("method_params") or {}
         stamp = stamp or _load_json(tdir / runner.STAMP_NAME)
     if cond.is_img3d:
         if stamp is None:
             stamp = runner.cache_stamp(clip, mask, cache_root)
         row.update(_exp10_build(stamp))
-        row["registration_ms"] = params.get("registration_ms")
+        # Timing is reported from the idle-gated realtime run only (its last repeat's
+        # registration); an ungated quality run's registration time is never shown.
+        row["registration_ms"] = timing_params.get("registration_ms")
+        params = params or timing_params
         row["fit"] = (f"fitness {params.get('fitness'):.3g}, IoU {params.get('silhouette_iou'):.3g}"
                       if isinstance(params.get("fitness"), (int, float))
                       and isinstance(params.get("silhouette_iou"), (int, float)) else None)
@@ -1773,12 +1777,20 @@ def _exp10_common(groups: dict, tuning_clip: str) -> tuple[list[dict], list[dict
             notes.append(f"{clip} / {mask}: no non-failed rows, no common set")
             continue
         dirs = [Path(r["quality_run_dir"]) for r in defining]
-        summary = common_pixel_summary(dirs)
+        try:
+            summary = common_pixel_summary(dirs)
+        except ValueError as exc:       # e.g. hidden_side grids that differ: this group only
+            notes.append(f"{clip} / {mask}: no common set ({exc})")
+            continue
         scored = [(r, summary[str(d)], "defines the set") for r, d in zip(defining, dirs)]
         for r in members:
             if r["is_oracle"] and r["status"] == "ok" and r.get("hidden_npz"):
                 d = Path(r["quality_run_dir"])
-                joint = common_pixel_summary([*dirs, d])
+                try:
+                    joint = common_pixel_summary([*dirs, d])
+                except ValueError as exc:
+                    notes.append(f"{clip} / {mask}: oracle not scored on the set ({exc})")
+                    continue
                 scored.append((r, joint[str(d)], "oracle, scored on the set"))
         for r, stats, role in scored:
             (oracle_rows if r["is_oracle"] else rows).append(
@@ -1808,6 +1820,7 @@ def exp10_report(root: Path, tuning_path: Path | None = None,
             for cond in runner.CONDITIONS:
                 rec = records.get((spec.clip_id, mask, cond.name))
                 row = _exp10_row(runner, spec.clip_id, mask, cond, rec, cache_root)
+                row["primary_mask"] = mask == spec.mask_sources[0]
                 rows.append(row)
                 groups.setdefault((spec.clip_id, mask), []).append(row)
     tuning_clip = runner.TUNING_CLIP
@@ -1828,7 +1841,16 @@ def exp10_report(root: Path, tuning_path: Path | None = None,
     status_cols = ["clip", "mask", "method", "status", "reason", "nominal_kind", "label"]
     median_keys = ["coverage.mean", *EXP10_CORE_ERRORS, *EXP10_HIDDEN_COVERAGE,
                    *EXP10_HIDDEN_ERRORS]
-    medians = _exp10_medians(headline, median_keys, ["coverage.mean", *EXP10_HIDDEN_COVERAGE])
+    cov_keys = ["coverage.mean", *EXP10_HIDDEN_COVERAGE]
+    # One row per clip: each clip's first mask source (gt); the tuning clip is left out.
+    medians = [{"scope": "gt mask, all clips but the tuning clip", **m}
+               for m in _exp10_medians([r for r in headline if r["primary_mask"]
+                                        and r["clip"] != tuning_clip], median_keys, cov_keys)]
+    medians += [{"scope": f"{mask} mask (clips run with it)", **m}
+                for mask in dict.fromkeys(r["mask"] for r in headline if not r["primary_mask"])
+                for m in _exp10_medians([r for r in headline if r["mask"] == mask
+                                         and not r["primary_mask"]
+                                         and r["clip"] != tuning_clip], median_keys, cov_keys)]
     common, common_oracle, common_notes = _exp10_common(groups, tuning_clip)
     common_cols = ["clip", "mask", "method", "set", "visible0.err_median", "visible0.err_p95",
                    "visible0.n_px", "hidden0.err_median", "hidden0.err_p95", "hidden0.n_px"]
@@ -1866,9 +1888,13 @@ def exp10_report(root: Path, tuning_path: Path | None = None,
         "reprojection median (px).",
         table(headline, core_cols),
         "## Medians across clips",
-        "Error medians use `ok` rows only; coverage medians count failed rows as 0. Hidden-side "
-        "medians use clips with a true mesh only.",
-        markdown_table(medians, ["method", "n_ok", "n_failed", "n_other", *median_keys]),
+        "Each clip counts once: the headline medians use every clip's `gt` mask, and the "
+        "other mask sources (`edgetam_cached` on car-roundabout) get their own rows. The "
+        f"tuning clip (`{tuning_clip}`) is left out of every median (its rows are in the "
+        "tables). Error medians use `ok` rows only; coverage medians count failed rows as 0. "
+        "Hidden-side medians use clips with a true mesh only.",
+        markdown_table(medians, ["scope", "method", "n_ok", "n_failed", "n_other",
+                                 *median_keys]),
         "## Hidden-side placement error and coverage by class",
         "Error in tiles of the true object (`diameter / 4`) after one frame-0 similarity fit; "
         "classes by frame-0 visibility of the true surface. Coverage is shown beside error "
@@ -1896,7 +1922,8 @@ def exp10_report(root: Path, tuning_path: Path | None = None,
         "## Runtime",
         "Startup is reported apart from per-frame time: `build_ms` and the build's peak memory "
         "come from the pre-pass cache (`meta.json`; MPS driver memory and process RSS), "
-        "`registration_ms` from the method (the fit on the frame-0 Depth Pro surface). "
+        "`registration_ms` from the method's fit on the frame-0 Depth Pro surface in the "
+        "idle-gated timing run (its last repeat; blank without a timing run). "
         "Per-frame and background time and peak memory come from the three-repeat realtime "
         "runs: `foreground_ms_per_frame` is the median update time, `background_ms_per_100` "
         "the completed job time per 100 processed frames (median over repeats).",
@@ -1915,7 +1942,8 @@ def exp10_report(root: Path, tuning_path: Path | None = None,
          f"`{json.dumps((tuning or {}).get('selected'), sort_keys=True)}`. Fit check: "
          f"{fit.get('status')}, fitness {fit.get('fitness')}, IoU {fit.get('silhouette_iou')} "
          f"(thresholds {fit.get('thresholds')}); flipped start rejected: "
-         f"{(fit.get('flip') or {}).get('rejected')}. Rule: {(tuning or {}).get('selection_rule')}"
+         f"{(fit.get('flip') or {}).get('rejected')}. Rule: {(tuning or {}).get('selection_rule')} "
+         f"Worker timing: {(tuning or {}).get('worker_timing_mismatch')}"
          if tuning else f"No tuning file at `{tuning_path}` yet."),
         markdown_table(tuning_rows, ["nudge_sigma_frac", "nudge_cap_frac", "status",
                                      "hidden0_err_median", "hidden0_coverage",

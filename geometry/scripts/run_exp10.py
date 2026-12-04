@@ -35,12 +35,13 @@ Stages:
   ``FIT_MIN_FITNESS`` / ``FIT_MIN_IOU``, plus a 180-degree flipped start that the gates must
   reject), then the 3x3 nudge grid. The grid point with the lowest ``hidden0`` error median
   wins; within the histogram's 0.5% precision, the lower ``logarea_abs_p95`` wins. The tuning
-  file is written only when the fit passes and a grid point is selected. It decides the nudge
+  file is written only when the fit passes and a grid point is selected, and an existing one is
+  never overwritten without ``--force``. It decides the nudge
   constants only; a failing fit check is reported for a ruling (Task X7), never changed here.
   Tuning runs go to ``runs/exp10_tune/`` and use the DeferredWorker's default delay (no timing
-  exists yet).
+  exists yet), unlike quality's measured nominals: the tuning file states this mismatch.
 - ``--timing``: ``run_realtime`` (thread worker, 3 repeats) for every non-oracle condition,
-  gated once on an idle host (Exp 5's R19 gate, which also refuses while a ``prepass`` runs) and
+  gated once on an idle host (exit 2 if the gate refuses) (Exp 5's R19 gate, which also refuses while a ``prepass`` runs) and
   kept awake with ``caffeinate`` for the batch.
 - ``--quality``: ``run_offline`` (DeferredWorker) with the job nominals measured by the timing
   runs. A job-running condition without a timing run is ``skipped`` (run ``--timing`` first).
@@ -107,13 +108,20 @@ SELECTION_RULE = (
     "goes to the lower logarea_abs_p95 (stretch of the final mesh's startup vertices), then "
     "the smaller sigma, then the smaller cap. Rows that failed or have no finite hidden0 "
     "median are not candidates.")
+TUNING_WORKER_TIMING = (
+    "mismatch: every grid point is tuned with the DeferredWorker's default delay (no timing "
+    "exists before tuning), while quality runs use the nominals measured by the timing runs. "
+    "The nudge job's cost depends on sigma (X5 measured about 66, 227 and 794 ms per job at "
+    "sigma 0.02, 0.05 and 0.10), so under measured arrival times a different (sigma, cap) "
+    "could win. Flagged for the Task X7 ruling; not corrected here.")
 FLIP_NOTE = ("the accepted fit rotated 180 degrees about the camera y axis through the model "
              "origin, given to register_prediction as the model pose; the gates must reject it "
              "(pose_fit.failed_gates non-empty)")
 
 
 class TuningMissing(RuntimeError):
-    """``--timing``/``--quality``/``--all`` without a usable tuning file."""
+    """No usable tuning file for ``--timing``/``--quality``/``--all``, or ``--tune`` would
+    overwrite a frozen one without ``--force``."""
 
 
 # --- conditions -------------------------------------------------------------------------
@@ -739,6 +747,10 @@ def _tune_candidate(run_dir: Path, sigma: float, cap: float) -> dict:
 def run_tuning(args) -> int:
     root, cache_root = Path(args.root), Path(args.cache_root)
     tuning_path = Path(args.tuning)
+    if tuning_path.exists() and not args.force:
+        previous = (_read_json(tuning_path) or {}).get("selected")
+        raise TuningMissing(f"{tuning_path} exists (selected {previous}): the nudge settings are "
+                            "frozen; pass --force to tune again and overwrite it")
     spec = next(s for s in EVAL_MATRIX[EXPERIMENT] if s.clip_id == TUNING_CLIP)
     started = time.strftime("%Y%m%d-%H%M%S")
     out = root / EXPERIMENT
@@ -747,7 +759,8 @@ def run_tuning(args) -> int:
     manifest = {"experiment": EXPERIMENT, "mode": "tune", "protocol": PROTOCOL,
                 "started": started, "tuning_clip": TUNING_CLIP, "mask": TUNING_MASK,
                 "grid": {"nudge_sigma_frac": NUDGE_SIGMA_GRID, "nudge_cap_frac": NUDGE_CAP_GRID},
-                "selection_rule": SELECTION_RULE, "cache_root": str(cache_root), **git_info(),
+                "selection_rule": SELECTION_RULE, "worker_timing_mismatch": TUNING_WORKER_TIMING,
+                "cache_root": str(cache_root), **git_info(),
                 "fit_check": None, "candidates": [], "errors": [], "selected": None}
     write_json(manifest_path, manifest)
     clip, _ = load_spec(spec)
@@ -814,7 +827,7 @@ def run_tuning(args) -> int:
         "grid": manifest["grid"], "candidates": manifest["candidates"],
         "fit_check": check, "fit_thresholds": check["thresholds"],
         "tuning_clip": TUNING_CLIP, "mask": TUNING_MASK, "tune_manifest": str(manifest_path),
-        "nominal_note": "tuning runs use the DeferredWorker default delay (no timing yet)",
+        "worker_timing_mismatch": TUNING_WORKER_TIMING,
     })
     print(f"Selected nudge {manifest['selected']}; tuning file {tuning_path}; manifest "
           f"{manifest_path}", flush=True)
@@ -839,8 +852,9 @@ def run(args) -> int:
     manifest["tuning_file"] = str(args.tuning)
     if args.mode in ("timing", "all"):
         _run_timing(args, specs, manifest, manifest_path, nudge)
-        if args.mode == "all" and manifest.get("timing_gate_passed") is False:
-            print("Quality not started: the R19 timing gate did not pass.", flush=True)
+        if manifest.get("timing_gate_passed") is False:
+            if args.mode == "all":
+                print("Quality not started: the R19 timing gate did not pass.", flush=True)
             _save_manifest(manifest_path, manifest)
             return 2
     if args.mode in ("quality", "all"):
@@ -869,6 +883,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="image-to-3D cache root (holds sam3d/<clip>/<mask>/)")
     parser.add_argument("--tuning", type=Path, default=TUNING_CACHE,
                         help="tuning file written by --tune and read by the other stages")
+    parser.add_argument("--force", action="store_true",
+                        help="--tune: overwrite an existing tuning file")
     parser.add_argument("--no-skip-done", dest="skip_done", action="store_false",
                         help="rerun complete conditions rather than reuse them")
     parser.set_defaults(skip_done=True)
