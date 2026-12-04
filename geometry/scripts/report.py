@@ -1536,6 +1536,8 @@ EXP10_SHAPE = ["startup.visible0.median", "startup.hidden0.median", "startup.pre
 EXP10_STRETCH = ["stretch.logarea_abs_median", "stretch.logarea_abs_p95", "stretch.aniso_p95",
                  "stretch.n_flipped", "stretch.n_collapsed", "stretch.n_degenerate",
                  "stretch.n_faces"]
+EXP10_EXPLORE_EXTRA = ["fit.fitness", "fit.silhouette_iou", "fit.init_used", "fit.gates",
+                       "n_nudges", "n_nudges_skipped"]
 EXP10_RUNTIME = ["build_ms", "build_peak_mps_mb", "build_peak_rss_mb", "decode_device",
                  "registration_ms", "realtime.startup_ms", "foreground_ms_per_frame",
                  "background_ms_per_100", "realtime.fps", "realtime.latency_p95_ms",
@@ -1556,13 +1558,20 @@ def _exp10_runner():
     return runner
 
 
-def _exp10_records(root: Path) -> tuple[dict, list[tuple[Path, dict]]]:
+EXP10_EXPLORE_MODE = "explore_ungated"
+
+
+def _exp10_records(root: Path, explore: bool = False) -> tuple[dict, list[tuple[Path, dict]]]:
     """Per (clip, mask, condition): the label of its newest manifest row, and the newest
-    quality and timing records made with that label. Manifests of ``--tune`` are skipped."""
+    quality and timing records made with that label. Manifests of ``--tune`` are skipped, and
+    so are the exploratory ``--explore-ungated`` ones (R20), which never reach a headline
+    table; ``explore=True`` reads only those."""
     manifests = []
     for path in (Path(root) / "exp10").glob("manifest_*.json"):
         doc = _load_json(path)
-        if doc and isinstance(doc.get("runs"), list) and doc.get("mode") != "tune":
+        if not (doc and isinstance(doc.get("runs"), list)) or doc.get("mode") == "tune":
+            continue
+        if (doc.get("mode") == EXP10_EXPLORE_MODE) == explore:
             manifests.append((path, doc))
     manifests.sort(key=lambda item: (item[1].get("started") or "", item[0].name), reverse=True)
     records: dict[tuple, dict] = {}
@@ -1704,6 +1713,63 @@ def _exp10_row(runner, clip: str, mask: str, cond, rec: dict | None, cache_root:
     return row
 
 
+def _exp10_events(run_dir: Path) -> dict:
+    """Counts of ``mesh_nudged:`` and ``nudge_skipped:`` events over a run's frames."""
+    path = Path(run_dir) / "per_frame.jsonl"
+    counts = {"n_nudges": 0, "n_nudges_skipped": 0}
+    if not path.is_file():
+        return {k: None for k in counts}
+    for line in path.read_text().splitlines():
+        try:
+            events = json.loads(line).get("events") or []
+        except json.JSONDecodeError:
+            continue
+        counts["n_nudges"] += sum(str(e).startswith("mesh_nudged:") for e in events)
+        counts["n_nudges_skipped"] += sum(str(e).startswith("nudge_skipped:") for e in events)
+    return counts
+
+
+def _exp10_explore(runner, root: Path, groups: dict, cache_root: Path
+                   ) -> tuple[list[dict], list[tuple[Path, dict]]]:
+    """Rows of the exploratory section (R20): per (clip, mask) explored, the ungated img3d rows
+    then the headline ``pnp_tri``, ``memory_keyframes_triggered`` and oracle rows of the same
+    clip and mask (the same row dicts as the headline tables, shown again here only)."""
+    from wrap3d.runner.matrix import EVAL_MATRIX
+
+    records, manifests = _exp10_records(root, explore=True)
+    beside = ("pnp_tri", "memory_keyframes_triggered", runner.ORACLE)
+    out = []
+    for spec in EVAL_MATRIX[runner.EXPERIMENT]:
+        for mask in spec.mask_sources:
+            mine = []
+            for cond in getattr(runner, "EXPLORE_CONDITIONS", ()):
+                rec = records.get((spec.clip_id, mask, cond.name))
+                if rec is None:
+                    continue
+                row = _exp10_row(runner, spec.clip_id, mask, cond, rec, cache_root)
+                row["exploratory"] = True
+                q = rec.get("quality") or {}
+                row["nominal_kind"] = q.get("nominal_kind")
+                qdir = row.get("quality_run_dir")
+                params = ((_load_json(Path(qdir) / "run.json") or {}).get("method_params")
+                          or {}) if qdir else {}
+                row.update({"fit.fitness": params.get("fitness"),
+                            "fit.silhouette_iou": params.get("silhouette_iou"),
+                            "fit.init_used": params.get("init_used"),
+                            "fit.gates": (f"{params.get('fit_min_fitness')}/"
+                                          f"{params.get('fit_min_iou')}" if params else None),
+                            "overlay": q.get("overlay")})
+                if qdir:
+                    row.update(_exp10_events(Path(qdir)))
+                mine.append(row)
+            if not mine:
+                continue
+            others = [dict(r) for r in groups.get((spec.clip_id, mask), [])
+                      if r["method"] in beside]
+            out += mine + others
+    return out, manifests
+
+
 def _exp10_display(row: dict, tuning_clip: str, columns: list[str]) -> dict:
     """A table row: failed rows show their label in every error cell and 0 coverage;
     undefined hidden-side and shape cells say why."""
@@ -1713,7 +1779,8 @@ def _exp10_display(row: dict, tuning_clip: str, columns: list[str]) -> dict:
     status = row["status"]
     for key in columns:
         if key in ("clip", "mask", "method", "status", "reason", "label", "run_id",
-                   "timing_run_id", "nominal_kind", "fit", *EXP10_RUNTIME):
+                   "timing_run_id", "nominal_kind", "fit", *EXP10_RUNTIME,
+                   *EXP10_EXPLORE_EXTRA):
             continue
         hidden_key = key in (*EXP10_HIDDEN_ERRORS, *EXP10_HIDDEN_COVERAGE)
         if hidden_key and row.get("hidden_defined") is False:
@@ -1852,6 +1919,24 @@ def exp10_report(root: Path, tuning_path: Path | None = None,
                                          and not r["primary_mask"]
                                          and r["clip"] != tuning_clip], median_keys, cov_keys)]
     common, common_oracle, common_notes = _exp10_common(groups, tuning_clip)
+    # Exploratory (R20): read after every headline number above is fixed; never feeds them.
+    explore, explore_manifests = _exp10_explore(runner, root, groups, cache_root)
+    explore_cols = ["clip", "mask", "method", "status", *EXP10_EXPLORE_EXTRA[:4],
+                    "coverage.mean", "lost_frac", *EXP10_CORE_ERRORS, "n_nudges",
+                    "n_nudges_skipped", "run_id"]
+    explore_hidden_cols = ["clip", "mask", "method", "status", *EXP10_HIDDEN_COVERAGE,
+                           *EXP10_HIDDEN_ERRORS]
+    explore_status_cols = ["clip", "mask", "method", "status", "nominal_kind", "overlay",
+                           "label"]
+    explore_summaries = [{"manifest": p.name, "mode": d.get("mode"),
+                          "targets_source": d.get("targets_source"),
+                          "n_complete_quality": d.get("n_complete_quality"),
+                          "n_errors": d.get("n_errors"), "git_commit": d.get("git_commit")}
+                         for p, d in explore_manifests]
+    explore_errors = [{"manifest": p.name, **{k: e.get(k) for k in ("phase", "clip", "mask",
+                                                                      "condition", "error")}}
+                      for p, d in explore_manifests for e in d.get("errors") or []]
+    explore_img3d = [r for r in explore if r.get("exploratory")]
     common_cols = ["clip", "mask", "method", "set", "visible0.err_median", "visible0.err_p95",
                    "visible0.n_px", "hidden0.err_median", "hidden0.err_p95", "hidden0.n_px"]
     tuning = _load_json(tuning_path)
@@ -1937,6 +2022,30 @@ def exp10_report(root: Path, tuning_path: Path | None = None,
         "The oracle on each clip's common-pixel set (defined by the headline rows above):",
         markdown_table(common_oracle, common_cols) if common_oracle
         else "No oracle common-pixel rows.",
+        "## Exploratory: registration gates off (not headline)",
+        "Ruling R20. `img3d_sam3d_fixed_ungated` and `img3d_sam3d_nudge_ungated` are the img3d "
+        "methods with both registration gates (`FIT_MIN_FITNESS`, `FIT_MIN_IOU`) at 0.0, run "
+        "offline on the clips whose headline img3d rows were `failed (fit)`: how img3d would "
+        "have tracked there had the fit been accepted. They are not headline rows: they are in "
+        "none of the tables above, the medians or the common-pixel sets, and the headline "
+        "result stands. Beside them, the headline `pnp_tri`, `memory_keyframes_triggered` and "
+        "oracle rows of the same clip and mask (repeated from above). `fit.*` is the "
+        "registration the ungated run accepted; with the gates at 0 the model-pose attempt "
+        "always passes, so `init_used` is `model_pose` wherever the cache has a pose (the "
+        "headline search went on to the multistart). `nominal_kind` says which job timings "
+        "the run used.",
+        (markdown_table(explore_summaries, ["manifest", "mode", "targets_source",
+                                            "n_complete_quality", "n_errors", "git_commit"])
+         if explore_summaries else "No exploratory run yet (`run_exp10.py --explore-ungated`)."),
+        table(explore, explore_cols) if explore else "",
+        table(explore, explore_hidden_cols) if explore else "",
+        table(explore_img3d, ["clip", "mask", "method", "status", "fit", *EXP10_SHAPE])
+        if explore_img3d else "",
+        table(explore_img3d, ["clip", "mask", "method", "status", *EXP10_STRETCH])
+        if explore_img3d else "",
+        table(explore_img3d, explore_status_cols) if explore_img3d else "",
+        markdown_table(explore_errors, ["manifest", "phase", "clip", "mask", "condition",
+                                        "error"]) if explore_errors else "",
         "## Tuning",
         (f"Tuning clip `{tuning_clip}`, file `{tuning_path}`: selected "
          f"`{json.dumps((tuning or {}).get('selected'), sort_keys=True)}`. Fit check: "

@@ -6,6 +6,7 @@ Usage from ``geometry/``::
     python scripts/run_exp10.py --all        # timing, then quality (needs the tuning file)
     python scripts/run_exp10.py --timing
     python scripts/run_exp10.py --quality
+    python scripts/run_exp10.py --explore-ungated   # exploratory, never a headline row (R20)
     python scripts/report.py --exp exp10
 
 The SAM 3D Objects pre-pass (``scripts/img3d/prepass_sam3d.py``) must have run: it writes one
@@ -47,6 +48,19 @@ Stages:
   runs. A job-running condition without a timing run is ``skipped`` (run ``--timing`` first).
 - ``--all``: timing, then quality. Like ``--timing`` and ``--quality`` it needs the tuning file;
   ``--tune`` is run on its own first, because its fit check is reviewed before anything is frozen.
+
+- ``--explore-ungated`` (ruling R20; exploratory, never in the headline tables): offline quality
+  runs of ``img3d_sam3d_fixed_ungated`` and ``img3d_sam3d_nudge_ungated``, ``Img3DMethod`` with
+  both registration gates at 0.0, on the (clip, mask) pairs whose img3d rows were
+  ``failed (fit)`` in the newest ``--all`` manifest (every non-synthetic clip and mask if there
+  is none). Nudge settings from the tuning file. Job nominals as ``--quality`` reads them, from
+  the headline img3d timing run; when it completed no job (its fit failed), the same clip and
+  mask's ``memory_keyframes_triggered`` nominals, and the choice is recorded
+  (``nominal_kind``). Same ``hidden_side``, ``export_meshes``, ``shape.json`` and
+  ``stretch.json`` as ``--quality``, plus ``overlay_frame0.png`` (the posed startup mesh over
+  ``frame0.png`` with the mask outline; also copied to ``runs/exp10/overlays/``). Its manifest is
+  ``manifest_explore_<time>.json`` with mode ``explore_ungated``; its labels and method names end
+  ``_ungated``.
 
 Each invocation writes ``runs/exp10/manifest_<mode>_<time>.json`` with one row per (clip, mask,
 condition) and its status: ``ok``, ``failed (build)``, ``failed (fit)``, ``skipped`` (with a
@@ -116,6 +130,15 @@ TUNING_WORKER_TIMING = (
     "The nudge job's cost depends on sigma (X5 measured about 66, 227 and 794 ms per job at "
     "sigma 0.02, 0.05 and 0.10), so under measured arrival times a different (sigma, cap) "
     "could win. Flagged for the Task X7 ruling; not corrected here.")
+EXPLORE_MODE = "explore_ungated"
+UNGATED_GATES = {"fit_min_fitness": 0.0, "fit_min_iou": 0.0}
+EXPLORE_LABEL_TAIL = "registration gates off (fitness 0, IoU 0) / explore_ungated"
+EXPLORE_NOTE = ("Exploratory (ruling R20): Img3DMethod with both registration gates at 0.0 on the "
+                "clips whose headline img3d rows were failed (fit). Never a headline row; the "
+                "headline result stands. With gates at 0 the model-pose attempt always passes, so "
+                "the multistart search never runs when the cache has a pose.")
+EXPORT_ROOT = Path(__file__).resolve().parents[1] / "data" / "exports" / "img3d"
+OVERLAY_NAME = "overlay_frame0.png"
 FLIP_NOTE = ("the accepted fit rotated 180 degrees about the camera y axis through the model "
              "origin, given to register_prediction as the model pose; the gates must reject it "
              "(pose_fit.failed_gates non-empty)")
@@ -133,6 +156,12 @@ class Condition:
     name: str                        # the row's name in the manifest and the report
     kind: str                        # "img3d", "pnp_tri", "memory" or "oracle"
     correction: str | None = None    # img3d only
+    ungated: bool = False            # img3d only: registration gates at 0 (R20, exploratory)
+
+    @property
+    def headline_name(self) -> str:
+        """The gated condition this one explores (itself when not ungated)."""
+        return self.name.removesuffix("_ungated") if self.ungated else self.name
 
     @property
     def is_oracle(self) -> bool:
@@ -162,11 +191,15 @@ class Condition:
             nudge = nudge or {}
             text += (f" / sigma {nudge.get('nudge_sigma_frac'):g} "
                      f"cap {nudge.get('nudge_cap_frac'):g}")
+        if self.ungated:
+            text += f" / {EXPLORE_LABEL_TAIL}"
         return text
 
     def method(self, mask: str, cache_root: Path, nudge: dict | None = None):
         if self.is_img3d:
             kwargs = dict(nudge or {}) if self.correction == "nudge" else {}
+            if self.ungated:
+                kwargs.update(UNGATED_GATES)
             return Img3DMethod(MODEL, self.correction, mask, cache_root=cache_root, **kwargs)
         if self.kind == "memory":
             return MemoryMethod("keyframes", schedule="triggered",
@@ -184,6 +217,12 @@ CONDITIONS = (
     Condition(ORACLE, "oracle"),
 )
 CONDITION_BY_NAME = {c.name: c for c in CONDITIONS}
+# Exploratory only (R20): never in CONDITIONS, so never in a headline manifest row.
+EXPLORE_CONDITIONS = (
+    Condition(f"img3d_{MODEL}_fixed_ungated", "img3d", "fixed", ungated=True),
+    Condition(f"img3d_{MODEL}_nudge_ungated", "img3d", "nudge", ungated=True),
+)
+EXPLORE_CONDITION_BY_NAME = {c.name: c for c in EXPLORE_CONDITIONS}
 
 
 def intrinsics_mode(spec: ClipSpec) -> str:
@@ -676,6 +715,261 @@ def _run_quality(args, specs, manifest, manifest_path, nudge) -> None:
                 _save_manifest(manifest_path, manifest)
 
 
+# --- exploratory: registration gates off (ruling R20) -------------------------------------------
+
+def explore_targets(root: Path, clips: list[str] | None = None
+                    ) -> tuple[list[tuple[str, str]], str]:
+    """``(clip, mask)`` pairs to explore and where they came from: the pairs with an img3d row
+    ``failed (fit)`` in the newest ``--all`` manifest; with no such manifest, every non-synthetic
+    Exp 10 clip and mask source. ``clips`` filters clip ids by substring, as ``--clips`` does."""
+    found = []
+    for path in (Path(root) / EXPERIMENT).glob("manifest_all_*.json"):
+        doc = _read_json(path)
+        if doc and doc.get("mode") == "all" and isinstance(doc.get("runs"), list):
+            found.append((doc.get("started") or "", path.name, path, doc))
+    if found:
+        _, _, path, doc = max(found, key=lambda item: item[:2])
+        pairs = list(dict.fromkeys(
+            (r["clip"], r["mask"]) for r in doc["runs"]
+            if r.get("condition") in CONDITION_BY_NAME and CONDITION_BY_NAME[r["condition"]].is_img3d
+            and r.get("status") == "failed (fit)"))
+        source = f"img3d rows failed (fit) in {path.name}"
+    else:
+        pairs = [(s.clip_id, m) for s in EVAL_MATRIX[EXPERIMENT]
+                 if not s.skip_reason and s.loader != "synthetic" for m in s.mask_sources]
+        source = "no --all manifest: every non-synthetic Exp 10 clip and mask source"
+    if clips:
+        pairs = [(c, m) for c, m in pairs if any(part in c for part in clips)]
+    return pairs, source
+
+
+def explore_nominal(root: Path, clip_id: str, mask: str, spec: ClipSpec, cond: Condition,
+                    nudge: dict | None, cache_root: Path, stamp: dict | None
+                    ) -> tuple[dict, str, str | None]:
+    """``(nominal_ms, nominal_kind, source_run_dir)`` for an ungated row.
+
+    As ``--quality`` reads them: the headline (gated) img3d condition's three-repeat timing run
+    of this clip and mask. Its fit failed, so it completed no job and has no nominal; then the
+    same clip and mask's ``memory_keyframes_triggered`` timing run (the same Exp 5 depth job
+    without the nudge), recorded as a fallback. Neither: ``{}`` (the DeferredWorker default)."""
+    intrinsics = intrinsics_mode(spec)
+    headline = CONDITION_BY_NAME[cond.headline_name]
+    row = {"clip": clip_id, "method": headline.method(mask, cache_root, nudge).name,
+           "label": headline.label(mask, spec, intrinsics, nudge)}
+    got = _quality_nominal(root, row, headline, stamp)
+    if got is not None and got[0]:
+        return got[0], f"measured: headline {headline.name} timing run", \
+            row.get("nominal_source_run_dir")
+    why = (f"no headline {headline.name} timing run" if got is None
+           else f"the headline {headline.name} timing run completed no job (failed fit)")
+    memory = CONDITION_BY_NAME["memory_keyframes_triggered"]
+    mrow = {"clip": clip_id, "method": memory.method(mask, cache_root).name,
+            "label": memory.label(mask, spec, intrinsics, nudge)}
+    got_m = _quality_nominal(root, mrow, memory, None)
+    if got_m is not None and got_m[0]:
+        return got_m[0], (f"fallback: memory_keyframes_triggered nominals of the same clip and "
+                          f"mask ({why})"), mrow.get("nominal_source_run_dir")
+    return {}, (f"unavailable: {why}, and memory_keyframes_triggered has no measured nominal "
+                "either (DeferredWorker default delay)"), mrow.get("nominal_source_run_dir")
+
+
+def _contour(mask: np.ndarray) -> np.ndarray:
+    """One-pixel inner outline of a boolean mask."""
+    m = np.asarray(mask, bool)
+    inner = m.copy()
+    inner[1:, :] &= m[:-1, :]
+    inner[:-1, :] &= m[1:, :]
+    inner[:, 1:] &= m[:, :-1]
+    inner[:, :-1] &= m[:, 1:]
+    return m & ~inner
+
+
+def write_frame0_overlay(run_dir: Path, export_dir: Path, out_path: Path | None = None,
+                         title: str = "") -> Path | None:
+    """The posed startup mesh over ``frame0.png``, for a visual check of the placement.
+
+    Reads ``mesh_startup.npz`` (vertices in C0) and ``run.json`` (K) from ``run_dir`` and
+    ``frame0.png`` / ``mask0.png`` from ``export_dir``. Three panels, cropped around the mask
+    and the mesh: (1) the frame with the mesh silhouette tinted red, its outline red and the
+    mask outline green; (2) the mesh alone, shaded by its camera-frame normal; (3) that shading
+    blended over the frame. None (nothing written) when the run has no startup mesh."""
+    import cv2
+
+    from wrap3d.camera import Intrinsics
+    from wrap3d.render import Open3DRaycastRenderer
+
+    run_dir, export_dir = Path(run_dir), Path(export_dir)
+    if not (run_dir / "mesh_startup.npz").is_file():
+        return None
+    run = _read_json(run_dir / "run.json") or {}
+    k = run.get("K") or {}
+    frame = cv2.imread(str(export_dir / "frame0.png"), cv2.IMREAD_COLOR)
+    mask = cv2.imread(str(export_dir / "mask0.png"), cv2.IMREAD_GRAYSCALE)
+    if frame is None or mask is None:
+        raise FileNotFoundError(f"{export_dir}: frame0.png or mask0.png unreadable")
+    H, W = frame.shape[:2]
+    if (k.get("width"), k.get("height")) != (W, H):
+        raise ValueError(f"{run_dir}: run K is {k.get('width')}x{k.get('height')}, "
+                         f"frame0.png is {W}x{H}")
+    K = Intrinsics(fx=float(k["fx"]), fy=float(k["fy"]), cx=float(k["cx"]), cy=float(k["cy"]),
+                   width=W, height=H)
+    mesh = _load_mesh(run_dir / "mesh_startup.npz")
+    r = Open3DRaycastRenderer().render(mesh, np.eye(4), K)
+    hit, mask = np.asarray(r.hit, bool), mask > 127
+    n = np.nan_to_num(np.asarray(r.normal_cam, float))
+    shade = np.zeros_like(frame)
+    # Normal map (BGR): x -> red, y -> green, toward the camera -> blue; lit by |n_z|.
+    lit = np.clip(np.abs(n[..., 2]), 0.2, 1.0)[..., None]
+    colors = np.stack([0.5 - 0.5 * n[..., 2], 0.5 - 0.5 * n[..., 1], 0.5 + 0.5 * n[..., 0]], -1)
+    shade[hit] = np.clip(255.0 * colors[hit] * lit[hit], 0, 255).astype(np.uint8)
+    p1 = frame.copy()
+    p1[hit] = (0.6 * p1[hit] + 0.4 * np.array([0, 0, 255])).astype(np.uint8)
+    p1[_contour(hit)] = (0, 0, 255)
+    p1[_contour(mask)] = (0, 255, 0)
+    p2 = shade.copy()
+    p2[_contour(mask)] = (0, 255, 0)
+    p3 = frame.copy()
+    p3[hit] = (0.35 * p3[hit] + 0.65 * shade[hit]).astype(np.uint8)
+    p3[_contour(mask)] = (0, 255, 0)
+    ys, xs = np.nonzero(hit | mask)
+    pad = int(0.15 * max(np.ptp(ys) + 1, np.ptp(xs) + 1)) + 4
+    y0, y1 = max(ys.min() - pad, 0), min(ys.max() + pad + 1, H)
+    x0, x1 = max(xs.min() - pad, 0), min(xs.max() + pad + 1, W)
+    scale = max(1.0, 360.0 / (y1 - y0))
+    panels = [cv2.resize(p[y0:y1, x0:x1], None, fx=scale, fy=scale,
+                         interpolation=cv2.INTER_NEAREST) for p in (p1, p2, p3)]
+    gap = np.full((panels[0].shape[0], 6, 3), 255, np.uint8)
+    body = np.hstack([panels[0], gap, panels[1], gap, panels[2]])
+    params = run.get("method_params") or {}
+    lines = [title or f"{run.get('clip_id')} / {run.get('mask_source')} / {run.get('method')}",
+             f"fitness {params.get('fitness', float('nan')):.3f}  IoU "
+             f"{params.get('silhouette_iou', float('nan')):.3f}  init {params.get('init_used')}  "
+             f"(gates {params.get('fit_min_fitness')}/{params.get('fit_min_iou')})",
+             "red: mesh silhouette, green: mask outline | mesh shaded by normal | blended"]
+    header = np.full((22 * len(lines) + 6, body.shape[1], 3), 255, np.uint8)
+    for i, text in enumerate(lines):
+        cv2.putText(header, text, (6, 20 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1,
+                    cv2.LINE_AA)
+    out_path = Path(out_path) if out_path is not None else run_dir / OVERLAY_NAME
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if not cv2.imwrite(str(out_path), np.vstack([header, body])):
+        raise OSError(f"cannot write {out_path}")
+    return out_path
+
+
+def _new_explore_manifest(root: Path, specs: list[ClipSpec], targets: list[tuple[str, str]],
+                          source: str, nudge: dict | None, cache_root: Path,
+                          clips_filter: list[str]) -> tuple[Path, dict]:
+    started = time.strftime("%Y%m%d-%H%M%S")
+    out = Path(root) / EXPERIMENT
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / f"manifest_explore_{started}.json"
+    wanted = set(targets)
+    rows = []
+    for spec in specs:
+        for mask in spec.mask_sources:
+            if (spec.clip_id, mask) not in wanted:
+                continue
+            for cond in EXPLORE_CONDITIONS:
+                rows.append({
+                    "clip": spec.clip_id, "mask": mask, "condition": cond.name,
+                    "headline_condition": cond.headline_name, "method": None,
+                    "label": cond.label(mask, spec, intrinsics_mode(spec), nudge),
+                    "is_oracle": False, "exploratory": True,
+                    "tuning_clip": spec.clip_id == TUNING_CLIP, "status": "not run",
+                    "reason": None, "timing_status": "not timed (exploratory)",
+                    "quality_status": "not run"})
+    manifest = {
+        "experiment": EXPERIMENT, "protocol": PROTOCOL, "mode": EXPLORE_MODE, "started": started,
+        "note": EXPLORE_NOTE, "model": MODEL, "clips_filter": list(clips_filter),
+        "cache_root": str(cache_root), "nudge": nudge, "fit_thresholds": _fit_thresholds(),
+        "explore_fit_gates": dict(UNGATED_GATES), "targets_source": source,
+        "targets": [list(t) for t in targets],
+        "trigger_parameters": dict(FROZEN_TRIGGER_PARAMETERS), **git_info(),
+        "conditions": [c.name for c in EXPLORE_CONDITIONS], "runs": rows, "errors": [],
+        "skipped": [], "overlays": [],
+    }
+    _save_manifest(path, manifest)
+    return path, manifest
+
+
+def _run_explore(args, nudge: dict) -> int:
+    root, cache_root = Path(args.root), Path(args.cache_root)
+    targets, source = explore_targets(root, args.clips)
+    specs = [s for s in EVAL_MATRIX[EXPERIMENT] if any(s.clip_id == c for c, _ in targets)]
+    manifest_path, manifest = _new_explore_manifest(root, specs, targets, source, nudge,
+                                                    cache_root, args.clips)
+    manifest["tuning_file"] = str(args.tuning)
+    print(f"EXPLORE (registration gates off; not headline): {len(targets)} clip/mask pairs "
+          f"from {source}", flush=True)
+    overlay_dir = root / EXPERIMENT / "overlays"
+    for clip, spec, masks in _iter_loaded(specs, manifest):
+        intrinsics = intrinsics_mode(spec)
+        for mask in masks:
+            for row in _rows_for(manifest, clip.id, mask):
+                cond = EXPLORE_CONDITION_BY_NAME[row["condition"]]
+                try:
+                    method = cond.method(mask, cache_root, nudge)
+                    row["method"] = method.name
+                    stamp = cache_stamp(clip.id, mask, cache_root)
+                    nominal_ms, nominal_kind, nominal_from = explore_nominal(
+                        root, clip.id, mask, spec, cond, nudge, cache_root, stamp)
+                    path = (_latest_quality(root, EXPERIMENT, clip.id, method.name,
+                                            row["label"], nominal_ms, stamp)
+                            if args.skip_done else None)
+                    reused = path is not None
+                    if path is None:
+                        cfg = _config(spec, mask, row["label"], intrinsics,
+                                      nominal_ms=nominal_ms)
+                        path = run_offline(clip, method, cfg, out_root=root)
+                        method.export_meshes(path)
+                        write_json(path / STAMP_NAME, stamp)
+                        write_json(path / "explore.json", {
+                            "note": EXPLORE_NOTE, "fit_gates": dict(UNGATED_GATES),
+                            "headline_condition": cond.headline_name,
+                            "nominal_ms": nominal_ms, "nominal_kind": nominal_kind,
+                            "nominal_source_run_dir": nominal_from})
+                    if not ((path / SHAPE_NAME).is_file() and (path / STRETCH_NAME).is_file()):
+                        write_shape_files(path, clip)
+                    overlay = None
+                    export = EXPORT_ROOT / clip.id.replace("/", "__") / mask
+                    if export.is_dir():
+                        overlay = path / OVERLAY_NAME
+                        if not overlay.is_file():
+                            overlay = write_frame0_overlay(path, export)
+                        if overlay is not None:
+                            copy = overlay_dir / (f"{clip.id.replace('/', '__')}__{mask}__"
+                                                  f"{method.name}.png")
+                            copy.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copyfile(overlay, copy)
+                            manifest["overlays"].append(str(copy))
+                    run_doc = _read_json(path / "run.json") or {}
+                    params = run_doc.get("method_params") or {}
+                    status = run_status(run_doc, cond)
+                    row.update(quality_status="complete", quality_run_dir=str(path),
+                               quality_reused=reused, nominal_ms=nominal_ms,
+                               nominal_kind=nominal_kind, nominal_source_run_dir=nominal_from,
+                               status=status,
+                               reason=status if status in FAILED_STATUSES else None,
+                               overlay=None if overlay is None else str(overlay),
+                               fit={k: params.get(k) for k in (
+                                   "fitness", "silhouette_iou", "init_used", "passed",
+                                   "fit_min_fitness", "fit_min_iou", "pose_fit")})
+                    print(f"EXPLORE {clip.id} {mask} {cond.name} [{status}; fitness "
+                          f"{params.get('fitness')}, IoU {params.get('silhouette_iou')}, "
+                          f"{params.get('init_used')}; {nominal_kind}]"
+                          f"{' (reused)' if reused else ''} -> {path}", flush=True)
+                except Exception as exc:  # noqa: BLE001 - per-row error, sweep goes on
+                    _record_error(manifest, "quality", row, exc)
+                _save_manifest(manifest_path, manifest)
+    manifest["finished"] = time.strftime("%Y%m%d-%H%M%S")
+    _save_manifest(manifest_path, manifest)
+    print(f"Done (exploratory): {manifest['n_complete_quality']} quality, statuses "
+          f"{manifest['n_status']}, {manifest['n_errors']} errors; manifest {manifest_path}",
+          flush=True)
+    return int(bool(manifest["errors"]))
+
+
 # --- tuning ----------------------------------------------------------------------------------
 
 def _flip(T: np.ndarray) -> np.ndarray:
@@ -847,6 +1141,8 @@ def run(args) -> int:
     os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
     if args.mode == "tune":
         return run_tuning(args)
+    if args.mode == EXPLORE_MODE:
+        return _run_explore(args, nudge)
     specs = _matrix_specs(args.clips)
     if not specs:
         raise ValueError("no Experiment 10 clips selected")
@@ -880,6 +1176,9 @@ def main(argv: list[str] | None = None) -> int:
     modes.add_argument("--quality", action="store_true",
                        help="offline quality runs with the measured nominals")
     modes.add_argument("--all", action="store_true", help="timing, then quality")
+    modes.add_argument("--explore-ungated", action="store_true",
+                       help="exploratory (R20): img3d with registration gates at 0 on the "
+                            "clips whose headline img3d rows failed the fit; never headline")
     parser.add_argument("--clips", nargs="*", default=[], help="filter clip ids by substring")
     parser.add_argument("--root", type=Path, default=RUNS_DIR, help="runs directory")
     parser.add_argument("--cache-root", type=Path, default=CACHE_ROOT_IMG3D,
@@ -893,7 +1192,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.set_defaults(skip_done=True)
     args = parser.parse_args(argv)
     args.mode = ("tune" if args.tune else "timing" if args.timing
-                 else "quality" if args.quality else "all")
+                 else "quality" if args.quality
+                 else EXPLORE_MODE if args.explore_ungated else "all")
     try:
         return run(args)
     except TuningMissing as exc:

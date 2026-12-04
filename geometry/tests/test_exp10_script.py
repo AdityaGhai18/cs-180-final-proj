@@ -521,3 +521,169 @@ def test_exp10_gate_uses_load_cap(monkeypatch, exp10):
     monkeypatch.setattr(exp10, "_exp5", lambda: fake)
     exp10._assert_timing_host_idle()
     assert seen == [8.0] == [exp10.TIMING_MAX_LOAD]
+
+
+# --- exploratory: registration gates off (ruling R20) ------------------------------------------
+
+FIXED_U, NUDGE_U = f"{FIXED}_ungated", f"{NUDGE}_ungated"
+
+
+def test_explore_conditions_and_labels(exp10):
+    spec = next(s for s in EVAL_MATRIX["exp10"] if s.clip_id == CAR)
+    nudge = {"nudge_sigma_frac": 0.02, "nudge_cap_frac": 0.01}
+    assert [c.name for c in exp10.EXPLORE_CONDITIONS] == [FIXED_U, NUDGE_U]
+    assert not set(exp10.EXPLORE_CONDITION_BY_NAME) & set(exp10.CONDITION_BY_NAME)
+    for cond in exp10.EXPLORE_CONDITIONS:
+        assert cond.headline_name in (FIXED, NUDGE)
+        label = cond.label("gt", spec, "estimated", nudge)
+        headline = exp10.CONDITION_BY_NAME[cond.headline_name].label("gt", spec, "estimated",
+                                                                    nudge)
+        assert label.endswith("_ungated") and label.startswith(headline) and label != headline
+        method = cond.method("gt", Path("/nowhere"), nudge)
+        assert method.name == cond.name and method.name.endswith("_ungated")
+        assert (method.fit_min_fitness, method.fit_min_iou) == (0.0, 0.0)
+        assert method.run_params["fit_gates_overridden"] is True
+    gated = exp10.CONDITION_BY_NAME[FIXED].method("gt", Path("/nowhere"))
+    assert gated.name == FIXED and not gated.fit_gates_overridden
+    nudge_u = exp10.EXPLORE_CONDITION_BY_NAME[NUDGE_U].method("gt", Path("/nowhere"), nudge)
+    assert (nudge_u.nudge_sigma_frac, nudge_u.nudge_cap_frac) == (0.02, 0.01)
+
+
+def test_explore_targets(tmp_path, exp10):
+    root = tmp_path / "runs"
+    pairs, source = exp10.explore_targets(root)
+    assert "no --all manifest" in source
+    assert (CAR, "edgetam_cached") in pairs and not any(c.startswith("synthetic") for c, _ in pairs)
+    folder = root / "exp10"
+    folder.mkdir(parents=True)
+
+    def manifest(started, rows):
+        (folder / f"manifest_all_{started}.json").write_text(json.dumps({
+            "mode": "all", "started": started,
+            "runs": [{"clip": c, "mask": m, "condition": k, "status": st}
+                     for c, m, k, st in rows]}))
+
+    manifest("20261204-100000", [(CLIP_B, "gt", FIXED, "failed (fit)")])
+    manifest("20261204-120000", [(CLIP_B, "gt", FIXED, "ok"), (CAR, "gt", FIXED, "failed (fit)"),
+                                 (CAR, "gt", NUDGE, "failed (fit)"),
+                                 (CAR, "edgetam_cached", "pnp_tri", "failed (fit)")])
+    pairs, source = exp10.explore_targets(root)
+    assert pairs == [(CAR, "gt")] and "manifest_all_20261204-120000.json" in source
+    assert exp10.explore_targets(root, ["ycbv"])[0] == []
+
+
+def _timing_run(root: Path, exp10, clip: str, method: str, label: str, nominal: dict,
+                stamp: dict | None = None) -> Path:
+    run_dir = root / "exp10" / clip.replace("/", "__") / method / f"20261204-1300{next(_IDS):02d}"
+    run_dir.mkdir(parents=True)
+    (run_dir / "realtime.json").write_text(json.dumps({
+        "method": method, "clip_id": clip, "repeats": exp10.REPEATS, "worker_kind": "thread",
+        "config": {"label": label}, "nominal_ms": nominal}))
+    if stamp is not None:
+        (run_dir / exp10.STAMP_NAME).write_text(json.dumps(stamp))
+    return run_dir
+
+
+def test_explore_nominal_falls_back_to_memory(tmp_path, exp10):
+    root, cache = tmp_path / "runs", tmp_path / "cache"
+    spec = next(s for s in EVAL_MATRIX["exp10"] if s.clip_id == CAR)
+    nudge = {"nudge_sigma_frac": 0.02, "nudge_cap_frac": 0.01}
+    stamp = exp10.cache_stamp(CAR, "gt", cache)
+    cond = exp10.EXPLORE_CONDITION_BY_NAME[NUDGE_U]
+    label = exp10.CONDITION_BY_NAME[NUDGE].label("gt", spec, "estimated", nudge)
+    mem = exp10.CONDITION_BY_NAME["memory_keyframes_triggered"]
+    # The headline img3d timing run failed its fit: no job, no nominal.
+    _timing_run(root, exp10, CAR, NUDGE, label, {}, stamp)
+    nominal, kind, _ = exp10.explore_nominal(root, CAR, "gt", spec, cond, nudge, cache, stamp)
+    assert nominal == {} and kind.startswith("unavailable")
+    mem_dir = _timing_run(root, exp10, CAR, mem.method("gt", cache).name,
+                          mem.label("gt", spec, "estimated", nudge), {"depth_keyframe": 94.3})
+    nominal, kind, source = exp10.explore_nominal(root, CAR, "gt", spec, cond, nudge, cache,
+                                                  stamp)
+    assert nominal == {"depth_keyframe": 94.3} and kind.startswith("fallback: memory")
+    assert source == str(mem_dir)
+    # A measured headline nominal wins.
+    _timing_run(root, exp10, CAR, NUDGE, label, {"depth_keyframe": 80.0}, stamp)
+    nominal, kind, _ = exp10.explore_nominal(root, CAR, "gt", spec, cond, nudge, cache, stamp)
+    assert nominal == {"depth_keyframe": 80.0} and kind.startswith("measured")
+
+
+def test_report_keeps_ungated_rows_out_of_headline(tmp_path, exp10, report):
+    root = tmp_path / "runs"
+    fixed = _fake_run(root, CLIP_B, FIXED, status="failed (fit)", coverage=0.0, slip=1.0)
+    pnp = _fake_run(root, CLIP_B, "pnp_tri", coverage=0.7, slip=0.2, err=_err(2, 0.1))
+    mem = _fake_run(root, CLIP_B, "memory_keyframes_triggered", coverage=0.75, slip=0.3,
+                    err=_err(5, 0.1))
+    _manifest(root, [(CLIP_B, FIXED, "failed (fit)", fixed), (CLIP_B, "pnp_tri", "ok", pnp),
+                     (CLIP_B, "memory_keyframes_triggered", "ok", mem)])
+    # Ungated rows: absurd numbers that would move any headline median they reached.
+    ungated = {}
+    for cond in (FIXED_U, NUDGE_U):
+        run_dir = _fake_run(root, CLIP_B, cond, coverage=0.99, slip=42.0, err=_err(7, 0.0),
+                            params={"fitness": 0.56, "silhouette_iou": 0.85,
+                                    "init_used": "model_pose", "fit_min_fitness": 0.0,
+                                    "fit_min_iou": 0.0})
+        (run_dir / "per_frame.jsonl").write_text("\n".join(json.dumps({"events": e}) for e in (
+            [], ["mesh_nudged:12"], ["nudge_skipped:slid"], ["mesh_nudged:3"])))
+        ungated[cond] = run_dir
+    _manifest(root, [(CLIP_B, c, "ok", d, "gt", f"label {c} / explore_ungated")
+                     for c, d in ungated.items()], started="20261204-130000",
+              mode="explore_ungated")
+    doc, _ = report.exp10_report(root, tuning_path=tmp_path / "none.json",
+                                 cache_root=tmp_path / "cache")
+    heading = "## Exploratory: registration gates off (not headline)"
+    head, _, tail = doc.partition(heading)
+    assert tail, "no exploratory heading"
+    assert "_ungated" not in head and "explore_ungated" not in head
+    assert _row(_table(doc, "## Row status"), clip=CLIP_B, method=FIXED)["status"] == \
+        "failed (fit)"
+    medians = _table(doc, "## Medians across clips")
+    head_fixed = _row(medians, scope="gt mask, all clips but the tuning clip", method=FIXED)
+    assert head_fixed["n_ok"] == "0" and head_fixed["n_failed"] == "1"
+    assert head_fixed["coverage.mean"] == "0" and head_fixed["slip.median"] == ""
+    common = _table(doc, "## Common-pixel set")
+    assert {r["method"] for r in common} == {FIXED, "pnp_tri", "memory_keyframes_triggered"}
+    expected = common_pixel_summary([pnp, mem])
+    assert _row(common, method="pnp_tri")["hidden0.n_px"] == \
+        str(expected[str(pnp)]["hidden0"]["n_px"])
+    # The exploratory section: ungated rows beside the headline baselines, with the fit.
+    rows = _table(doc, heading, nth=1)
+    assert [r["method"] for r in rows] == [FIXED_U, NUDGE_U, "pnp_tri",
+                                           "memory_keyframes_triggered", ORACLE]
+    u = _row(rows, method=NUDGE_U)
+    assert (u["fit.fitness"], u["fit.silhouette_iou"], u["fit.init_used"]) == (
+        "0.56", "0.85", "model_pose")
+    assert (u["slip.median"], u["n_nudges"], u["n_nudges_skipped"]) == ("42", "2", "1")
+    assert _row(rows, method="pnp_tri")["slip.median"] == "0.2"
+    assert FIXED not in [r["method"] for r in rows]
+
+
+def test_frame0_overlay(tmp_path, tiny_scene, exp10):
+    import cv2
+    clip = tiny_scene("asymmetric", "turn_return")
+    mesh = true_object_mesh(clip)
+    run_dir, export = tmp_path / "run", tmp_path / "export"
+    run_dir.mkdir()
+    export.mkdir()
+    assert exp10.write_frame0_overlay(run_dir, export) is None        # no startup mesh
+    v = transform(true_pose(clip, 0), mesh.vertices)
+    v = v + np.array([0.15, 0.0, 0.0]) * np.linalg.norm(np.ptp(v, axis=0))   # off the mask
+    np.savez(run_dir / "mesh_startup.npz", vertices=v, faces=mesh.faces, obj_ref=v)
+    K = clip.K
+    (run_dir / "run.json").write_text(json.dumps({
+        "clip_id": clip.id, "mask_source": "gt", "method": FIXED_U,
+        "K": {"fx": K.fx, "fy": K.fy, "cx": K.cx, "cy": K.cy, "width": K.width,
+              "height": K.height},
+        "method_params": {"fitness": 0.5, "silhouette_iou": 0.8, "init_used": "model_pose",
+                          "fit_min_fitness": 0.0, "fit_min_iou": 0.0}}))
+    frame = np.asarray(clip.frame(0))
+    cv2.imwrite(str(export / "frame0.png"), cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+    mask = np.asarray(clip.input_masks("gt")[0], bool)
+    cv2.imwrite(str(export / "mask0.png"), mask.astype(np.uint8) * 255)
+    out = exp10.write_frame0_overlay(run_dir, export)
+    assert out == run_dir / exp10.OVERLAY_NAME
+    image = cv2.imread(str(out))
+    assert image is not None and image.shape[0] >= 360
+    # Red silhouette outline and green mask outline are both drawn.
+    assert ((image[..., 2] == 255) & (image[..., 1] == 0) & (image[..., 0] == 0)).any()
+    assert ((image[..., 1] == 255) & (image[..., 2] == 0) & (image[..., 0] == 0)).any()

@@ -302,3 +302,58 @@ def test_display_reference_coordinates_is_identity_on_unmoved_mesh(fixed_run):
     np.testing.assert_allclose(out.obj_xyz[out.valid], before[0][out.valid], atol=1e-12)
     np.testing.assert_allclose(out.normals_obj[out.valid], before[1][out.valid], atol=1e-9)
     assert diag["obj_ref_fallback_px"] == 0
+
+
+# --- fit-gate override (ruling R20, exploratory) ---------------------------------------------
+
+def test_gate_override_name_and_params(tmp_path):
+    from wrap3d import img3d_register
+    gated = Img3DMethod(MODEL, "fixed", mask_source=SRC, cache_root=tmp_path)
+    assert gated.name == "img3d_sam3d_fixed" and not gated.fit_gates_overridden
+    assert (gated.run_params["fit_min_fitness"], gated.run_params["fit_min_iou"]) == (
+        img3d_register.FIT_MIN_FITNESS, img3d_register.FIT_MIN_IOU)
+    assert gated.run_params["fit_gates_overridden"] is False
+    one = Img3DMethod(MODEL, "nudge", mask_source=SRC, cache_root=tmp_path, fit_min_iou=0.5)
+    assert one.name == "img3d_sam3d_nudge_ungated"
+    assert (one.run_params["fit_min_fitness"], one.run_params["fit_min_iou"]) == (
+        img3d_register.FIT_MIN_FITNESS, 0.5)
+    both = Img3DMethod(MODEL, "fixed", mask_source=SRC, cache_root=tmp_path,
+                       fit_min_fitness=0.0, fit_min_iou=0.0)
+    assert both.name == "img3d_sam3d_fixed_ungated"
+    assert (both.run_params["fit_min_fitness"], both.run_params["fit_min_iou"]) == (0.0, 0.0)
+    assert both.run_params["fit_gates_overridden"] is True
+    with pytest.raises(ValueError):
+        Img3DMethod(MODEL, "fixed", mask_source=SRC, cache_root=tmp_path, fit_min_iou=1.5)
+
+
+def test_gate_override_passes_a_fit_defaults_fail(turn_clip, tmp_path, monkeypatch):
+    """The sphere fails the default gates (test_failed_fit_is_lost_everywhere); with both gates
+    at 0 the same registration is accepted, tracked, and still recorded in run_params."""
+    from wrap3d import img3d_register
+    _no_depthpro_surface(monkeypatch)
+    _write_cache(tmp_path, turn_clip, _sphere_like(true_object_mesh(turn_clip)))
+    method = Img3DMethod(MODEL, "fixed", mask_source=SRC, cache_root=tmp_path,
+                         fit_min_fitness=0.0, fit_min_iou=0.0)
+    seen = {}
+    real = img3d_register.register_prediction
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr("wrap3d.methods.img3d.register_prediction", spy)
+    init = _init(turn_clip, method)
+    method.initialize(init)
+    assert seen == {"min_fitness": 0.0, "min_iou": 0.0}
+    p = method.run_params
+    assert method.status == "ok" and p["status"] == "ok" and p["passed"] is True
+    # The defaults would have failed this registration.
+    assert not (p["fitness"] >= img3d_register.FIT_MIN_FITNESS
+                and p["silhouette_iou"] >= img3d_register.FIT_MIN_IOU)
+    assert p["init_used"] in ("model_pose", "multistart") and p["pose_fit"] is not None
+    assert np.asarray(p["T"]).shape == (4, 4) and p["registration_ms"] > 0
+    assert method.startup_mesh is not None
+    mask = np.asarray(turn_clip.input_masks(SRC)[1], bool)
+    out = method.update(turn_clip.frame(1), mask, float(turn_clip.timestamps[1]))
+    validate_output(out, mask, frame_shape=mask.shape)
+    assert not out.lost and out.valid.any()

@@ -43,6 +43,15 @@ the status, the build failure detail, the ``FitResult`` fields, ``build_ms`` / `
 from the cache meta, ``registration_ms``, ``n_faces_raw``, ``decimated`` and
 ``pose_convention``. ``startup_mesh`` is the registered mesh in C0 (with ``uv_ref`` and
 ``obj_ref``); ``export_meshes`` writes it and the final mesh.
+
+Fit gates (ruling R20, exploratory only): ``fit_min_fitness`` / ``fit_min_iou`` override the
+registration gates (``FIT_MIN_FITNESS`` / ``FIT_MIN_IOU``) passed to ``register_prediction``.
+Either one set appends ``_ungated`` to the method name, so its runs never share a folder or a
+row with the headline method; ``run_params`` records the gates used (``fit_min_fitness``,
+``fit_min_iou``, ``fit_gates_overridden``). The registration result (fitness, IoU,
+``init_used``) is recorded the same way whatever the gates. Note that a gate passed by the
+model-pose attempt ends the search there, so with gates at 0 the 24-start multistart never
+runs when the cache has a pose.
 """
 from __future__ import annotations
 
@@ -57,6 +66,7 @@ from scipy.spatial import cKDTree
 
 from ..async_worker import JobResult
 from ..camera import invert_pose, project, transform, unproject
+from .. import img3d_register
 from ..img3d_register import register_prediction
 from ..keyframes import Keyframe
 from ..mesh import Mesh, reference_diagonal
@@ -73,6 +83,7 @@ MODELS = ("sam3d", "sf3d")
 CORRECTIONS = ("fixed", "nudge")
 STATUS_OK = "ok"
 FAILED_FIT = "failed (fit)"
+UNGATED_SUFFIX = "_ungated"       # method-name suffix when the fit gates are overridden (R20)
 # Object-mode placeholders for the all-lost output of a failed run (no mesh, so no placement).
 _FAILED_TILE_WORLD = 1.0
 
@@ -354,7 +365,9 @@ class Img3DMethod(MemoryMethod):
     def __init__(self, model: Literal["sam3d", "sf3d"], correction: Literal["fixed", "nudge"],
                  mask_source: str, cache_root: Path | None = None, *,
                  nudge_sigma_frac: float | None = None, nudge_cap_frac: float | None = None,
-                 nudge_reject_frac: float | None = None, **memory_kwargs):
+                 nudge_reject_frac: float | None = None,
+                 fit_min_fitness: float | None = None, fit_min_iou: float | None = None,
+                 **memory_kwargs):
         # img3d_cache imports wrap3d.prepass, which imports the runner (which imports the
         # methods), so it is imported here; None means CACHE_ROOT_IMG3D.
         from ..img3d_cache import CACHE_ROOT_IMG3D
@@ -373,6 +386,14 @@ class Img3DMethod(MemoryMethod):
         if not (self.nudge_sigma_frac > 0 and self.nudge_cap_frac >= 0
                 and self.nudge_reject_frac >= 0):
             raise ValueError("nudge_sigma_frac must be positive; cap and reject non-negative")
+        for gate_name, gate in (("fit_min_fitness", fit_min_fitness),
+                                ("fit_min_iou", fit_min_iou)):
+            if gate is not None and not (np.isfinite(gate) and 0.0 <= float(gate) <= 1.0):
+                raise ValueError(f"{gate_name} must be in [0, 1], got {gate}")
+        # None: the registration's frozen default gate.
+        self.fit_min_fitness = None if fit_min_fitness is None else float(fit_min_fitness)
+        self.fit_min_iou = None if fit_min_iou is None else float(fit_min_iou)
+        self.fit_gates_overridden = fit_min_fitness is not None or fit_min_iou is not None
         depth_source = memory_kwargs.pop("depth_source", "depthpro")
         if depth_source != "depthpro":
             # The model is the predicted mesh; Depth Pro is only the registration target.
@@ -380,7 +401,8 @@ class Img3DMethod(MemoryMethod):
                              "is not supported")
         super().__init__("keyframes", schedule="triggered",
                          trigger_parameters=dict(FROZEN_TRIGGER_PARAMETERS), **memory_kwargs)
-        self.name = f"img3d_{model}_{correction}"
+        self.name = (f"img3d_{model}_{correction}"
+                     + (UNGATED_SUFFIX if self.fit_gates_overridden else ""))
         self.model, self.correction = model, correction
         self.mask_source = mask_source
         self.cache_root = Path(cache_root) if cache_root is not None else CACHE_ROOT_IMG3D
@@ -409,6 +431,9 @@ class Img3DMethod(MemoryMethod):
             alignment="translation_p2plane", alignment_iters=ALIGNMENT_ITERS,
             extension_min_fitness=IMG3D_EXTENSION_MIN_FITNESS,
             max_slide_frac=NUDGE_MAX_SLIDE_FRAC,
+            fit_min_fitness=self._fit_gates()["min_fitness"],
+            fit_min_iou=self._fit_gates()["min_iou"],
+            fit_gates_overridden=self.fit_gates_overridden,
         )
         if self.correction == "nudge":
             self.run_params.update(nudge_min_fitness=NUDGE_MIN_FITNESS)
@@ -417,6 +442,13 @@ class Img3DMethod(MemoryMethod):
                 nudge_reject_frac=self.nudge_reject_frac,
                 nudge_max_rejected_frac=NUDGE_MAX_REJECTED_FRAC,
                 nudge_visible_tol_frac=NUDGE_VISIBLE_TOL_FRAC, nudge_diagonal=None)
+
+    def _fit_gates(self) -> dict:
+        """The ``register_prediction`` gates this run uses (an override, else the default)."""
+        return {"min_fitness": (img3d_register.FIT_MIN_FITNESS if self.fit_min_fitness is None
+                                else self.fit_min_fitness),
+                "min_iou": (img3d_register.FIT_MIN_IOU if self.fit_min_iou is None
+                            else self.fit_min_iou)}
 
     # --- initialization -----------------------------------------------------------
 
@@ -459,7 +491,8 @@ class Img3DMethod(MemoryMethod):
             pose_convention=pred.pose_convention, pose_available=pred.pose is not None)
 
         depth0, depth_info = reference_depth(init, "depthpro")
-        fit = register_prediction(pred.mesh, pred.pose, depth0, np.asarray(init.mask, bool), init.K)
+        fit = register_prediction(pred.mesh, pred.pose, depth0, np.asarray(init.mask, bool), init.K,
+                                  **self._fit_gates())
         self.run_params.update(
             T=np.asarray(fit.T, float).tolist(), scale=fit.scale, fitness=fit.fitness,
             rmse=fit.rmse, silhouette_iou=fit.silhouette_iou, init_used=fit.init_used,
