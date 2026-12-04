@@ -834,7 +834,7 @@ EXP8_COLUMNS = [
     "clip", "mode", "nominal_kind", "nominal_segmentation_ms", "realtime.fps",
     "realtime.latency_p50_ms", "realtime.latency_p95_ms", "realtime.startup_ms",
     "realtime.budget_ms_per_100", "realtime.n_frames_processed", "jandf.JF", "jandf.J",
-    "jandf.F", "slip.median", "slip.p95", "coverage.mean", "coverage_gt.mean", "lost_frac",
+    "jandf.F", "jandf_valid_region.JF", "slip.median", "slip.p95", "coverage.mean", "coverage_gt.mean", "lost_frac",
     "pose.rot_deg_median", "pose.rot_deg_p95", "pose.trans_frac_median",
     "occlusion_error.max_run", "occlusion_error.total_frames", "realtime.peak_rss_mb",
     "realtime.peak_mps_driver_mb", "quality_run_id", "timing_run_id",
@@ -1116,7 +1116,7 @@ def exp8_report(root: Path, layer1_dir: Path = LAYER1_OUTPUTS) -> tuple[str, int
     warnings = [{"clip": r.get("clip"), "split": r.get("split"), "mode": r.get("mode"),
                  "warning": r["warning"]} for r in evaluation + dev if r.get("warning")]
     occlusion_cols = ["clip", "split", "mode", "occlusion_error.max_run", "occlusion_error.total_frames",
-                      "occlusion_error.n_occluded_frames", "jandf.JF", "lost_frac",
+                      "occlusion_error.n_occluded_frames", "jandf.JF", "jandf_valid_region.JF", "lost_frac",
                       "late.integrated", "reinits"]
     sections = [
         "# Experiment 8 tables",
@@ -1132,7 +1132,9 @@ def exp8_report(root: Path, layer1_dir: Path = LAYER1_OUTPUTS) -> tuple[str, int
         "`nominal_kind` says whether it was measured there, derived from sibling modes' "
         "timing runs, or (fallback path, kind not recorded) inferred. "
         "`jandf.*` scores the shown mask of every frame (given mask on segmentation frames, "
-        "the displayed valid region otherwise; never back-filled).",
+        "the displayed valid region otherwise; never back-filled). For `seg_every_frame` that is "
+        "EdgeTAM's mask; `jandf_valid_region.JF` scores the wrapped (valid) region in every mode, "
+        "so it compares the area each mode actually textures.",
         "Budget caveat: under ThreadWorker a synchronous EdgeTAM call waiting for a running "
         "job counts in both `update_ms` and `job_ms`; subtract the policy's "
         "`lock_wait_ms_total` (run.json / realtime.json) to separate the overlap.",
