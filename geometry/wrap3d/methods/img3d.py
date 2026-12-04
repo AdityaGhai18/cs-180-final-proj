@@ -22,11 +22,13 @@ Depth Pro surface is used only as the registration target, never as the model.
 Both variants run Exp 5's depth-keyframe job with two changes (ruling R15): the update depth
 is aligned to the mesh render by a translation-only point-to-plane ICP (``_register_update``;
 Exp 5's 6-DOF one diverges on a smooth predicted mesh), and extensions need alignment fitness
->= 0.9 (``IMG3D_EXTENSION_MIN_FITNESS``).
+>= 0.9 (``IMG3D_EXTENSION_MIN_FITNESS``) and, ruling R17, a correction whose component across
+the viewing ray is at most 3% of the diagonal (``NUDGE_MAX_SLIDE_FRAC``; a job over it emits
+``alignment_slid``).
 
 ``correction``: ``fixed`` never reshapes the mesh (the job may still append surface extensions
 after the predicted vertices). ``nudge`` (Task X5) runs the same job (same kind, keyframes,
-extensions and timing) and, at alignment fitness >= ``NUDGE_MIN_FITNESS`` (0.9), also
+extensions and timing) and, when the alignment passes the same gates, also
 computes a displacement field toward the aligned keyframe depth (``nudge_field``). The field
 is applied when the keyframe is integrated (``_on_keyframe_added``, after the worker
 adapter's stale checks): to the job snapshot's vertices, the live track points and every
@@ -89,9 +91,17 @@ NUDGE_VISIBLE_TOL_FRAC = 0.01      # vertex depth vs rendered depth at its pixel
 # same gate applies to img3d's Exp 5 extensions, so fixed and nudge differ only in the nudge.
 NUDGE_MIN_FITNESS = 0.9
 IMG3D_EXTENSION_MIN_FITNESS = NUDGE_MIN_FITNESS
-# A job whose alignment ends with no point within max_dist although at least this fraction
-# was within it before the ICP is reported as "diverged", not "low_fitness".
-DIVERGED_IDENTITY_FITNESS = 0.5
+# Ruling R17 (X5b review): the translation ICP can walk well past max_dist (10-15% of the
+# diagonal on badly tracked tuning-clip jobs, still at fitness 0.69-0.83), so fitness alone
+# does not bound it. The component of t across the viewing ray (a slide over the surface,
+# not depth drift) must stay within the alignment's own max_dist (3% of the diagonal); the
+# along-ray component (depth-scale drift) is logged but not gated. Applies to the nudge and
+# to img3d's extensions.
+NUDGE_MAX_SLIDE_FRAC = 0.03
+# Below the fitness gate, an ICP that ran and ended this far below its own pre-ICP overlap is
+# reported as "diverged" (not "low_fitness"); one that never ran (< 30 points) as
+# "too_few_points".
+DIVERGED_FITNESS_DROP = 0.2
 ALIGNMENT_ITERS = 30
 _FIELD_CHUNK_ENTRIES = 4_000_000   # query x source distances evaluated per block
 
@@ -262,6 +272,25 @@ def translation_p2plane_icp(source: np.ndarray, target: np.ndarray, target_norma
     return T, float(sel.mean()), rmse
 
 
+def _alignment_skip(fitness: float, report: dict) -> str | None:
+    """Why an img3d depth alignment can't be used, or None.
+
+    ``too_few_points`` (the ICP never ran), ``diverged`` (it ended more than
+    ``DIVERGED_FITNESS_DROP`` below its pre-ICP overlap), ``low_fitness`` (below
+    ``NUDGE_MIN_FITNESS``), ``slid`` (t across the viewing ray beyond ``NUDGE_MAX_SLIDE_FRAC``
+    of the diagonal).
+    """
+    if fitness < NUDGE_MIN_FITNESS:
+        if not report.get("icp_ran", True):
+            return "too_few_points"
+        if fitness < report.get("identity_fitness", float("nan")) - DIVERGED_FITNESS_DROP:
+            return "diverged"
+        return "low_fitness"
+    if report.get("correction_t_across_frac", 0.0) > NUDGE_MAX_SLIDE_FRAC:
+        return "slid"
+    return None
+
+
 def _vertex_normals(mesh: Mesh) -> np.ndarray:
     """Area-weighted vertex normals (unit; zero rows stay NaN-free zeros)."""
     tri = mesh.vertices[mesh.faces]
@@ -272,7 +301,7 @@ def _vertex_normals(mesh: Mesh) -> np.ndarray:
     return vn / np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-300)
 
 
-@dataclass
+@dataclass(kw_only=True)
 class NudgeKeyframeResult(DepthKeyframeResult):
     """Exp 5's depth-keyframe result plus the nudge computed for the job's mesh snapshot.
 
@@ -282,8 +311,8 @@ class NudgeKeyframeResult(DepthKeyframeResult):
     keyframe points that lie on its own extension (any bilinear tap on an extension face);
     the extension is not nudged, so neither are they.
     """
-    displacements: np.ndarray | None = None
-    n_snapshot: int = 0
+    displacements: np.ndarray | None          # keyword-only and required
+    n_snapshot: int
     displacement_field: NudgeField | None = None
     nudge_diag: dict = field(default_factory=dict)
     keyframe_on_extension: np.ndarray | None = None
@@ -317,6 +346,10 @@ class Img3DMethod(MemoryMethod):
     """Keyframe PnP on an image-to-3D mesh registered to frame 0 (see the module docstring)."""
 
     _extension_min_fitness = IMG3D_EXTENSION_MIN_FITNESS     # ruling R15 (see the constant)
+
+    def _extension_accepted(self, fitness: float, report: dict) -> bool:
+        """R15 fitness gate and R17 slide gate (the same rules as the nudge)."""
+        return _alignment_skip(fitness, report) is None
 
     def __init__(self, model: Literal["sam3d", "sf3d"], correction: Literal["fixed", "nudge"],
                  mask_source: str, cache_root: Path | None = None, *,
@@ -375,6 +408,7 @@ class Img3DMethod(MemoryMethod):
             pose_fit=None, mesh_vertices=None, mesh_faces=None,
             alignment="translation_p2plane", alignment_iters=ALIGNMENT_ITERS,
             extension_min_fitness=IMG3D_EXTENSION_MIN_FITNESS,
+            max_slide_frac=NUDGE_MAX_SLIDE_FRAC,
         )
         if self.correction == "nudge":
             self.run_params.update(nudge_min_fitness=NUDGE_MIN_FITNESS)
@@ -543,10 +577,9 @@ class Img3DMethod(MemoryMethod):
         """
         diagonal = self._nudge_diagonal
         diag = {"fitness": float(alignment.fitness), "skip": None, **alignment.report()}
-        if alignment.fitness < NUDGE_MIN_FITNESS:
-            diverged = (alignment.fitness <= 0.0
-                        and alignment.identity_fitness >= DIVERGED_IDENTITY_FITNESS)
-            diag["skip"] = "diverged" if diverged else "low_fitness"
+        reason = _alignment_skip(alignment.fitness, diag)
+        if reason is not None:
+            diag["skip"] = reason
             return None, None, diag
         correction = np.asarray(alignment.correction, float)
         pose_obs = invert_pose(correction) @ np.asarray(pose, float)
@@ -593,7 +626,16 @@ class Img3DMethod(MemoryMethod):
         out.events.append(f"nudge_skipped:{reason}")
         out.diagnostics["nudge"] = info
 
+    def _note_slide(self, result: JobResult, out: WrapOutput) -> None:
+        """Both variants: an alignment rejected only for sliding leaves an event (it also
+        blocks the job's extension)."""
+        value = result.value
+        if (isinstance(value, DepthKeyframeResult)
+                and _alignment_skip(value.fitness, value.alignment) == "slid"):
+            out.events.append("alignment_slid")
+
     def _on_keyframe_too_small(self, result: JobResult, out: WrapOutput) -> None:
+        self._note_slide(result, out)
         if self.correction == "nudge":
             info = {"src_frame": int(result.job.src_frame)}
             if isinstance(result.value, NudgeKeyframeResult):
@@ -606,6 +648,7 @@ class Img3DMethod(MemoryMethod):
         """Apply the job's nudge. Stale (generation / lost) results never get here: the
         worker adapter discards them with ``async_discarded:<reason>``."""
         super()._on_keyframe_added(keyframe, result, timestamp, out)
+        self._note_slide(result, out)
         if self.correction != "nudge":
             return
         value = result.value

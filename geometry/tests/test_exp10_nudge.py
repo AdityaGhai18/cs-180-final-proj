@@ -20,6 +20,7 @@ import cv2
 import numpy as np
 import open3d as o3d
 import pytest
+from scipy.spatial.transform import Rotation
 
 from wrap3d.async_worker import DeferredWorker, Job, WorkerAdapter
 from wrap3d.camera import Intrinsics, invert_pose, transform
@@ -83,15 +84,18 @@ def _disc(radius: float, z: float, n: int = 48) -> Mesh:
     return Mesh(vertices, faces)
 
 
-def _unit_method(tmp_path, monkeypatch, radius_obs: float, *, fitness: float = 1.0,
-                 plate_radius: float | None = None, **kw):
+def _unit_method(tmp_path, monkeypatch, radius_obs: float, *, fitness: float | None = 1.0,
+                 plate_radius: float | None = None, shift=(0.0, 0.0, 0.0), **kw):
     """A nudge method on a predicted sphere of radius R_UNIT, observing one of ``radius_obs``.
 
     ``plate_radius``: the observed scene also has a flat plate through the sphere's centre,
     so the mask reaches past the predicted sphere and the job meshes an extension there.
-    Returns ``(method, frame, mask)``; ``mask`` is the observed scene's silhouette.
+    ``shift``: the observed scene is translated by this. ``fitness=None``: the real alignment
+    runs (not pinned). Returns ``(method, frame, mask)``; ``mask`` is the observed scene's
+    silhouette.
     """
-    _pin_registration(monkeypatch, fitness)
+    if fitness is not None:
+        _pin_registration(monkeypatch, fitness)
     m = Img3DMethod(MODEL, "nudge", mask_source=SRC, cache_root=tmp_path, **kw)
     m._K, m._Kmat = K_UNIT, K_UNIT.matrix()
     m._mesh = attach_obj_ref(_sphere(R_UNIT, (0.0, 0.0, Z_UNIT)))
@@ -103,6 +107,7 @@ def _unit_method(tmp_path, monkeypatch, radius_obs: float, *, fitness: float = 1
     scene = _sphere(radius_obs, (0.0, 0.0, Z_UNIT))
     if plate_radius is not None:
         scene = Mesh.merged([scene, _disc(plate_radius, Z_UNIT)])
+    scene = Mesh(scene.vertices + np.asarray(shift, float), scene.faces)
     observed = Open3DRaycastRenderer().render(scene, np.eye(4), K_UNIT)
     depth = np.where(observed.hit, observed.depth, np.nan).astype(np.float32)
 
@@ -130,12 +135,13 @@ def _unit_method(tmp_path, monkeypatch, radius_obs: float, *, fitness: float = 1
     return m, frame, np.asarray(observed.hit, bool)
 
 
-def _submit(m, frame, mask, src_frame: int) -> None:
+def _submit(m, frame, mask, src_frame: int, pose: np.ndarray = np.eye(4)) -> None:
     """Launch the depth job on the current mesh, as ``_launch_update`` does."""
     snapshot = m._mesh
+    pose = np.asarray(pose, float).copy()
     job = Job(kind="depth_keyframe", src_frame=src_frame, src_timestamp=src_frame / FPS,
-              src_pose=np.eye(4), generation=int(m.worker.generation),
-              fn=lambda: m._build_depth_keyframe(src_frame, frame, mask, np.eye(4), snapshot))
+              src_pose=pose, generation=int(m.worker.generation),
+              fn=lambda: m._build_depth_keyframe(src_frame, frame, mask, pose, snapshot))
     assert m.worker.submit(job)
 
 
@@ -296,7 +302,7 @@ def _field_from_job(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(("radius_obs", "fitness", "reason"), [
-    (R_UNIT * 1.02, 0.3, "low_fitness"),        # the depth doesn't align with the mesh
+    (R_UNIT * 1.02, 0.3, "diverged"),           # far below its pre-ICP overlap (~1.0)
     (R_UNIT * 1.2, 1.0, "mostly_rejected"),     # aligned, but residuals beyond 3% of diag
     (R_UNIT * 1.02, 0.85, "low_fitness"),       # below NUDGE_MIN_FITNESS = 0.9 (ruling R15)
     (R_UNIT * 1.02, 0.0, "diverged"),           # no pair left after ICP, high identity overlap
@@ -419,7 +425,7 @@ def test_keyframe_points_on_own_extension_not_nudged(tmp_path, monkeypatch):
 
 def test_keyframe_too_small_keeps_job_skip_reason(tmp_path, monkeypatch):
     """Minor 2: a too-small keyframe's skip still reports the job's own reason."""
-    m, _, mask = _unit_method(tmp_path, monkeypatch, R_UNIT * 1.02, fitness=0.3)
+    m, _, mask = _unit_method(tmp_path, monkeypatch, R_UNIT * 1.02, fitness=0.85)
     flat = np.full((K_UNIT.height, K_UNIT.width, 3), 128, np.uint8)   # no SIFT features
     _submit(m, flat, mask, 2)
     out = _release(m, 2)
@@ -427,7 +433,7 @@ def test_keyframe_too_small_keeps_job_skip_reason(tmp_path, monkeypatch):
     assert "nudge_skipped:keyframe_too_small" in out.events
     info = out.diagnostics["nudge"]
     assert info["skip"] == "keyframe_too_small" and info["job_skip"] == "low_fitness"
-    assert info["fitness"] == pytest.approx(0.3)
+    assert info["fitness"] == pytest.approx(0.85)
 
 
 # --- the depth alignment (not pinned; ruling R15) --------------------------------------------
@@ -462,19 +468,72 @@ def _rendered_depth(mesh: Mesh) -> tuple[np.ndarray, np.ndarray]:
 def test_alignment_on_smooth_mesh_at_true_pose(tmp_path, relief):
     """The mesh's own render with a 1% relief change, at the exact pose: aligned, not slid.
 
-    Exp 5's 6-DOF point-to-plane slides here (3.5% of the diagonal and 8.5 deg on this sphere
-    at relief 0.99; on the tuning clip's SAM 3D mesh 1.5% and 0.6 deg, and 0.0 fitness on
-    real update depth), which fails these bounds.
+    The same input through Exp 5's 6-DOF point-to-plane (``MemoryMethod._register_update``,
+    what img3d used before ruling R15) slides off the exact pose. The second half asserts
+    that, so this fixture stays a witness of the bug (on the tuning clip's SAM 3D mesh the
+    6-DOF slide was 1.5% / 0.6 deg here, and fitness 0.0 on real update depth).
     """
     mesh = _smooth_sphere()
     depth, hit = _rendered_depth(mesh)
     centre = np.nanmedian(depth)
+    update = centre + relief * (depth - centre)
     alignment = _align(Img3DMethod(MODEL, "nudge", mask_source=SRC, cache_root=tmp_path), mesh,
-                       centre + relief * (depth - centre), hit)
+                       update, hit)
     report = alignment.report()
     assert alignment.fitness >= img3d_mod.NUDGE_MIN_FITNESS
     assert report["correction_t_frac"] < 0.01 and report["correction_rot_deg"] == 0.0
-    assert report["identity_fitness"] == pytest.approx(1.0)
+    assert report["identity_fitness"] == pytest.approx(1.0) and report["icp_ran"]
+
+    old = _align(MemoryMethod("keyframes", schedule="triggered"), mesh, update, hit).report()
+    assert old["identity_fitness"] == pytest.approx(1.0)
+    assert old["correction_t_frac"] >= 0.01 or old["correction_rot_deg"] > 1.0, old
+
+
+@pytest.mark.parametrize(("report", "fitness", "reason"), [
+    ({"icp_ran": False, "identity_fitness": 0.9}, 0.0, "too_few_points"),
+    ({"icp_ran": True, "identity_fitness": 0.9}, 0.0, "diverged"),
+    ({"icp_ran": True, "identity_fitness": 0.95}, 0.6, "diverged"),   # partial divergence
+    ({"icp_ran": True, "identity_fitness": 0.5}, 0.75, "low_fitness"),
+    ({"icp_ran": True, "identity_fitness": 0.5, "correction_t_across_frac": 0.031}, 0.95, "slid"),
+    ({"icp_ran": True, "identity_fitness": 0.5, "correction_t_across_frac": 0.029,
+      "correction_t_along_frac": -0.15}, 0.95, None),     # along-ray drift is not gated
+])
+def test_alignment_skip_reasons(report, fitness, reason):
+    assert img3d_mod._alignment_skip(fitness, report) == reason
+
+
+def test_slide_across_ray_skipped(tmp_path, monkeypatch):
+    """R17: a depth slid across the viewing ray by more than 3% of the diagonal: no nudge, no
+    extension, ``slid`` (real alignment, not pinned)."""
+    diagonal = float(reference_diagonal(_sphere(R_UNIT)))
+    m, frame, mask = _unit_method(tmp_path, monkeypatch, R_UNIT * 1.02, fitness=None,
+                                  shift=(0.045 * diagonal, 0.0, 0.0))
+    _submit(m, frame, mask, 2)
+    out = _release(m, 2)
+    info = out.diagnostics["nudge"]
+    assert info["fitness"] >= img3d_mod.NUDGE_MIN_FITNESS, info
+    assert info["correction_t_across_frac"] > img3d_mod.NUDGE_MAX_SLIDE_FRAC, info
+    assert abs(info["correction_t_along_frac"]) < 0.01, info
+    assert "nudge_skipped:slid" in out.events and "alignment_slid" in out.events
+    assert not any(e.startswith(("mesh_nudged", "surface_extended")) for e in out.events)
+    assert not m._geometry_moved
+    k = out.diagnostics["last_depth_keyframe"]
+    assert k["correction_t_across_frac"] == pytest.approx(info["correction_t_across_frac"])
+
+
+def test_drift_along_ray_not_slid(tmp_path, monkeypatch):
+    """R17: depth drift along the viewing ray (here 4% of the diagonal) is logged, not gated."""
+    diagonal = float(reference_diagonal(_sphere(R_UNIT)))
+    m, frame, mask = _unit_method(tmp_path, monkeypatch, R_UNIT * 1.02, fitness=None,
+                                  shift=(0.0, 0.0, 0.04 * diagonal))
+    _submit(m, frame, mask, 2)
+    out = _release(m, 2)
+    info = out.diagnostics["nudge"]
+    assert info["fitness"] >= img3d_mod.NUDGE_MIN_FITNESS, info
+    assert info["correction_t_along_frac"] < -0.03, info     # moved back toward the camera
+    assert info["correction_t_across_frac"] < 0.005, info
+    assert "alignment_slid" not in out.events and info["skip"] is None
+    assert any(e.startswith("mesh_nudged:") for e in out.events)
 
 
 def test_alignment_recovers_translated_depth(tmp_path):
@@ -617,25 +676,99 @@ def _final_shape(clip, method, init) -> dict:
     return shape_error(pred, true_c0, np.eye(4), init.K, clip.dense_gt.frame(0).depth)
 
 
-def test_nudge_reduces_shape_error(shrunk_runs, long_turn_clip):
-    """The hidden half, shrunk 5% in the cache, ends closer to the truth with the nudge."""
+def test_nudge_on_clip_respects_gates(shrunk_runs, long_turn_clip):
+    """Both variants over the turn-away clip from a hidden-half-shrunk cache.
+
+    PnP on this 160x120 clip is 14-19 deg off by the first job (x7-nudge-debug.md shows the
+    same on the tuning clip), so the R15/R17 gates reject the jobs: the first as ``slid``
+    (its translation absorbs the pose error across the ray), later ones as ``low_fitness``.
+    The hidden-side improvement is tested at a known pose
+    (``test_nudge_reduces_hidden_shape_error_at_known_pose``). Here: every applied nudge
+    passed the gates, every skip is named, and the nudge doesn't make the hidden side worse.
+    """
     fixed, fixed_outs, fixed_init = shrunk_runs["fixed"]
     nudge, nudge_outs, nudge_init = shrunk_runs["nudge"]
     assert fixed.status == nudge.status == "ok"
     np.testing.assert_array_equal(fixed.startup_mesh.vertices, nudge.startup_mesh.vertices)
     events = [e for out in nudge_outs for e in out.events]
-    assert any(e.startswith("mesh_nudged:") and e != "mesh_nudged:0" for e in events), events
     assert not [e for e in events if e.startswith("async_error")]
     assert not any(e.startswith(("mesh_nudged", "nudge_skipped"))
                    for out in fixed_outs for e in out.events)
-    assert not fixed._geometry_moved and nudge._geometry_moved
+    assert not fixed._geometry_moved
     # Both variants launch the same first depth job (same Exp 5 job and schedule).
     first = [next(t for t, out in enumerate(outs) if "keyframe_update_started" in out.events)
              for outs in (fixed_outs, nudge_outs)]
     assert first[0] == first[1]
-
+    reasons = {"low_fitness", "diverged", "too_few_points", "slid", "mostly_rejected",
+               "no_measured_vertices", "keyframe_too_small"}
+    n_jobs = 0
+    for out in nudge_outs:
+        info = out.diagnostics.get("nudge")
+        if info is None:
+            continue
+        n_jobs += 1
+        if info["skip"] is None:
+            assert info["fitness"] >= img3d_mod.NUDGE_MIN_FITNESS
+            assert info["correction_t_across_frac"] <= img3d_mod.NUDGE_MAX_SLIDE_FRAC
+        else:
+            assert info["skip"] in reasons and f"nudge_skipped:{info['skip']}" in out.events
+    assert n_jobs >= 3
     err_fixed = _final_shape(long_turn_clip, fixed, fixed_init)
     err_nudge = _final_shape(long_turn_clip, nudge, nudge_init)
-    assert err_nudge["hidden0"]["median"] < err_fixed["hidden0"]["median"], (err_fixed, err_nudge)
+    assert err_nudge["hidden0"]["median"] <= err_fixed["hidden0"]["median"] * 1.02, \
+        (err_fixed, err_nudge)
     np.testing.assert_array_equal(nudge._mesh.attributes["obj_ref"][:len(nudge.startup_mesh.vertices)],
                                   nudge.startup_mesh.vertices)
+
+
+def test_nudge_reduces_hidden_shape_error_at_known_pose(tmp_path, monkeypatch):
+    """A sphere whose frame-0-far half is 5% too small, seen side-on (rotated 90 deg about y)
+    with exact depth: the real alignment passes the gates and the nudge brings the hidden
+    half closer to the true sphere (``shape_error`` hidden0). ``fixed`` would keep it."""
+    centre = np.array([0.0, 0.0, Z_UNIT])
+    true = _sphere(R_UNIT, centre)
+    offset = true.vertices - centre
+    ramp = np.clip(offset[:, 2] / (0.1 * R_UNIT), 0.0, 1.0)         # far half, smooth seam
+    shrunk = Mesh(centre + (1.0 - 0.05 * ramp)[:, None] * offset, true.faces)
+    m, _, _ = _unit_method(tmp_path, monkeypatch, R_UNIT, fitness=None)
+    m._mesh = attach_obj_ref(shrunk)
+    m.startup_mesh = _copy_mesh(m._mesh)
+    m._nudge_diagonal = float(reference_diagonal(m.startup_mesh))
+    to_c = np.eye(4); to_c[:3, 3] = -centre
+    back = np.eye(4); back[:3, 3] = centre
+    turn = np.eye(4)
+    turn[:3, :3] = Rotation.from_euler("y", 90, degrees=True).as_matrix()
+    pose = back @ turn @ to_c                                          # C0 -> side-on camera
+    observed = Open3DRaycastRenderer().render(true, pose, K_UNIT)
+    depth = np.where(observed.hit, observed.depth, np.nan).astype(np.float32)
+    m._init.frame_depth = lambda source, t: DepthResult(
+        depth=depth, kind="metric_Z", model_id="test-stub", focal_px=None, device="cpu", ms=0.0)
+    rng = np.random.default_rng(5)
+    frame = cv2.normalize(cv2.GaussianBlur(rng.integers(0, 256, (K_UNIT.height, K_UNIT.width, 3),
+                                                        dtype=np.uint8), (0, 0), 1.5),
+                          None, 0, 255, cv2.NORM_MINMAX)
+    _submit(m, frame, np.asarray(observed.hit, bool), 2, pose=pose)
+    out = _release(m, 2)
+    info = out.diagnostics["nudge"]
+    assert info["skip"] is None, info
+    assert info["correction_t_across_frac"] <= img3d_mod.NUDGE_MAX_SLIDE_FRAC
+
+    depth0 = Open3DRaycastRenderer().render(true, np.eye(4), K_UNIT).depth
+    n0 = len(shrunk.vertices)
+    before = shape_error(shrunk, true, np.eye(4), K_UNIT, depth0)
+    after = shape_error(Mesh(m._mesh.vertices[:n0], shrunk.faces), true, np.eye(4), K_UNIT,
+                        depth0)
+    # Overall hidden0 (the side view sees about half of the hidden half) improves ...
+    assert after["hidden0"]["median"] < 0.97 * before["hidden0"]["median"], (before, after)
+    assert after["visible0"]["median"] < 0.002, after
+    # ... and so does the radius error on the part of the hidden half this view sees. Only
+    # modestly: half the view is the true sphere, so the translation-only alignment absorbs
+    # part of the one-sided shrink (t ~1.6% of the diagonal here) before the nudge sees it.
+    seen = (offset[:, 2] > 0.1 * R_UNIT) & (
+        np.einsum("ij,ij->i", (pose[:3, :3] @ offset.T).T,
+                  -transform(pose, true.vertices)) > 0.3 * R_UNIT * Z_UNIT)
+    radial_before = np.abs(np.linalg.norm(shrunk.vertices - centre, axis=1) - R_UNIT)[seen]
+    radial_after = np.abs(np.linalg.norm(m._mesh.vertices[:n0] - centre, axis=1) - R_UNIT)[seen]
+    assert seen.sum() > 50
+    assert np.median(radial_after) < 0.97 * np.median(radial_before), \
+        (np.median(radial_before), np.median(radial_after))

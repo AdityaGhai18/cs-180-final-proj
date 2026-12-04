@@ -7,10 +7,9 @@ from typing import Literal
 
 import cv2
 import numpy as np
-
-from ..async_worker import Job, JobResult
 from scipy.spatial import cKDTree
 
+from ..async_worker import Job, JobResult
 from ..camera import invert_pose, rotation_angle_deg, transform
 from ..keyframes import Keyframe, KeyframeStore, relocalize, sift_features
 from ..mesh import Mesh, attach_obj_ref, mesh_from_depth
@@ -37,9 +36,7 @@ class DepthKeyframeResult:
     overlap_points: int
     extension_faces: int
     extension_capped: bool
-    # Alignment report (logged in ``last_depth_keyframe``): ``identity_fitness`` (fraction of
-    # update-depth points within max_dist of the snapshot before any ICP step),
-    # ``correction_rot_deg`` and ``correction_t_frac`` (|t| / snapshot diagonal).
+    # Alignment report (``UpdateDepthAlignment.report()``, logged in ``last_depth_keyframe``).
     alignment: dict = field(default_factory=dict)
 
 
@@ -59,13 +56,32 @@ class UpdateDepthAlignment:
     overlap_points: int
     identity_fitness: float = float("nan")
     diagonal: float = float("nan")
+    icp_ran: bool = False
+    view_ray: np.ndarray | None = None
 
     def report(self) -> dict:
-        """Pre-ICP overlap and the size of the correction, for the logs."""
+        """Pre-ICP overlap and the size of the correction, for the logs.
+
+        ``identity_fitness``: fraction of update-depth points within max_dist of the snapshot
+        render before any ICP step. ``icp_ran``: False when either cloud had < 30 points.
+        ``correction_rot_deg``; ``correction_t_frac`` = |t| / snapshot diagonal, split into
+        ``correction_t_along_frac`` (signed, along the viewing ray through the centroid of
+        the rendered overlap: depth drift) and ``correction_t_across_frac`` (across it: a
+        slide), both / diagonal.
+        """
         T = np.asarray(self.correction, float)
-        return {"identity_fitness": float(self.identity_fitness),
+        t = T[:3, 3]
+        ray = self.view_ray
+        if ray is None or not np.isfinite(ray).all():
+            along, across = float("nan"), float("nan")
+        else:
+            along = float(t @ ray)
+            across = float(np.linalg.norm(t - along * ray))
+        return {"identity_fitness": float(self.identity_fitness), "icp_ran": bool(self.icp_ran),
                 "correction_rot_deg": float(rotation_angle_deg(T[:3, :3])),
-                "correction_t_frac": float(np.linalg.norm(T[:3, 3]) / self.diagonal)}
+                "correction_t_frac": float(np.linalg.norm(t) / self.diagonal),
+                "correction_t_along_frac": along / self.diagonal,
+                "correction_t_across_frac": across / self.diagonal}
 
 
 def _identity_fitness(source, target, max_dist: float) -> float:
@@ -330,7 +346,12 @@ class MemoryMethod(PnPMethod):
                                                erode_px=0, grad_thresh=3.0), voxel)
         fitness, rmse, correction = 0.0, float("nan"), np.eye(4)
         identity_fitness = _identity_fitness(source, target, max_dist)
-        if min(len(source.points), len(target.points)) >= 30:
+        view_ray = None
+        if len(target.points):
+            centroid = np.asarray(target.points).mean(axis=0)
+            view_ray = centroid / max(float(np.linalg.norm(centroid)), 1e-12)
+        icp_ran = min(len(source.points), len(target.points)) >= 30
+        if icp_ran:
             target = estimate_normals(target, normal_radius)
             aligned = self._register_update(source, target, max_dist)
             fitness, rmse = float(aligned.fitness), float(aligned.rmse)
@@ -339,7 +360,13 @@ class MemoryMethod(PnPMethod):
         return UpdateDepthAlignment(depth=depth, rendered=rendered, renderer=renderer,
                                     fitness=fitness, rmse=rmse, correction=correction,
                                     overlap_points=len(source.points),
-                                    identity_fitness=identity_fitness, diagonal=diagonal)
+                                    identity_fitness=identity_fitness, diagonal=diagonal,
+                                    icp_ran=icp_ran, view_ray=view_ray)
+
+    def _extension_accepted(self, fitness: float, report: dict) -> bool:
+        """Whether an alignment is good enough to mesh (and merge) uncovered pixels."""
+        del report
+        return fitness >= self._extension_min_fitness
 
     def _register_update(self, source, target, max_dist: float) -> RegResult:
         """Rigidly align the update-depth cloud (``source``) to the snapshot render
@@ -354,7 +381,7 @@ class MemoryMethod(PnPMethod):
         extension = None
         capped = False
         uncovered = mask & ~alignment.rendered.hit
-        if alignment.fitness >= self._extension_min_fitness and np.any(uncovered):
+        if self._extension_accepted(alignment.fitness, alignment.report()) and np.any(uncovered):
             extension, capped = _new_surface_mesh(alignment.depth, uncovered, self._K, pose,
                                                   alignment.correction, len(mesh_snapshot.faces))
         combined = (Mesh.merged([mesh_snapshot, extension]) if extension is not None
@@ -388,7 +415,8 @@ class MemoryMethod(PnPMethod):
                 self._on_keyframe_added(value.keyframe, result, timestamp, out)
             else:
                 self._on_keyframe_too_small(result, out)
-            if value.extension is not None and value.fitness >= self._extension_min_fitness:
+            if (value.extension is not None
+                    and self._extension_accepted(value.fitness, value.alignment)):
                 self._mesh = Mesh.merged([self._mesh, value.extension])
                 out.events.append(f"surface_extended:{value.extension_faces}")
                 changed = True
