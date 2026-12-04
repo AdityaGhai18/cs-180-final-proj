@@ -131,8 +131,83 @@ first source's export. Current exports are reused; `--force` redoes them. 24 cli
 
 ## VGGT (Task G2)
 
-Placeholder: Python version, install commands, pinned commit, run command, npz keys.
+- **Licence:** the `facebook/VGGT-1B` weights are **CC BY-NC 4.0 (non-commercial)**. Research use
+  only; `meta.json` records `weights_license`.
+- **Environment:** `data/envs/vggt/.venv`, Python 3.11.14, torch 2.3.1, torchvision 0.18.1,
+  numpy 1.26.1, the repository installed with `pip install -e --no-deps`. Repository
+  `data/envs/vggt/src` = github.com/facebookresearch/vggt at
+  `a288dd0f14786c93483e45524328726ab7b1b4ce`. Weights `facebook/VGGT-1B` at revision
+  `860abec7937da0a4c03c41d3c269c366e82abdf9` in the Hugging Face cache (`model.safetensors`,
+  5,026,367,224 bytes, sha256 prefix `f164acf60724910d`), loaded local-only (`HF_HUB_OFFLINE=1`,
+  `local_files_only=True`): nothing is downloaded at run time. No `psutil` in this environment:
+  process memory is `resource.getrusage` (lifetime peak RSS).
+- **Run** (from `geometry/`):
+
+  ```
+  KMP_DUPLICATE_LIB_OK=TRUE ../.venv/bin/python scripts/ff3d/export_exp9.py   # if not done (G1)
+  data/envs/vggt/.venv/bin/python scripts/ff3d/prepass_vggt.py --exp9
+  ```
+
+  Default modes are `full` and `masked` (ruling Q51; `--modes full masked masked_blur` adds the
+  blurred variant). `--clips`, `--force`, `--smoke --cache-root DIR [--max-frames N]` work as for
+  CUT3R. `--dtype float32`, `--attention sdpa`, `--chunk-size`, `--overlap` are for checks. The
+  cache-currency check also compares dtype, attention and the requested chunking.
+- **Chunks:** windows of 24 frames overlapping by 4 (`[0,24), [20,44), ...`; the last may be
+  shorter). Each chunk is one VGGT forward over all its frames, so a chunk's poses are in its own
+  world (its first frame's camera, OpenCV axes) and its own scale. The pre-pass stores each
+  chunk's raw output for every frame it contains; it does not align anything. The main
+  environment chains the chunks: `wrap3d.ff3d_align.load_cam2world(cache)` returns every
+  available frame's cam2world in the frame-0 camera's world (a similarity per chunk pair, fitted
+  on the overlap frames' camera centres with Umeyama; when those centres are collinear or static,
+  the rotation comes from the overlap frames' own rotations and the scale from the centres or the
+  median-depth ratio). `alignment_info(cache)` gives each chunk's fit, scale and residual.
+- **Out of memory:** the device check runs one synthetic 518x518 chunk (the largest input,
+  Kubric) at 24 frames, then at 12 if 24 runs out of memory; out of memory at both, or any other
+  error, writes `runnable: false` to `data/cache/ff3d/vggt/_runnable.json` and stops (exit 2).
+  A job that runs out of memory mid-clip is rebuilt once at 12 (`meta.json` `oom_retry`,
+  `chunking` = what ran, `chunking_requested` = 24/4). Other failures are G1's: per job, recorded,
+  the sweep goes on (exit 1).
+- **Precision:** MPS, aggregator float16, camera and depth heads float32 (the repository's CUDA
+  autocast recipe, done by hand: torch 2.3.1 has no MPS autocast). The point and track heads are
+  not run.
+- **Input:** VGGT's own `load_and_preprocess_images(mode="crop")`: width 518, height rounded to a
+  multiple of 14 (anisotropic by under half a patch). 640x480 -> 518x392, 854x480 -> 518x294,
+  256x256 -> 518x518; the model sees the whole frame. `meta.json` `input_geometry`,
+  `model_view_box_orig` and `frame0_mask_fraction_in_view` as for CUT3R.
+- **npz keys** (`frames/{t:06d}.npz`, K = chunks containing frame t, ascending):
+  `chunk_ids` (K,) int32, `cam2world_in_chunk` (K,4,4) float32, `intrinsic_in_chunk` (K,3,3)
+  float32 at the model input size, `depth_median_in_chunk` (K,) float32 (median depth over the
+  frame's more confident half of pixels; used for the scale of a static camera). Frame 0 also has
+  `depth`, `conf` (H,W) at the original size (NaN outside the model's view, resampled as CUT3R's)
+  and `depth_model`, `conf_model` at the model input size. Depth is Z along the optical axis in
+  chunk 0's units. Overlap frames are rewritten when their second chunk finishes.
+- **meta.json:** `label: "offline reference"`, `chunking {size, overlap}`, `chunks` (per chunk:
+  start, end, ms, n_new, MPS memory), `frame0_pose_deviation` (VGGT's frame-0 pose is close to
+  the identity but not forced), `runtime_patches`.
+- **Timing:** a chunk's ms = PNG read + resize/normalise + upload + aggregator + heads + readback,
+  ending after `torch.mps.synchronize()`. A frame's `ms` is its first chunk's ms divided by that
+  chunk's new frames, so the per-frame times add up to the compute (overlap frames are computed
+  twice but counted once). One untimed warm-up per chunk shape per process. M4 Pro, 24 GB:
+  about 1.3 s/frame at 10 frames and 2.1 s/frame at 24 frames (518x392; global attention is
+  quadratic in the chunk length), 12-14 GB `driver_allocated_memory`.
+- **Runtime patches** (the repository is unmodified; listed in `meta.json` `runtime_patches`):
+  1. Weights loaded into `VGGT()` with `load_state_dict(strict=True)` from the local cache instead
+     of `from_pretrained`; point and track heads deleted.
+  2. Forward = `VGGT.forward` minus the point and track heads, with the float16 aggregator and
+     float32 heads described above.
+  3. Global attention in query blocks: `vggt.layers.attention.F` is a proxy whose
+     `scaled_dot_product_attention` splits the queries when the attention matrix would pass 2^29
+     elements. Exact (softmax is per query row); without it a 24-frame chunk needs a 20-35 GB
+     attention matrix. It is no slower than plain SDPA on MPS.
+  4. `DinoVisionTransformer.interpolate_pos_encoding` runs on the CPU for MPS inputs (cached per
+     shape): torch 2.3.1 has no MPS kernel for its antialiased bicubic upsample
+     (`aten::_upsample_bicubic2d_aa.out`), needed for a non-square patch grid. The result equals
+     the original's exactly. `PYTORCH_ENABLE_MPS_FALLBACK` stays off.
 
 ## MASt3R-SLAM (Task G2)
 
-Placeholder: attempt once; record "not runnable on Apple silicon" with the error if it fails.
+Not attempted. The user did not approve the install attempt, so nothing was cloned, installed or
+downloaded. Its README (`rmurai0610/MASt3R-SLAM` @ `e6f4e3d`) requires PyTorch built for a matching
+CUDA version, which Apple silicon does not have; no GPU node is used (decision-log row 9).
+`scripts/ff3d/mast3r_slam_status.py` (main environment) writes the status record
+`data/cache/ff3d/mast3r_slam/meta.json`: `runnable: null`, `status: "not attempted"`, `reason`.
