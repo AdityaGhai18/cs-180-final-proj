@@ -32,10 +32,14 @@ N_ORIENTATIONS = 24
 # fixture (blobby asymmetric mesh, 160x120): the true pose with 1%-of-diameter depth
 # noise scores fitness 0.84-0.85 / IoU 1.0; a 180-degree flipped fit scores IoU
 # 0.83-0.89 (fitness 0.57-0.96); a scaled sphere scores fitness 0.65 / IoU 0.86.
-# IoU 0.93 and fitness 0.75 sit between those with margin on both sides. Real masks
-# are noisier than the synthetic ones, so the IoU gate will likely need lowering.
+# IoU 0.93 and fitness 0.75 sat between those with margin on both sides.
+# Frozen in Task X7 Step 2: the SAM 3D build of the tuning clip
+# (asymmetric_turn_return_seed0, gt mask) registers at fitness 0.975 / IoU 0.908
+# (multistart; the model's own pose gives IoU 0.883), so the IoU gate is set just
+# below it, at 0.90. That still rejects the fixture's flipped fits (IoU <= 0.89) and
+# the sphere (0.86), with a thinner margin than before.
 FIT_MIN_FITNESS = 0.75
-FIT_MIN_IOU = 0.93
+FIT_MIN_IOU = 0.90
 
 # Outer rounds: (correspondence distance, ICP iterations) as fractions of the target extent.
 _ROUNDS = ((0.25, 10), (0.12, 10), (0.06, 10), (0.04, 10))
