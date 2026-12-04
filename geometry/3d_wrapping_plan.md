@@ -1,325 +1,249 @@
-# Experiments for real-time text-conditioned texture wrapping
+# Experiments for real-time texture wrapping
 
-Prepared 2026-11-29; revised 2026-11-29 after review, and again with the decisions from design work (decision-log rows 5 and 7–9). Status: proposed experiments, not measured results.
+This document explains what each experiment is trying to learn, how it is run and how it is scored. The [clip guide](evaluation_clips.md) lists the videos. The [README](README.md) explains how to set up and run everything. The build spec in `specs/` and the task lists in `plans/` were written for the coding agents that built this; you shouldn't need them to follow the experiments.
 
-This file is the source of truth for what each experiment tests and how it is measured. The [clip guide](evaluation_clips.md) owns the data. The [build design](specs/3d_wrapping_design.md) owns how the code is built and links back here rather than restating these rules.
+## The problem
 
-The proposals elsewhere in this repository are suggestions. None of their choices about SLAM, depth, filtering, or rendering is a requirement. This plan is a set of testable hypotheses; simple methods, negative results, and changes of direction are all useful outcomes.
+Our system takes a live camera stream, a text prompt that picks out an object ("a mug"), and a texture image. Layer 1 (`realtime_tracking/`) finds and follows the object's outline. This layer, the wrapping layer, has to paint the texture onto the object so it looks printed on: it should move, turn and bend with the object, and everything outside the object should stay untouched.
 
-The project takes a camera stream, a text description selecting an object, and a reference texture. The wrapping layer should keep that texture attached to the object's surface while preserving the surrounding video. Text selects the object; it does not currently generate the material.
+"Looks printed on" breaks down into three things we score separately:
 
-## What we want to learn
+- **Attachment.** A mark on the texture stays on the same physical spot of the object. If it slides around, the texture looks like a projection rather than a print. We call this sliding "slip".
+- **Shape.** The pattern curves and foreshortens like a real surface would.
+- **Latency.** The edit keeps up with the live video.
 
-Three properties need separate evaluation:
+There are several ways to get there, and they do different jobs. Optical flow estimates how pixels move between frames. PnP estimates an object's 3D pose from matches between known 3D points and their positions in the image. ICP aligns two 3D point clouds. Bundle adjustment refines several poses and 3D points at once. Some experiments pit these against each other; others stack them.
 
-- **Attachment:** the same texture mark stays on the same physical surface location.
-- **Shape:** the pattern bends and foreshortens convincingly around the object.
-- **Latency:** edits remain aligned with the live scene while computation is running.
+The experiments build on each other, from cheap 2D tricks to full 3D tracking:
 
-Optical flow estimates image motion. PnP estimates pose from 3D-to-2D matches. ICP aligns 3D point clouds. Bundle adjustment refines multiple poses and landmarks jointly. These are different components, so some experiments compare alternatives and others combine them.
+| # | Question | Status |
+| --- | --- | --- |
+| 1 | How far does 2D tracking alone get us? | Measured |
+| 2 | Does better geometry give a better-looking wrap? | Measured |
+| 3 | Estimate the shape once, then track its pose with PnP | Measured |
+| 4 | Is fresh depth on every frame (with ICP) better than a fixed shape? | Measured |
+| 5 | Does remembering past views help when surfaces leave and come back? | Measured |
+| 6 | Does bundle adjustment reduce drift? | Measured |
+| 7 | Can local deformation handle clothing and bending surfaces? | Not started |
+| 8 | Can the tracked 3D model replace per-frame segmentation? | Measured |
+| 9 | Can recent feed-forward 3D models replace our hand-built pipeline? | Not started |
 
-Start with fixed ground-truth or cached masks to isolate wrapping. Later, repeat with the team's segmentation methods and include every stage in end-to-end timing. Cached-mask experiments measure the wrapping layer only.
+Each write-up is in `results/expN.md`. Every decision there is marked "proposed — for team review" until the team agrees on it.
 
-## Shared infrastructure (build before the experiments)
+Throughout, simple methods winning and negative results both count as useful answers. The ideas in `PROPOSAL.md` (SLAM, depth filtering and so on) are starting points, not requirements.
 
-Several experiments depend on the same pieces. Building them once keeps comparisons fair and avoids each method carrying its own slightly different version.
+## Shared infrastructure
+
+To keep comparisons fair, every method uses the same building blocks: the same camera model, renderer, texture placement, test scenes and metrics. Otherwise a difference in, say, how the texture is placed could be mistaken for a difference in tracking.
 
 ### Camera intrinsics
 
-Experiments 2-6 and 9 need intrinsics `K`. Our public clips (TMT, DAVIS) do not come with published intrinsics that this plan has found, so every run must state where `K` came from:
+Any method that turns depth into 3D points needs the camera's intrinsics `K` (focal length and image centre). Most public clips don't publish them, so every run records where its `K` came from:
 
-1. **Checkerboard calibration** for our own recordings (OpenCV `calibrateCamera`), with focus, zoom, and lens locked. Store as `data/calib/<camera>.json` with `fx, fy, cx, cy, width, height` and distortion coefficients.
-2. **Estimated on the first frame** for public clips, using a model that predicts focal length or field of view, such as MoGe, Depth Pro, or UniDepth (verify the current checkpoints and licenses). Use one estimate per clip; do not re-estimate per frame.
-3. **Fallback guess** of a 60° horizontal field of view, marked as a guess in the run log.
+1. **From the dataset**, for synthetic scenes, YCB-Video and Kubric, which know their cameras.
+2. **Estimated from the first frame**, for TMT, POT-280 and DAVIS. Depth Pro predicts a focal length along with depth; we use one estimate per clip.
+3. **A guess** of a 60° horizontal field of view, used only as a fallback and labelled as a guess.
 
-Set `cx, cy` to the image center unless calibrated. Scale `K` when resizing frames. As a control, rerun one Experiment 3 clip with the focal length perturbed by ±20%. For a small or distant object, PnP's pose is fairly tolerant of focal-length error, because focal length and object distance partly trade off; measure how tolerant it is here rather than assuming.
+The image centre is the principal point unless the camera was calibrated. As a check, Experiment 3 reruns a few clips with the focal length off by ±20% to see how much a wrong `K` hurts.
 
-Datasets with known cameras (synthetic scenes, YCB-Video, Kubric) use their own `K`, logged as `dataset`.
-
-**Depth and focal length must agree.** A metric depth model's output depends on the focal length it assumes. Whenever a run unprojects depth with a `K` other than the one the depth model used, rescale the depth to that `K` (for Depth Pro, `Z ∝ f`), so unprojection and pose estimation share one focal length. The ±20% control then measures what a wrong `K` does to the whole pipeline, not to PnP alone.
+Depth and focal length have to agree. A metric depth model's output depends on the focal length it assumed (Depth Pro's depth scales linearly with it), so when a run uses a different `K` from the one the depth model used, it rescales the depth to match.
 
 ### Renderer
 
-Experiments 2-6 render a persistent surface at an estimated pose with a depth buffer. All methods should share one renderer so rendering differences are not mistaken for tracking differences.
-
-Everything runs on the Apple-silicon Mac, including the live demo (decision-log row 9), so CUDA-only rasterizers such as nvdiffrast are out. The starting renderer is Open3D's CPU ray caster (`RaycastingScene`), which returns exact hits, triangle ids and normals with little code (decision-log row 5). Fallbacks if it is too slow: a PyTorch z-buffer rasterizer, or OpenGL through moderngl.
-
-The renderer outputs, per pixel, the object-frame coordinate, the surface normal, and depth. Texture lookup (initial-image projection or triplanar) happens in a separate shared step.
+Most 3D methods need to draw their model of the object at a given pose and read back, for each pixel, which surface point it hits, that point's normal and its depth. All methods share one renderer: Open3D's CPU ray caster. Everything runs on an Apple-silicon Mac, including the live demo, so CUDA-only renderers are out (decision-log rows 5 and 9).
 
 ### Texture placement
 
-Every method starts from the same placement, so placement differences cannot masquerade as tracking differences. A pixel `p` in the initialization frame gets the texture coordinate `uv(p) = (p − anchor) / tile_px`. `anchor` is the initial mask's centroid and `tile_px = diag(initial mask bbox) / 4`. Both are fixed per clip and never recomputed from later frames.
+Every method starts with the texture in the same place. On the first frame, a pixel `p` gets texture coordinate `uv(p) = (p − anchor) / tile_px`, where `anchor` is the centre of the object's mask and `tile_px` is a quarter of the mask's bounding-box diagonal. So the texture repeats about four times across the object. Both values are fixed for the whole clip.
 
-Coordinates are unwrapped: wrap-around happens only at texture lookup. 2D methods transport `uv` through time. 3D methods compute it by projecting a surface point through the initialization camera, which reproduces the same placement. Under this projection mapping, a surface point not visible in the initialization frame has no coordinate and is invalid. Triplanar mapping (Experiment 2) instead uses object-frame position divided by one tile's world size, `λ = L / 4`, where `L` is the method's reference-cloud diagonal.
+Methods differ in how they carry these coordinates forward. 2D methods move them with the image. 3D methods attach them to the object's surface in one of two ways:
+
+- **Projection mapping** projects each surface point back into the first frame and reads its coordinate there. It reproduces the first-frame placement exactly, but a surface point that wasn't visible in the first frame has no coordinate.
+- **Triplanar mapping** derives coordinates from the point's 3D position on the object, so every point has one. The tile size is a quarter of the object's size.
+
+Methods return coordinates, not pixels. One shared step does the texture lookup, shading and compositing, so every method's output is drawn the same way.
 
 ### Synthetic scenes
 
-The synthetic scenes are the only source of dense ground truth for texture coordinates and pose (TMT provides planar corners only). Build them once and use them in Experiments 2-6, not just Experiment 2:
+Our rendered scenes are the only clips where we know the true texture coordinate and pose at every pixel, so most of the precise scoring happens on them. They include:
 
-- a plane, a cylinder, and an asymmetric curved object, each with a well-textured original material and a low-texture variant (PnP's expected failure mode);
-- known camera intrinsics and object/camera trajectories: translation, turntable rotation, rotation followed by a return to the starting view, a tilting plane, a camera rotating about its own optical center (a deliberately degenerate case for Experiment 6), and a static scene with a moving light (a stand-in for the unrecorded `stationary_lighting` clip);
-- for Experiments 5, 6 and 8: longer (300-frame) versions; a turn far enough (0→150°→0°) that surfaces leave view and return; and an opaque card sweeping in front of the object, partially and then completely (stand-ins for the unrecorded `rigid_turn_return` and `rigid_occlude_return` clips);
-- for Experiment 7: a textured sheet bending gently, and a second sheet that forms a fold with self-occlusion (stand-ins for `cloth_gentle_bend`);
-- rendered frames of the original material, ground-truth texture-coordinate and object-coordinate maps, masks, depth, and poses.
+- a plane, a cylinder and an asymmetric curved object, each with a well-textured material and a low-texture version;
+- motions: sliding sideways, spinning on a turntable, turning away and back, tilting, and a camera rotating in place (a deliberately hard case for Experiment 6);
+- a still scene under a moving light;
+- 300-frame clips where the object turns 150° away and back, or passes behind a card;
+- a sheet that bends gently and one that folds over itself (Experiment 7).
 
-The same renderer can produce these frames, as long as evaluated methods receive only the RGB frames, masks, and `K`, never the ground-truth depth or pose unless that is the control being tested.
+Each scene is rendered with two random seeds. Methods see only the video frames, masks and `K`, never the true depth or pose, unless a run is a labelled control that tests exactly that.
 
 ### Metric definitions
 
-Every metric below is computed on original frames and must not depend on the method being evaluated.
+All metrics are computed on the original video frames, and none of them uses the method being scored.
 
-- **Surface-marker slip (attachment).** For each annotated landmark `j`, read the method's texture coordinate at the landmark's pixel when it is first annotated, `c_j = coord_t0(p_j(t0))`. At later annotated frames, the error is `|| coord_t(p_j(t)) - c_j ||`, measured in texture-tile units (1.0 = one tile width). Report median and p95 over visible landmarks and frames, plus the fraction of visible landmarks with no valid coordinate. A landmark whose first-frame coordinate is missing counts as missing for that run. On scenes with dense ground truth, also report the image-space distance, in pixels, from the true landmark position to where the method places `c_j`.
-- **Pattern distortion (shape).** Only where dense ground-truth coordinates exist (synthetic scenes, YCB-Video, Kubric). Compute the local 2x2 Jacobian of the texture-coordinate map for both the method and ground truth. Report the median and p95 of `|log(det J_method / det J_true)|` (area stretch) and of the ratio of singular-value ratios (anisotropy). On real footage, the numbered grid gives qualitative distortion only.
-- **Valid coverage.** `|valid ∩ mask| / |mask|` per frame; report the mean and the fraction of frames below 0.5. Frames where tracking is declared lost count as 0. With dense ground truth, also report coverage restricted to pixels whose true coordinate exists, so methods are neither rewarded nor penalized on surfaces that had no coordinate to begin with.
-- **Held-out landmark reprojection error.** Withhold about 20% of tracked landmarks from pose estimation and bundle adjustment; report their reprojection error in pixels.
-- **Pose error.** Where ground-truth pose exists (synthetic, YCB-Video, Kubric, turntable clips), compare motion relative to the initialization frame, `ΔT_t = T_t · T_0⁻¹`, so the method's and the dataset's object frames never need to match. Rotation error is the angle of `ΔR_estᵀ ΔR_gt` in degrees. Translation error is `‖s·Δt_est − Δt_gt‖` as a fraction of the object's diameter, where `s` is the median ratio of true to method depth on the initial mask, fixed once per run and logged.
-- **Texture jumps.** With dense ground truth, frames where the median per-pixel coordinate error inside the mask rises by more than 0.05 tiles from the previous frame. With landmarks only, frames where median landmark slip rises by more than 0.05 tiles between consecutive annotated frames. Report the count per 100 frames.
-- **Preservation.** Pixels outside the mask must be unchanged; count changed pixels per run (expected 0).
+**Core metrics**, used everywhere:
 
-Further metrics used from Experiment 4 on:
+- **Slip (attachment).** Pick a landmark on the object. On the first frame, read the texture coordinate the method puts there. On later frames, find the landmark again and measure how far the method's coordinate has moved from that first value, in texture tiles (1.0 = one tile width). We report the median and the 95th percentile, plus the fraction of visible landmarks where the method has no coordinate at all. On scenes with dense ground truth we also report the same error in pixels.
+- **Distortion (shape).** Only where true coordinates exist at every pixel. We compare how much the method's texture locally stretches and squashes against the truth.
+- **Coverage.** The fraction of the object's mask where the method produces a valid coordinate. Frames where the method says it has lost track count as zero. A method that shows nothing can't drift, so coverage keeps that from looking like success.
+- **Held-out reprojection error.** About 20% of tracked points are kept out of pose estimation. We then check how far off the method predicts them, in pixels. This catches methods that fit their own inputs well but get the pose wrong.
+- **Pose error.** Where the true pose is known, the rotation error in degrees and the translation error as a fraction of the object's size. Both are measured relative to the first frame, so the method and the dataset don't need to agree on where the object's origin is.
+- **Texture jumps.** Frames where the texture suddenly shifts by more than 0.05 tiles, per 100 frames.
+- **Preservation.** The number of changed pixels outside the object. It should be zero.
 
-- **Geometry stability (Experiment 4).** For methods that use fresh depth: at each landmark with valid depth, the object-frame 3D position implied by that frame's depth and pose. Report the median over landmarks of its standard deviation over time, as a fraction of the object's diameter. A bounding-box size is not used, because it changes with viewpoint even for a rigid object.
-- **Rotation about a symmetry axis.** Where the object's symmetry axis is known (synthetic cylinder; YCB-Video objects whose BOP model info lists a continuous symmetry), split the rotation error into its twist about the axis and the remaining swing, and report both.
-- **Reappearance and recovery (Experiment 5).** A landmark reappears when it is visible again after at least 10 consecutive hidden frames. Reappearance error is its slip over the first 5 visible frames after return. Recovery time is the number of frames until its slip falls below 0.1 tiles; report the median and the fraction not recovered within 30 frames.
-- **Update discontinuity (Experiments 5 and 6).** Texture jumps counted separately on frames where an asynchronous update or optimization result was integrated and on all other frames.
-- **Compute budget.** Total milliseconds spent in all of a method's work, foreground and background, per 100 frames. Schedules are compared at matched budgets (within 10%).
-- **Foldovers (Experiment 7).** Triangles whose image orientation has flipped relative to the first frame, per frame.
-- **Coordinate jitter (Experiment 7, DensePose).** The median over landmarks of the frame-to-frame change in coordinate at the landmark's true position. An attached method has near-zero jitter; a per-frame predictor may not.
-- **Mask J&F (Experiment 8).** Layer 1's definition: region IoU and boundary F-measure at a tolerance of 0.8% of the image diagonal, against DAVIS ground truth, on the frames a method shows.
-- **Occlusion error duration (Experiment 8).** On scenes with a known occluder, the number of consecutive frames in which more than 5% of the occluded part of the object is still marked valid.
-- **Memory (Experiment 9).** Peak process memory and peak GPU-driver memory per run.
+**Experiment-specific metrics:**
+
+- **Geometry stability** (Exp 4): how much a landmark's 3D position on the object wobbles over time when depth is re-estimated every frame.
+- **Twist and swing** (Exp 4): for symmetric objects, rotation error split into the part about the symmetry axis, which shape alone can't pin down, and the rest.
+- **Reappearance and recovery** (Exp 5): when a landmark comes back after at least 10 hidden frames, its slip over the next 5 frames, and how many frames until its slip drops below 0.1 tiles.
+- **Update discontinuity** (Exps 5 and 6): texture jumps on frames where a background update landed, counted separately from other frames.
+- **Compute budget** (Exps 5 and 6): total milliseconds of work, foreground and background, per 100 frames. Methods with update schedules are compared at matched budgets (within 10%).
+- **Foldovers and coordinate jitter** (Exp 7): mesh triangles that flip over, and how much a per-frame predictor's coordinates shake from frame to frame.
+- **Mask J&F** (Exp 8): layer 1's mask-quality score (overlap plus boundary accuracy) against DAVIS ground truth.
+- **Occlusion error duration** (Exp 8): how many frames in a row more than 5% of a hidden part of the object is still drawn.
+- **Memory** (Exp 9): peak memory per run.
 
 ### Ground-truth sources
 
-Real-clip landmarks come from existing labels where possible, so experiments do not wait on manual annotation (decision-log row 8). In order of strength:
+To avoid hand-labelling, real clips use existing labels (decision-log row 8). From strongest to weakest:
 
-1. **Exact:** our synthetic scenes; YCB-Video, whose meshes and per-frame 6D poses give dense true coordinates when rendered; Kubric MOVi; and for planar targets, the TMT and POT-280 labelled corners plus points mapped through each frame's corner homography. On a curved target, only the corners themselves count.
-2. **Human, flow-assisted:** TAP-Vid-DAVIS point tracks on our DAVIS clips, keeping only tracks that start inside the target's mask. Annotators used optical flow, which slightly favours flow-based methods; note this beside those results. Flag a clip as weak when fewer than 5 tracks land on the target.
-3. **Pseudo:** CoTracker3 tracks, for clips with nothing else (currently the TMT mug), kept only if a reverse-time pass returns within 2 px. Measure CoTracker3's error against TAP-Vid's human tracks first and print it beside every pseudo-labelled result.
+1. **Exact.** Our synthetic scenes, YCB-Video (render its mesh at the true pose) and Kubric. Also the labelled corners of the flat TMT and POT-280 objects, plus points mapped between those corners. On the curved mug only the corners count.
+2. **Human, flow-assisted.** TAP-Vid-DAVIS point tracks, keeping only those that start on our target. The annotators used optical flow as a guide, which may slightly favour flow-based methods, so we note it beside those results. A clip with fewer than 5 tracks on the target is flagged as weak.
+3. **Pseudo-labels.** CoTracker3 tracks, only where nothing else exists (the TMT mug). A track is kept only if running it backwards returns to within 2 px of where it started. We measured CoTracker3's error against TAP-Vid's human tracks and print that error beside every pseudo-labelled result.
 
-**Independence rule.** No ground-truth source may be a component of the method it scores. A mask derived from the same labels used for scoring (for example, the TMT corner quadrilateral) is a labelled control, never a headline number.
-
-**Optional manual annotation.** For spot checks and for our own recordings, a person clicks about 10 well-spread, identifiable surface landmarks every 5 frames (every frame for clips under 50 frames), marking each as visible, occluded, or out of frame. A tracker may propose positions, but a person verifies each one, and that tracker must not be the one used by the method under test.
-
-Every landmark set, whatever its source, is stored as JSON under `geometry/annotations/` with the clip's identity and frame indices, its source, its strength (exact, human, human flow-assisted, or pseudo), and who or what produced it. Results always show the strength.
+A ground-truth source may never be part of the method it scores. A mask built from the same corners we score against is therefore only a labelled control, never a headline number. Landmark files live in `geometry/annotations/` and record their source and strength.
 
 ## Experiment 1: How far can 2D tracking get us?
 
-**Research rationale.** Accurate image motion can make a pattern appear attached without reconstructing the object. This is the baseline that explicit 3D geometry must improve upon.
+If we can follow image motion well enough, the texture might look attached without any 3D reconstruction. This is the baseline every 3D method has to beat.
 
-**Implementation.** Initialize a map from object pixels to reference-texture coordinates. Compare the existing bounding-box compositor against:
+We compare three ways of moving the texture with the image against the bounding-box compositor layer 1 already has:
 
-1. A single homography estimated with RANSAC from tracked image features.
-2. A triangle mesh whose vertices follow tracked features, interpolating texture coordinates inside each triangle.
-3. Dense optical flow transporting texture coordinates throughout the visible object.
+1. One homography (a flat perspective warp) fitted to tracked feature points.
+2. A triangle mesh whose corners follow tracked points, with the texture interpolated inside each triangle.
+3. Dense optical flow (DIS or Farneback), which moves every pixel's coordinate.
 
-Start sparse tracking with OpenCV `goodFeaturesToTrack` and `calcOpticalFlowPyrLK`; use DIS or Farneback as an initial dense-flow implementation. Compute motion on original camera frames, never the edited video. OpenCV's [optical-flow tutorial](https://docs.opencv.org/4.x/d4/dee/tutorial_optical_flow.html) documents sparse and dense tracking.
+Dense flow pulls coordinates backwards: for each pixel in the new frame, it looks up where that pixel came from in the previous frame. Pushing coordinates forward instead leaves holes. We always resample the original texture, never the previous output, so the image doesn't blur over time.
 
-Transport coordinates by backward warping: compute flow from frame t to frame t−1, then for each pixel in frame t, read frame t−1's coordinate at the flow-displaced location (`coord_t(p) = coord_{t−1}(p + flow_{t→t−1}(p))`). Forward-pushing coordinates from t−1 into t leaves holes and collisions. Sample the original texture each frame using the transported coordinates. Repeatedly warping previously rendered RGB would accumulate blur. Preserve unwrapped coordinates when repeating a tile so interpolation across the tile boundary does not average incompatible values. Maintain a validity mask; reject out-of-bounds samples, failed tracks, and inconsistent forward/backward matches. Newly exposed pixels are initially unknown.
+**Scored on:** slip, distortion, coverage and runtime, with the same placement, masks and shading for every method.
 
-**Compare and measure.** Use identical initial texture placement, masks, and shading. Measure surface-marker slip, pattern distortion, valid coverage, and runtime. A homography is an appropriate control for planar targets; curved objects reveal whether local warps help. Tracking drift and occlusion are separate failure modes from a homography's inability to represent general nonplanar motion.
+## Experiment 2: Does better geometry give a better-looking wrap?
 
-**Decision.** If local 2D warps already work well, retain them as a serious candidate and investigate only the cases where geometry adds value.
+Detailed predicted depth might curve the texture more realistically, but noisy depth might make it worse than a smooth approximation. This experiment separates shape from tracking: each candidate shape is rendered at the true pose of a later frame, so tracking errors can't creep in.
 
-## Experiment 2: Does better geometry produce better wrapping?
-
-**Research rationale.** Detailed depth may improve curvature, but unstable or inaccurate detail can harm texture placement. A smooth approximate surface might be sufficient.
-
-**Implementation.** Begin with still images and controlled poses. Compare a plane, a fitted cylinder or ellipsoid, predicted depth, and known geometry using the shared synthetic scenes. Hold tracking out of this experiment initially.
-
-For depth-based geometry, take `K` from the shared intrinsics step and unproject pixels using `X = Z * inverse(K) * [u, v, 1]`. Connect neighboring samples into triangles, dropping triangles crossing the mask boundary or large depth discontinuities. The repository's normalized relative-depth visualization is not suitable as metric geometry.
-
-Compare initial-image texture projection with object-space triplanar mapping. Triplanar mapping samples the texture along three coordinate planes and blends using surface normals. Keep the texture origin, scale, and object frame fixed. Do not recompute texture scale from each frame's visible bounding box.
-
-On the synthetic plane, cylinder, and asymmetric curved object, render both the original material and the desired replacement to obtain a true target. Synthetic scenes are diagnostic controls, followed by real footage for generalization (YCB-Video, where true pose and geometry exist).
-
-Holding tracking out means rendering each geometry at the true pose of a later frame. Before that, scale predicted geometry to the true size using the median depth ratio on the initial mask: a real pipeline estimates pose in its own units, so absolute scale does not matter there, and without the alignment this experiment would measure the depth model's metric accuracy instead of shape. Report unscaled results as a secondary row.
-
-For the quantitative replacement-image error, the true target for each mapping is the shared texture lookup and shading applied to the true coordinates for that mapping. Shading and sampling are then identical, and the error reflects geometry and mapping only. The physically shaded replacement render is a visual reference. On real clips without true pose, show numbered-grid panels at virtual novel views (each geometry rotated ±15° and ±30°), because at the initialization frame itself projection mapping looks identical for every geometry.
-
-**Compare and measure.** Use a numbered grid to inspect curvature, spacing, and stretching. With known geometry, measure texture-coordinate or replacement-image error on visible surfaces. Compare geometry choices under the same mapping, then mapping choices under the same geometry.
-
-**Decision.** If simple geometry matches predicted depth visually, it becomes an inexpensive baseline. If correct geometry still looks poor, fix mapping or shading before adding more tracking complexity.
+We compare a plane, a fitted cylinder or ellipsoid, a mesh from predicted depth, and the true shape. We also compare projection mapping with triplanar mapping. Predicted shapes are scaled to the true size first, so the experiment measures shape rather than the depth model's sense of absolute distance. The error is measured on the rendered replacement texture against a true target drawn the same way. On real clips without true pose, we show numbered-grid images from rotated viewpoints instead.
 
 ## Experiment 3: Estimate shape once, then track pose with PnP
 
-**Research rationale.** A rigid object's shape stays fixed. Reconstructing it every frame may spend computation introducing inconsistencies that a persistent model avoids.
+A rigid object's shape doesn't change, so re-estimating it every frame wastes work and may add wobble. Here we build the shape once and only track its pose.
 
-**Implementation.** On initialization, obtain a mask, depth, and camera intrinsics (from the shared intrinsics step; log which source). Build a coarse surface and select approximately 100-300 spatially distributed image features inside an eroded mask. Store each feature's 3D location from the initial depth.
+On the first frame we take the mask, predicted depth and `K`, build a mesh, and pick 100–300 feature points spread across the object, each with a 3D position from the depth. On every later frame we track those points in the image and solve for the object's pose with OpenCV's `solvePnPRansac`. We then render the fixed mesh at that pose and keep only the part inside the current mask. If too few points match or the fit is poor, the method declares the object lost rather than drawing a confidently wrong texture.
 
-Track the features on later original frames. Estimate object-to-camera rotation and translation with `solvePnPRansac`, then refine on accepted correspondences. PnP needs enough reliable matches, not a match for every object pixel. Render the fixed surface with the shared depth-buffered renderer, intersecting its coverage with the current segmentation mask. (Experiment 8 tests whether that per-frame mask is needed at all.) [OpenCV PnP documentation](https://docs.opencv.org/4.x/d5/d1f/calib3d_solvePnP.html)
+An optional variant refines each pose by directly comparing pixel brightness between the first frame and the current one. This is "photometric" alignment, as in LSD-SLAM and DSO. It may help on objects with few corners but expects steady lighting.
 
-Optional variant, **photometric refinement**: after PnP, refine the pose by directly minimizing the intensity difference between the reference frame's object pixels, moved through the fixed surface and the current pose estimate, and the current frame. This is the "direct" alignment used by systems such as LSD-SLAM and DSO, here applied to a single object with a few Gauss-Newton steps on the 6-DoF pose. It can help on objects with few trackable corners but needs roughly constant lighting; compare it with plain PnP on `car-shadow` and the stationary-lighting clip to see where it breaks.
+**Controls:** the same tracker with the true shape, to separate tracking errors from depth errors; and the ±20% focal-length check from "Camera intrinsics".
 
-Begin with calibrated footage and a metric-depth checkpoint to reduce ambiguity. [Depth Anything V2 supplies separate metric models](https://github.com/DepthAnything/Depth-Anything-V2/blob/main/metric_depth/README.md?plain=1). The current relative checkpoint cannot be interpreted directly as camera-space distance. Consistent geometry matters more than recovering absolute meters.
+A limitation shows up here and carries through later experiments. PnP only knows the surface it saw in the first frame. When the object turns and new surface comes into view, that surface has no geometry and no texture coordinates. Experiment 5 tries to grow the model to cover it.
 
-Log inlier count, reprojection error, track survival, pose, and runtime. Declare tracking loss when confidence is inadequate rather than silently displaying a confidently wrong wrap. Record any freeze, fallback, or suppressed rendering as part of output coverage and latency.
+## Experiment 4: Fresh depth and ICP versus a fixed shape
 
-**Compare and measure.** Compare against Experiment 1 during translation and moderate rotation. Evaluate PnP using known geometry as an additional control to separate tracking errors from depth errors.
+Re-estimating depth on every frame could help when the object has few trackable features, and could reveal new surface. It could also make the object wobble as the depth predictions change from frame to frame.
 
-**Decision.** Pursue this route if attachment improves at a modest per-frame cost. Large rotations exposing unseen surfaces motivate keyframes, rather than treating missing coverage as merely a pose-estimation failure.
+Each frame, we predict depth, turn the object's pixels into a point cloud, and align it to the reference with ICP, starting from the previous pose. We run two separate comparisons:
 
-## Experiment 4: Fresh depth and ICP versus a persistent shape
+- **Pose:** PnP against several kinds of ICP, all drawing the same fixed shape.
+- **Shape refresh:** a fixed shape against one rebuilt from fresh depth, with the pose method held fixed.
 
-**Research rationale.** Fresh depth could help when image features are weak and could reveal new surfaces. It could also make the object wobble as depth predictions change.
+The ICP variants include colored ICP, which uses colour as well as shape. Plain ICP can slide along flat or symmetric surfaces such as a mug's body, because shape alone doesn't fix the rotation there. The TMT mug is the clearest test of this. We also try ICP that may rescale the cloud, with and without a Kalman filter that smooths the scale over time.
 
-**Implementation.** Predict depth on each processed frame, unproject masked pixels, remove uncertain boundaries, and downsample to a few thousand points. Align against the reference object or a reliable keyframe with ICP. Initialize from the previous pose or a PnP estimate; ICP is a local refinement requiring an approximate alignment. [Open3D ICP tutorial](https://www.open3d.org/docs/release/tutorial/pipelines/icp_registration.html)
+## Experiment 5: Surface memory and adaptive updates
 
-Separate two comparisons:
+A surface that leaves view and comes back is a harder test than smooth frame-to-frame motion. When it returns, the texture should land in exactly the same place.
 
-- **Pose estimation:** PnP versus ICP, rendering the same fixed reference surface.
-- **Geometry refresh:** fixed versus updated geometry, keeping the pose estimator fixed.
+We compare three ways of remembering the object:
 
-Include **colored ICP** (Open3D `registration_colored_icp`), which adds a color term to the geometric one. Plain geometric ICP can slide along flat or rotationally symmetric surfaces, such as a car door or a mug's body, because geometry alone does not pin the pose there. The TMT rotating mug is the clearest test of this: texture features break the mug's symmetry for PnP, while geometric ICP has little to lock onto. Expect PnP and geometric ICP to disagree most on that clip, and report rotation about the symmetry axis separately.
+- **`prev_only`**: Experiment 3 unchanged, tracking from one frame to the next.
+- **`anchor0`**: keeps the first frame's feature descriptors and uses them to find the object again after losing it.
+- **`keyframes`**: keeps up to 8 snapshots of the object from different views. When new surface appears, it estimates that surface's depth, aligns it to the existing model and adds it.
 
-Also compare rigid ICP against alignment permitting a scale correction. Scale freedom can compensate for some depth drift, but can also shrink a cloud to fit partial overlap. Log scale and overlap alongside residual error; low registration error alone is insufficient.
+New surface gets triplanar coordinates, since projection from the first frame can't reach it. Keyframe updates are expensive, so they run in the background. We compare updating every N frames with updating only when tracking looks shaky (few matched points, rising error, or the model covering too little of the mask). The schedules are compared at the same total compute cost.
 
-Relative inverse-depth errors are not all uniform scale errors. A conversion such as `Z = 1 / (a*d + b)` includes an offset whose changes can distort shape. Do not assume a one-dimensional scale filter fixes all instability.
+## Experiment 6: Bundle adjustment
 
-If depth jitter limits performance, compare independent image-depth predictions with the experimental streaming mode of [Video Depth Anything](https://github.com/DepthAnything/Video-Depth-Anything). Its authors report a gap between streaming and offline inference; benchmark the mode actually used in the live pipeline.
+Frame-by-frame pose estimates pile up small errors, and the first depth map is never perfect. Several views of the same surface carry information that a single frame lacks.
 
-**Compare and measure.** Measure attachment, geometry stability on persistent landmarks, pose error where available, coverage, and stage latency. A visible point cloud's bounding-box size can change with viewpoint even for a perfectly rigid object, so it is not a sufficient scale-stability metric.
+Bundle adjustment uses that information. Each tracked point has an estimated 3D position and each frame has an estimated pose; bundle adjustment nudges them all together so the points land as close as possible to where they were actually seen in each image. It needs existing tracks and a starting guess, so it refines the tracker rather than replacing it.
 
-**Decision.** Keep fresh depth when its coverage or tracking benefit outweighs jitter and cost. A negative result would support sparse geometry updates.
+We compare three conditions on the same tracks:
 
-## Experiment 5: Surface memory and adaptive geometry updates
+1. No bundle adjustment.
+2. **`pose_window`**: re-optimise only the recent poses, with the 3D points fixed. This is a control that adds solving effort without the joint refinement.
+3. **`joint`**: optimise the recent poses and the 3D points together, optionally pulled toward the original depth.
 
-**Research rationale.** A surface disappearing and returning tests persistent attachment more strongly than short adjacent-frame motion. Expensive updates may be most valuable when visibility or confidence changes.
+We vary the window size, how often it runs and a time cap per solve. A lower fitting error is not enough to count as a win: we also count texture jumps when a solve lands, because a visibly jumping texture is worse than a slightly wrong one.
 
-**Implementation.** Compare previous-frame-only tracking, a permanent first-frame anchor, and several reliable keyframes storing descriptors, landmarks, poses, and texture coordinates. Recover existing coordinates when a previously seen surface returns. For a genuinely new surface, estimate geometry, align it into the persistent object frame, and extend the model only after a reliable pose is available.
-
-Track valid coverage and uncertainty. Never-seen surfaces require new observations or a shape prior; SLAM cannot recover them from missing correspondences alone. Repeated material tiles can be assigned in object coordinates when new geometry arrives, but this does not guarantee a seamless atlas for arbitrary logos or one-off images.
-
-Compare fixed-frequency depth/keyframe updates with updates triggered by few pose inliers, rising reprojection error, or low model coverage. Choose thresholds on development clips and freeze them for evaluation. Compare schedules at similar measured compute budgets, not merely equal model-call counts.
-
-Every asynchronous result retains its source-frame timestamp and pose. Integrate delayed geometry using the frame it describes, then render it at the current pose. Measure actual device contention; background work is not free.
-
-**Compare and measure.** Measure reappearance alignment, recovery time, valid coverage, number and cost of updates, and capture-to-display latency. Use genuine return-to-view footage; repeated copies of a short clip introduce discontinuities rather than meaningful long-term tracking.
-
-**Decision.** Retain adaptive updates if they improve quality at matched cost, or reduce cost at matched quality. This is a research hypothesis, not an established novelty claim.
-
-## Experiment 6: Bundle adjustment for drift and geometry refinement
-
-**Research rationale.** Per-frame pose estimates can accumulate error, and the first depth map can be imperfect. Several views of the same surface provide constraints that one frame cannot. Bundle adjustment tests whether occasionally reconciling those views improves attachment enough to justify its cost.
-
-In plain English: each tracked point has a proposed 3D position, and each frame has a proposed object pose. Bundle adjustment adjusts them together so the points project as closely as possible to where they were observed. It requires existing tracks and an initialization; it is not a standalone depth or texture generator. The [Ceres tutorial](https://github.com/ceres-solver/ceres-solver/blob/master/docs/source/nnls_tutorial.rst) provides the standard formulation.
-
-**Implementation.** Build on Experiment 3 and the keyframe bookkeeping in Experiment 5. Start with a small bounded set, for example 3-5 active keyframes and 100-300 persistent landmarks. Store original-frame observations, visibility, correspondence confidence, and initial depth estimates.
-
-Minimize a robust reprojection objective over visible observations:
-
-```text
-sum over observed (frame t, landmark i):
-    weight[t,i] * robust_loss(
-        || project(K, R[t] * X[i] + translation[t]) - observed_pixel[t,i] ||^2
-    )
-    + optional depth/shape priors
-```
-
-`X[i]` is a point in the persistent object frame; each pose maps that frame into the camera. Use robust losses and reject mismatches and observations of hidden points. Begin with intrinsics fixed. Calibrate or estimate them separately rather than optimizing every unknown at once.
-
-Fix a reference pose and the global scale, or impose equivalent constraints, so the optimization cannot change coordinate systems arbitrarily. Keep the map anchored when old frames leave the active set. A first implementation can retain fixed reference landmarks or boundary poses; a more complete sliding-window implementation can preserve information through marginalization.
-
-Compare three conditions with the same tracks, initialization, and renderer:
-
-1. **No bundle adjustment:** ordinary tracking and per-frame pose estimation.
-2. **Windowed pose refinement:** optimize recent poses while holding landmarks fixed. Shared landmarks alone do not couple these pose variables; use this as a control for additional pose-solving effort. Temporal priors, if used, must be reported separately.
-3. **Joint bundle adjustment:** optimize recent poses and shared 3D landmarks, optionally with depth/shape priors to discourage implausible geometry.
-
-Then vary optimization frequency, window size, and a fixed iteration or time budget. All updates use frames available by the output timestamp. Full-clip optimization may be reported separately as an offline reference, never as a live result.
-
-Keep texture coordinates attached to persistent surface identities during optimization. If geometry changes, update its associated mesh consistently. Do not reset the texture origin or rescale the object after each solve. Count visible texture jumps caused by optimization; a lower reprojection error can coexist with worse visual continuity.
-
-**Compare and measure.** Evaluate accumulated pose drift, texture slip, return-to-view error, held-out landmark reprojection error, optimization time, p95 display latency, and texture discontinuities when an update arrives. Training-observation reprojection error alone would favor the more flexible optimizer.
-
-Degenerate motion matters, but an object rotating is not the degenerate case. An object turning in place is equivalent to the camera orbiting it, which gives parallax and constrains the landmarks' 3D positions well, so turntable clips are a good test for bundle adjustment. The weak cases are a camera rotating about its own optical center while the object stays still, very small total rotation, and rotation about the symmetry axis of a texture-poor object. Include turntable rotation and translation, the synthetic optical-center-rotation control, and depth priors or known-geometry controls.
-
-**Decision.** Bundle adjustment belongs in the write-up even if it is too expensive or provides little improvement. The result should explain its quality/latency tradeoff and conditions of success. Until implemented and measured, label it as planned and leave result cells empty.
+An object turning in place is a good case for bundle adjustment, because it gives the same parallax as a camera orbiting the object. The hard cases are a camera rotating about its own centre and a texture-poor object spinning about its symmetry axis. The synthetic scenes include both.
 
 ## Experiment 7: Local deformation for clothing and flexible surfaces
 
-**Research rationale.** A single rigid pose cannot describe bending sleeves or fabric. Test whether inexpensive local flexibility is enough before attempting full deformable 3D reconstruction.
+A single rigid pose can't describe a bending sleeve. This experiment tests whether cheap local flexibility is enough before trying full deformable 3D reconstruction.
 
-**Implementation.** Start with the triangle mesh in Experiment 1. Give vertices persistent texture coordinates and fit their image positions to tracks while penalizing excessive stretching, sudden motion, and triangle flips. Compare a global rigid model, unconstrained local motion, and regularized local motion. A later extension can initialize vertices in 3D and encourage neighboring regions to remain approximately rigid.
+We start from Experiment 1's triangle mesh. Each vertex keeps its texture coordinate and follows tracked points, with penalties for stretching, sudden jumps and triangles flipping over. We compare a rigid model, unconstrained local motion and regularised local motion on the synthetic bending and folding sheets and the DAVIS `lab-coat` garment.
 
-Begin with a gently bending sheet or shirt panel. Strong folds and self-occlusion require explicit visibility handling; smoothness alone cannot resolve them. Track appearance on the original footage.
-
-For garments on people, add **DensePose** as a learned control. DensePose predicts, for each pixel of a person, a coordinate on a standard body surface, which is directly a per-pixel texture-coordinate map and needs no tracking. It describes the body, not the garment, so loose clothing that hangs away from the body will be mapped as if it were skin-tight; that gap is itself worth measuring. Verify the current implementation, its license, and whether it runs on macOS or only on the GPU node.
-
-**Compare and measure.** Evaluate surface attachment, pattern stretching, triangle foldovers, coverage, and runtime. Keep the rigid-object conclusions separate from conclusions about deforming material. For DensePose, also report per-frame coordinate jitter, since it predicts each frame independently.
-
-**Decision.** Pursue deformation if local flexibility materially helps without unacceptable stretching or cost. Treat complete virtual try-on as a broader application than retexturing an existing garment.
+For garments we also try DensePose as a learned comparison. It predicts, for each pixel of a person, a position on a standard body surface, which works directly as a texture coordinate with no tracking. It models the body, not the clothes, so loose fabric gets mapped as if it were skin-tight. Measuring that gap is part of the point.
 
 ## Experiment 8: Can the tracked model replace per-frame segmentation?
 
-**Research rationale.** The layer-1 tracking experiment reaches about 5-6 fps on an M3 Pro for masks alone (SAM 3 once, then EdgeTAM every frame on `car-shadow`). Experiment 3 then asks for a segmentation mask on every frame. If 3D tracking is reliable, the rendered outline of the tracked model already says where the object is, and segmentation might only be needed occasionally. This links the two layers and may be the largest available speedup.
+Layer 1 runs at about 5–6 fps on an M3 Pro just to produce masks: SAM 3 once, then EdgeTAM on every frame. If the 3D tracker is reliable, the outline of its rendered model already tells us where the object is, and segmentation might only be needed now and then. This could be the biggest speedup available.
 
-**Implementation.** Requires a working Experiment 3 tracker and the layer-1 harness in `realtime_tracking/`; coordinate with whoever owns that code. Compare, with the same wrapping method:
+We compare, with the same PnP wrapper throughout:
 
-1. Per-frame EdgeTAM masks (the current layer-1 mode B).
-2. The rendered model's silhouette only, after the first-frame SAM 3 mask.
-3. The rendered silhouette plus an EdgeTAM or SAM 3 call every N frames.
-4. The rendered silhouette plus a segmentation call triggered by low PnP inlier count, rising reprojection error, or disagreement between the silhouette and image edges.
+1. **Every frame:** an EdgeTAM mask on every frame (layer 1's current mode).
+2. **Silhouette only:** SAM 3 on the first frame, then only the rendered model's outline.
+3. **Silhouette plus every N frames:** an EdgeTAM call every 5, 10 or 30 frames to correct the model.
+4. **Silhouette plus triggered:** a segmentation call only when tracking looks wrong (few matched points, rising error, or the outline disagreeing with image edges).
 
-The rendered silhouette has two known blind spots. It covers only surfaces the model has seen, so newly visible parts are missing. It also ignores occluders: if a hand covers the object, the render still shows the object there. Handle occlusion with a cheap per-pixel check (for example, large photometric disagreement between the rendered prediction and the frame) or rely on the periodic segmentation call, and measure how long errors persist before correction.
+The rendered outline has two blind spots. It only covers surface the model has seen, and it ignores anything in front of the object. A cheap per-pixel check compares the rendered model with the real frame to catch things in front, and periodic segmentation corrects the rest. Unlike Experiments 1–7, all segmentation here runs live and counts toward the timing.
 
-**Compare and measure.** End-to-end fps and source-to-display latency including segmentation, mask J&F against DAVIS ground truth, the wrapping metrics, and how long occlusion errors last. Run all modes under the same real-time replay rules as layer 1, with background segmentation counted against the same device.
+## Experiment 9 (exploratory): Feed-forward 3D models
 
-**Decision.** Adopt model-rendered masks with occasional segmentation if they raise fps at a small cost in mask accuracy and wrapping quality. If occlusion errors are frequent, keep per-frame segmentation and report the measured tradeoff.
+Recent models such as CUT3R (streaming), VGGT (offline) and MASt3R-SLAM predict depth and camera pose straight from video, replacing our separate depth, matching and pose steps. They may be too heavy for a Mac; if so, that is the result (decision-log row 9).
 
-## Experiment 9 (exploratory): Feed-forward 3D reconstruction models
+We feed each model full frames and frames with the background masked out. With full frames, the camera pose it returns equals the object's pose only if the object stays still. With masked frames, the "camera" motion it returns is the object's motion, but masked frames look nothing like these models' training data and may confuse them. We compare pose error, slip, speed and memory with Experiments 3 and 4.
 
-**Research rationale.** Recent models predict depth, correspondences, and camera pose from image streams in a single network, replacing the separate depth, matching, and pose-solving stages. Candidates include MASt3R-SLAM and CUT3R (streaming), with VGGT as an offline reference. Verify names, repositories, licenses, speeds, and hardware support before building on them. They may be too heavy for the Mac, the only target machine in current scope (decision-log row 9); if so, record that as a result rather than assuming a GPU node.
+## Planned next: complete the shape up front
 
-**Implementation.** Run each model on two inputs: full frames, and frames with the background removed using the object mask (set to a constant color or blurred). With full frames, the returned camera pose is relative to the whole scene and equals the object's pose only if the object is static in the scene. With masked frames, the returned "camera pose" is the object's pose relative to the camera, the same object-centric trick used elsewhere in this plan, but masked frames are unlike these models' training data and may fail.
+Experiments 3–5 share one gap: the model only covers surface seen so far. After Experiment 9 we plan to try generative image-to-3D models (such as SAM 3D Objects or TRELLIS). They predict a complete, closed mesh, back side included, from the first frame. PnP would then track a whole object, and a texture map over the whole mesh would give every part a coordinate before it's ever seen. The predicted back side is invented, so we'd correct it with Experiment 5-style updates as real views arrive, and measure how well it lines up when it actually comes into view. This experiment hasn't been designed in detail yet.
 
-**Compare and measure.** Pose error on synthetic and turntable clips, attachment when feeding the returned pose into the shared renderer, per-frame runtime, and memory. Compare with Experiments 3 and 4 at matched hardware.
+## Rules every experiment follows
 
-**Decision.** Keep as a candidate if it matches or beats the hand-built tracker within the latency budget on the GPU node. A failure on masked inputs is a useful negative result for the write-up.
+- **One interface.** Every tracking method has the same two calls:
 
-## Shared evaluation and implementation
+  ```python
+  initialize(first_frame, object_mask, timestamp, K, placement, controls)
+  update(original_frame, object_mask, timestamp)
+  # -> texture coordinates, validity, optional object-frame points and pose, lost flag, diagnostics
+  ```
 
-The companion [clip guide](evaluation_clips.md) maps public sequences to these tests and gives download paths and integration limits.
+  `controls` is the only way a method can receive privileged inputs such as true depth or the true shape. It is empty by default, and any run that uses it is reported as a control.
+- **No silent fallbacks.** If a method loses track, guesses `K` or can't load a model, the run log says so.
+- **Tune, then freeze.** Thresholds are tuned on development clips, then frozen before anything is scored on evaluation clips (see the clip guide).
+- **Two kinds of timing.** Quality runs process every frame with no time pressure. Timing runs replay the clip in real time on an otherwise idle machine, three times each. Background work counts against the same machine. In Experiments 1–7 masks come from a cache, so the timing covers the wrapping layer only.
+- **Report everything together.** Slip, distortion, coverage, recovery, preservation and timing appear side by side, because a frozen, blurry or tiny output can look perfectly stable while failing the task. A better mask score alone isn't evidence of a better wrap.
 
-Use planar motion, curved rigid rotation, lighting variation, occlusion/reappearance, and gentle deformation. Public clips often mix effects; add controlled recordings or synthetic tests to isolate causes. Use longer clips for keyframes and bundle adjustment than for a basic smoke test.
-
-Use a numbered checkerboard for diagnosis and natural materials for presentation. Evaluate synthetic scenes against known surface coordinates. On real clips, use the landmarks from the annotation protocol in "Metric definitions". The same flow should not be both the wrapping method and its only evaluator; in particular, the flow-warped jitter metric in `PROPOSAL.md` would favor Experiment 1's dense-flow method, so do not use it as the main comparison.
-
-Report attachment, distortion, valid coverage, recovery, unchanged background pixels, and timing together. A frozen output, blurred texture, or tiny valid region can look temporally stable while failing the task. Keep shading fixed during geometry comparisons; later compare the existing brightness multiplier with smoother shading to study leakage of original material details.
-
-The common interface is:
-
-```python
-initialize(first_frame, object_mask, timestamp, K, placement, controls)
-update(original_frame, object_mask, timestamp)
-# -> texture coordinates, validity, optional object-frame points and pose, lost flag, diagnostics
-```
-
-Each method owns its persistent state. Methods return texture coordinates rather than texture pixels; a shared stage does texture lookup, shading and compositing, so sampling and shading are identical across methods, and the metrics read the coordinates directly. `controls` is the only way a method receives privileged inputs such as true depth or geometry; it is empty by default, and runs that use it are reported as controls. Experiment 2 works on still images with controlled poses and does not use this per-frame interface. Reuse the existing loader and timing ideas, but measure rendering and real background computation in integrated runs. Record source timestamps, update availability times, and display times. Report startup separately and include source-to-display age, not just inference duration. Preserve native frame order; if replay speed is assumed, document it.
-
-Use a small development set for thresholds and a separate fixed evaluation set. Report multiple runs for latency and freeze hardware, precision, image resolution, and resource-sharing policy. Do not infer a wrapping improvement from mask J&F alone.
-
-## Suggested execution order and write-up
-
-Build the shared infrastructure first: intrinsics, renderer, synthetic scenes, metrics, and ground-truth landmarks for the first evaluation batch. Then run Experiments 1-3 to establish the 2D baseline, isolate geometry, and build a low-cost 3D tracker. Experiment 4 tests whether fresh depth is worthwhile. Add keyframe memory in Experiment 5, then run the explicit bundle-adjustment comparison in Experiment 6. Experiment 8 can start once Experiment 3 tracks reliably. Experiment 7 explores the clothing direction, and Experiment 9 is exploratory and can run at any point. This order is practical, not binding.
-
-For each experiment, report the hypothesis, controlled variables, implementation, quality/latency measurements, failure examples, and decision. Keep planned work, implemented methods, and measured results clearly distinguished. A simpler method winning is a useful result.
-
-For related work, [Layered Neural Atlases](https://layered-neural-atlases.github.io/) already supports object texture edits with per-video optimization. The project's intended distinction is causal processing with bounded latency, text-based object selection, and no per-video training. Establish that distinction through measured behavior rather than assuming any particular geometry method is necessary.
+For related work, [Layered Neural Atlases](https://layered-neural-atlases.github.io/) already edits textures on video objects, but by optimising each video offline. Our goal is to do it live, one frame at a time, with a text-selected object and no per-video training.
 
 ## Decision log
 
-Record decisions here as results arrive, with the date, the evidence (run IDs or output folders), and the alternatives rejected. `PROPOSAL.md` is the checkpoint record and is not updated from here; where this log reaches a different conclusion, note it in the entry so the write-up uses the measured result.
+Each row is an open question, what we assumed at the start, and the evidence so far. Rows marked "Open — evidence added" have measurements, and the proposed answer in the linked write-up is waiting for team review. `PROPOSAL.md` is the earlier checkpoint and isn't updated from here. Where this log disagrees with it, the measured result wins.
 
-| # | Question | Starting assumption | Evidence that decides it | Status |
+| # | Question | Starting assumption | Evidence so far | Status |
 | --- | --- | --- | --- | --- |
-| 1 | Default pose estimator: PnP against a fixed shape, or depth-centric similarity ICP? | This plan tries PnP first (Experiment 3). `PROPOSAL.md` decision A.2 #3 chose depth-centric ICP and kept flow + PnP as a fallback. | Measured 2026-12-01 (`runs/exp4/manifest_offline_20261201-195351.json`; [results/exp4.md](results/exp4.md)). Q23 selected colored as the best rigid estimator by median symmetry-aware rotation p95: 29.86° vs 30.06° for p2p and 40.04° for p2plane across the same 23 dense-pose clips; colored median lost fraction was 0.750 with two worst-case-lost clips. The reused PnP baseline's ordinary rotation p95 was 19.07° after the same 180° penalty for one non-finite pose row (22 finite rows), with median lost fraction 0; this is not symmetry-adjusted. The Exp3 artifact predates axis-pose logging, so PnP twist/swing are unavailable. On `synthetic/cylinder_turntable_seed0`, colored ICP had 22.67° twist / 12.49° swing p95 and 50% lost (`20261201-191410-4d681c`); matched PnP had 6.17° ordinary rotation p95 and no loss (`20261130-220340-30dc23`). | Open — evidence added, pending team review |
-| 2 | Is fresh per-frame depth worth its cost and jitter? | Unknown | Measured 2026-12-01 (`runs/exp4/manifest_offline_20261201-195351.json`; [results/exp4.md](results/exp4.md)). With colored + projection, paired fixed-to-refreshed medians were stability −0.000006 (27), slip −0.0090 tiles (27), rendered coverage −0.050 (29), dense-GT coverage −0.046 (23), and lost-fraction change 0 (29). With colored + triplanar, refresh changed rendered coverage +0.0302 (29), dense-GT coverage +0.0291 (23), and slip +0.0702 tiles (27). The pose trajectories varied even though geometry/mapping only selects the render path after registration: 7/21 projection and 6/21 triplanar pairs with finite rotation p95 changed by >1°, maximum absolute changes 34.18° / 34.29°. A common-pose render comparison was not run, so refresh deltas are paired run outcomes, not isolated geometry effects. Projection fixed/refreshed on `synthetic/asymmetric_turntable_seed0` (`20261201-191926-780821` / `20261201-195821-e2e9df`) changed stability 0.0377→0.1087 and coverage 0.374→0.122; loss was 0.544 in both. For metric-minus-relative DA-V2, paired medians were +4.11° pose p95, +0.078 loss, +0.0202 slip tiles, and −0.135 dense-GT coverage; stability changed −0.00044. This cross-model difference did not establish temporal jitter; VDA was not run. | Open — evidence added, pending team review |
-| 3 | Is a scale filter (the Kalman filter in `PROPOSAL.md` A.5) needed? | Needed only if per-frame depth stays in the pose loop | Measured 2026-12-01 (`runs/exp4/manifest_offline_20261201-195351.json`; [results/exp4.md](results/exp4.md)). On 21/23 dense-pose clips with finite rotation and translation, `sim_p2p` vs `sim_p2p_kalman` median rotation p95 was 23.12° / 23.38° and translation fraction 0.422 / 0.516; median lost fraction over 23 was 0.917 / 0.867. Swing p95 was measurable on four of five symmetry-axis clips (7.23° / 6.80°). For registered frames only (`t > 0`; frame 0 has identity scale 1.0 and no ICP), the 19 common runs with at least two non-lost scale samples had median paired within-run scale SD change (Kalman − unfiltered) +0.0115. Same-input SD medians were 0.0624 / 0.0449; the filtered aggregate has 25 runs and median SD 0.0413. Descriptive all-run median scale was 0.975 / 0.931 and median absolute deviation from 1 was 0.0255 / 0.0687; these unpaired summaries do not show per-input smoothing. Example cylinder runs: p2p `20261201-191325-c23c22`, similarity p2p `20261201-191422-046ccb`, and Kalman `20261201-191429-a842c9`. | Open — evidence added, pending team review |
-| 4 | Intrinsics source for public clips | First-frame estimate (see "Camera intrinsics") | Experiment 3's focal-length perturbation control. Measured 2026-12-01 (`runs/exp3/manifest_20261130-224658.json`; [results/exp3.md](results/exp3.md)). The ±20% focal control covers one clip per dataset (n=1 each), so it is indicative only. It used PnP with Depth Pro, with depth rescaled to the perturbed `K`; no frames were lost. Median slip changed −6.0% / +3.3% on `synthetic/cylinder_turntable_seed1` (0.0124 → 0.01166 / 0.01281 tiles; runs `20261130-225439-7797c5`, `-225830-fa0adb`, `-225839-40cc8e`). It changed −4.0% / +0.4% on `ycbv/000049_000003@159-559` (0.02772 → 0.02662 / 0.02783; `20261130-232319-15668e`, `-233054-12ce0e`, `-233132-a10f52`). It changed −23.6% / +20.8% on `davis/car-roundabout` around the Depth Pro estimate (0.07226 → 0.0552 / 0.08727; `20261201-001711-779bb0`, `-001742-f139e4`, `-001749-c9a90c`). Rotation p95 went from 5.436° to 7.512° / 4.44° on the cylinder (×0.8 / ×1.2), and rose from 1.321° to 3.637° / 3.69° on YCB-V. Across all evaluation clips with a known camera, Depth Pro's first-frame focal was 1.53–3.32× the dataset focal on synthetic clips (far outside ±20%), 0.77–0.89× on YCB-V and 0.79–1.13× on Kubric (mostly within about ±20%). Median slip with Depth Pro depth by `K` (dataset / estimated / 60° guess) was 0.0101 / 0.014 / 0.0102 (synthetic, 14 clips), 0.0684 / 0.0646 / 0.0663 (YCB-V, 3) and 0.0474 / 0.0527 / 0.0562 (Kubric, 10). | Open — evidence added, pending team review |
-| 5 | Renderer | Open3D CPU ray casting (`RaycastingScene`); PyTorch z-buffer or moderngl if too slow. Revised 2026-11-29 from "portable NumPy/PyTorch z-buffer first" once the Mac became the only target (row 9) | R20 integrated PnP control at 640×480 (74,962 faces, 30 frames): Open3D raycast p50 11.44 ms, total method update p50 21.70 ms. `runs/exp3/synthetic__cylinder_turntable_seed0/pnp/20261130-214442-c30819`. A repeat gate run, `20261130-215551-f0008e`, gave raycast p50 11.10 ms and update p50 21.34 ms. Exp 3 evaluation matrix (`runs/exp3/manifest_20261130-224658.json`; [results/exp3.md](results/exp3.md)): over 228 non-control runs with a rendered frame, the median per-run Open3D raycast p50 was 11.1 ms (range 1.76–45.2 ms). By dataset, it was 2.28 ms for Kubric (256×256, median 9,600 faces), 12.4 ms for synthetic (640×480, 91,320 faces), 8.73 ms for YCB-V (640×480, 40,346 faces), 10.8 ms for TMT (800×600, 12,604 faces), 12.3 ms for DAVIS (854×480, 17,990 faces) and 37.3 ms for POT-280 (1280×720, 197,376 faces). Replay (wrapping only, cached masks, 3 repeats, CPU; overnight pass plus `manifest_20261201-082447.json`) covered 135 non-control evaluation runs with no lost frames, excluding focal-perturbed and pseudo-label runs. They had a median of 41.8 fps and p95 latency 26.1 ms (max 64.7 ms); raycast p50 was 12.2 ms against update p50 22.8 ms. Caveat (ruling R26): most of this replay evidence comes from the overnight pass, which wrote no manifest and was not verified idle. | Open — evidence added, pending team review |
-| 6 | Segmentation on every frame, or model-rendered masks with occasional segmentation? | Every frame | Experiment 8 | Open |
-| 7 | Synthetic test scenes | Used, as the only source of dense ground truth. `PROPOSAL.md` decision A.2 #2 removed synthetic scenes, but that concerned a single procedural test image, not evaluation ground truth | Decided 2026-11-29 in planning | Decided |
-| 8 | Ground truth for real clips | Existing labels, synthetic data and validated pseudo-labels instead of manual clicking (see "Ground-truth sources"); manual annotation optional | Decided 2026-11-29 in planning; revisit if TAP-Vid leaves too few on-target tracks | Decided |
-| 9 | Target hardware | Apple-silicon Mac only, including the live demo; no GPU-node work in current scope. `PROPOSAL.md` planned GPU-node benchmarks | Decided 2026-11-29 by the team | Decided |
-| 10 | Controlled recordings (`stationary_lighting`, `cloth_gentle_bend`, `rigid_turn_return`, `rigid_occlude_return`) | Not made. Experiments rely on synthetic stand-ins and public clips; conclusions about real return-to-view, lighting and cloth rest on the closest public clips | Decided 2026-11-29 by the team | Decided |
+| 1 | Default pose method: PnP against a fixed shape, or ICP on fresh depth? | Try PnP first. `PROPOSAL.md` had chosen ICP with PnP as a fallback | Experiment 4 ([exp4](results/exp4.md), `runs/exp4/manifest_offline_20261201-195351.json`). Colored ICP was the best ICP variant: median 95th-percentile rotation error 29.9° across 23 clips, but it lost track on a median 75% of frames. PnP on the same clips had 19.1° and lost no frames. On the turntable cylinder, colored ICP lost half the clip while PnP lost none. Proposed: keep PnP | Open — evidence added, pending team review |
+| 2 | Is fresh per-frame depth worth its cost and jitter? | Unknown | Experiment 4 ([exp4](results/exp4.md)). With projection mapping, rebuilding the shape barely changed slip and cut coverage by about 5 points. With triplanar mapping it gained about 3 points of coverage but made slip worse. The rebuilt runs also followed different pose paths, so these are whole-run differences, not a clean shape-only comparison. Proposed: keep the fixed shape as the default | Open — evidence added, pending team review |
+| 3 | Is a scale filter (the Kalman filter in `PROPOSAL.md`) needed? | Only if per-frame depth stays in the pose loop | Experiment 4 ([exp4](results/exp4.md)). Comparing similarity ICP without and with the filter: rotation error was about the same (23.1° vs 23.4°), translation error was worse with the filter (0.42 vs 0.52 of the object's size), and the filter lost slightly fewer frames (a median 87% vs 92%). Scale variation within a run was mixed. Proposed: don't require it | Open — evidence added, pending team review |
+| 4 | Where should `K` come from for public clips? | A first-frame estimate | Experiment 3 ([exp3](results/exp3.md), `runs/exp3/manifest_20261130-224658.json`). A ±20% focal error changed median slip by a few percent on the synthetic and YCB-Video clips and by about ±20% on DAVIS `car-roundabout` (one clip per dataset, so indicative only). Depth Pro's focal estimate was 1.5–3.3× too large on our synthetic renders but within about 20% on YCB-Video and Kubric. Across clips, slip was similar whether `K` came from the dataset, the estimate or the 60° guess | Open — evidence added, pending team review |
+| 5 | Which renderer? | Open3D CPU ray casting, with a PyTorch or OpenGL fallback if too slow | Experiment 3 ([exp3](results/exp3.md)). Rendering took a median 11 ms per frame at 640×480 (2 ms on Kubric's 256×256, 37 ms on POT-280's 1280×720). With cached masks the whole PnP wrapper ran at a median 42 fps. Most of that timing came from an overnight run on a machine not confirmed idle, so treat it as approximate | Open — evidence added, pending team review |
+| 6 | Segment every frame, or use the model's rendered outline with occasional segmentation? | Every frame | Experiment 8 ([exp8](results/exp8.md), `runs/exp8/manifest_20261203-134233.json`). Using the rendered outline instead of per-frame EdgeTAM was 2.2–2.5× faster (8 fps to 17–20 fps), but mask accuracy fell from 0.99 to about 0.45 J&F because the model only covers surface seen in the first frame. Periodic or triggered EdgeTAM calls didn't recover it. Occluded parts stayed drawn for 122–126 of 140 frames, and on the long turn-away scene the outline modes kept a pose 75–105° wrong instead of declaring loss. Proposed: keep per-frame segmentation | Open — evidence added, pending team review |
+| 7 | Use synthetic test scenes? | Yes, as the only source of exact dense ground truth. `PROPOSAL.md` dropped a single synthetic test image, which is a different thing | Decided in planning, 2026-11-29 | Decided |
+| 8 | Ground truth for real clips | Existing labels, synthetic data and checked pseudo-labels instead of hand-clicking (see "Ground-truth sources") | Decided in planning, 2026-11-29. Revisit if TAP-Vid leaves too few tracks on a target | Decided |
+| 9 | Target hardware | Apple-silicon Mac only, including the live demo. No GPU-server work for now, although `PROPOSAL.md` planned some | Decided by the team, 2026-11-29 | Decided |
+| 10 | Record our own test clips (stationary lighting, gentle cloth bend, turn-and-return, occlude-and-return)? | No. Use synthetic stand-ins and the closest public clips | Decided by the team, 2026-11-29 | Decided |

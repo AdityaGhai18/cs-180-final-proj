@@ -1,117 +1,83 @@
-# Shared evaluation clips for texture wrapping
+# Evaluation clips
 
-Researched 2026-11-29; extended 2026-11-29 with ground-truth-labelled datasets. Companion to the [experiment plan](3d_wrapping_plan.md).
+This guide lists the video clips the experiments run on, why each one was picked, and which clips are used for tuning versus final scoring. The [experiment plan](3d_wrapping_plan.md) says what each experiment measures. The [README](README.md) has the download commands, sizes and licences.
 
-This file is the source of truth for which data the experiments use: clips, targets, mask sources, ground-truth sources, and the development/evaluation split. What each metric means and what counts as ground truth are defined in the experiment plan.
+We want to know whether a texture stays stuck to an object as the object moves, turns, gets hidden and comes back, changes lighting, or bends. No single dataset covers all of that, so we combine three kinds of clips:
 
-Start with the small public shortlist below, then add controlled recordings for the conditions public footage does not isolate. Selection is based on publisher descriptions, sequence metadata, and download checks; these videos have not yet been watched end to end or scored by our wrapping pipeline. Links are provided here; video archives have not been downloaded into the project.
+- **Synthetic scenes** that we render ourselves. They are the only clips where we know the exact answer for every pixel, so they carry most of the scoring.
+- **Labelled public datasets** (YCB-Video, Kubric) that come with true object poses or depth. They are more realistic than our renders but still have exact answers.
+- **Public clips with sparse labels** (TMT, POT-280, DAVIS). They show real-world conditions such as clutter, blur and natural lighting, but we can only score them at a handful of tracked points.
 
-## Recommended shortlist
+## How a clip gets scored
 
-| Test | Specific public clip | Why it is useful | What it does not isolate |
-| --- | --- | --- | --- |
-| Flat object tilting | TMT `dl_bookI_s1` | Book I is the publisher's tilting-book task; a direct homography and texture-coordinate test | Includes appearance/specular effects; does not supply a dense object-surface mask by default |
-| Curved rigid object rotating | TMT `dl_mugIII_s1` | Mug III is the publisher's rotation task; useful for comparing a flat warp with a curved model. Its rotational symmetry also makes it the clearest PnP-versus-geometric-ICP test (Experiment 4): texture features constrain rotation about the axis, geometry alone does not | Symmetry and reflections can complicate pose; it is not a calibrated pose-ground-truth sequence |
-| Rigid rotation in a natural scene | DAVIS `car-roundabout` | Tests changing viewpoint and attachment on a car | Camera motion and background clutter are mixed in |
-| Lighting variation in a natural scene | DAVIS `car-shadow` | Reuses the project's existing test case and adds an appearance-change stress test | The car also moves; this is not the stationary-object lighting experiment |
-| Occlusion | TMT `dl_bookIII_s1`; DAVIS `bmx-trees` | Book III is an insertion/occlusion task; the DAVIS sequence provides a more difficult occlusion case | Book insertion alone does not establish a full return-to-view test; cycling combines articulation, blur, and occlusion |
-| Clothing/deformation stress test | DAVIS `dance-twirl`; optional `lab-coat` | Candidates for examining garment regions and nonrigid motion | These are not isolated gently bending fabric panels; verify instance masks and annotate a garment region if needed |
+Every clip needs two things besides the video.
 
-The TMT motion descriptions come from its [oriented-motion page](https://sites.ualberta.ca/~vis/trackDB/singlemotion.html). DAVIS sequence identities, splits, and attributes are listed in the authors' [dataset metadata](https://github.com/fperazzi/davis-2017/blob/main/data/db_info.yaml). The proposed use of each sequence is our experimental recommendation.
+A **mask** tells the method which pixels belong to the object. Synthetic and labelled datasets supply true masks. For real clips we also cache masks from layer 1's segmentation pipeline: SAM 3 finds the object in the first frame from a short text prompt such as `"a book"`, then EdgeTAM follows it through the rest of the clip. Headline results on real clips use these cached EdgeTAM masks, because that is what the live system would see. Where a clip's corner labels could be filled in to make a mask, that filled shape is reported only as a "control": it covers whatever is in front of the object, so it is not a fair visible-object mask.
 
-## TMT: small, directly accessible clips
+**Ground truth** is what we compare against. It comes in different strengths, and every result says which one it used:
 
-The [Tracking Manipulation Tasks dataset](https://sites.ualberta.ca/~vis/trackDB/) includes deliberately structured object motion and separate light/speed conditions. Use the unannotated video links, rather than the versions with a tracker's overlay already drawn onto the footage.
+- **Exact, dense:** the true texture coordinate at every visible pixel (synthetic scenes, Kubric, and YCB-Video, where we render the dataset's mesh at its true pose).
+- **Corners and homography grid:** for flat objects (books, posters), the four labelled corners plus a 4×4 grid of interior points mapped through the corners.
+- **Human point tracks:** TAP-Vid-DAVIS gives about 22 hand-labelled point tracks per DAVIS video. We keep only the ones that start on our target.
+- **Pseudo-labels:** points tracked by CoTracker3 and then checked for consistency. We use these only where nothing better exists (the TMT mug), and label them as pseudo-labels.
 
-| Clip | Direct raw preview video | Frame/ground-truth download page | Verified access |
-| --- | --- | --- | --- |
-| Tilting book, very slow, diffuse light | [dl_bookI_s1.avi](https://sites.ualberta.ca/~vis/trackDB/dl_videos/dl_bookI_s1.avi) | [Book I downloads](https://sites.ualberta.ca/~vis/trackDB/download_bookI.html) | Video HTTP 200, approximately 5.10 MB; download page HTTP 200 |
-| Rotating mug, very slow, diffuse light | [dl_mugIII_s1.avi](https://sites.ualberta.ca/~vis/trackDB/dl_videos/dl_mugIII_s1.avi) | [Mug III downloads](https://sites.ualberta.ca/~vis/trackDB/download_mugIII.html) | Video HTTP 200, approximately 3.56 MB; download page HTTP 200 |
-| Book insertion/occlusion, very slow, diffuse light | [dl_bookIII_s1.avi](https://sites.ualberta.ca/~vis/trackDB/dl_videos/dl_bookIII_s1.avi) | Select Book III's downloads from the [motion page](https://sites.ualberta.ca/~vis/trackDB/singlemotion.html) | Video HTTP 200, approximately 5.66 MB |
+All landmark files live under `geometry/annotations/`.
 
-These AVI links are the publisher's video previews. Use them for quick visual experiments; for quantitative tracking, obtain the corresponding original image sequence and annotation pair from the download page and verify frame count, dimensions, and indexing. Do not assume a preview and a ground-truth file match without checking.
+## The datasets
 
-The nominal `nl_bookI_s1` and `nl_mugIII_s1` normal-light URLs currently redirect to these diffuse-light files. Do not treat those URLs as two independent lighting conditions. The direct diffuse-light destinations above avoid that ambiguity.
+### Synthetic scenes
 
-**Integration:** add a generic video/image-sequence reader for these clips; the current Ref-DAVIS loader is dataset-specific. A tracked quadrilateral can define a planar region on the book, but it is not a visible-object segmentation mask during occlusion. TMT's tracking ground truth should not be described as dense 3D geometry or full object pose.
+We render simple shapes (a plane, a cylinder and an asymmetric object) moving along fixed paths: sliding sideways, spinning on a turntable, turning away and back, tilting, and longer 300-frame clips where the object turns 150° away or passes behind an occluder. Other variants change the lighting, remove most of the texture, rotate the camera around the object, or bend and fold a sheet. Each scene is rendered twice with different random seeds and materials. Seed 0 is for tuning and seed 1 is for scoring.
 
-**Masks and landmarks:** headline results on TMT clips use masks cached from layer 1's SAM 3 + EdgeTAM mode (prompts `"a book"` and `"a mug"`, checked by overlay). The filled corner quadrilateral is derived from the same corners used as landmarks, so it is only a labelled control. The four labelled corners are landmarks on every clip; on the planar books, points mapped through each frame's corner homography add a denser grid. The mug is curved, so only its corners count, supplemented by validated CoTracker3 pseudo-labels.
+### TMT (Tracking Manipulation Tasks)
 
-## DAVIS: easiest integration with the current repository
+The [TMT dataset](https://sites.ualberta.ca/~vis/trackDB/) films objects being moved in deliberate, slow ways. We use three of its clips, all under diffuse light:
 
-Use the official [DAVIS 2017 download page](https://davischallenge.org/davis2017/code.html) and its [480p train/validation archive](https://data.vision.ee.ethz.ch/csergi/share/davis/DAVIS-2017-trainval-480p.zip). The archive endpoint returned a ZIP content type during the link check. The official [visual browser](https://davischallenge.org/davis2016/browse.html) lets you select the older sequences by name.
-
-| Sequence | Split | Frames in publisher metadata | Target | Suggested initial prompt |
-| --- | --- | ---: | --- | --- |
-| `car-roundabout` | Validation | 75 | the car | `a car` |
-| `car-shadow` | Validation | 40 | the car | `a white car` |
-| `bmx-trees` | Validation | 80 | both the bicycle and the rider, as two separate targets | `a bicycle`; `a cyclist` |
-| `dance-twirl` | Validation | 90 | the dancer (whole person; non-rigid stress test) | `a person` |
-| `lab-coat` | Validation | 47 | the person wearing the lab coat (whole person; non-rigid stress test) | Choose a short noun phrase after inspecting the instance |
-
-Counts and splits are from the [publisher metadata](https://github.com/fperazzi/davis-2017/blob/main/data/db_info.yaml). Prompts are starting suggestions, not measured segmentation results. Inspect the palette-index instance IDs before choosing `--object`; do not assume every target is object 1, and record the confirmed id with each run. A person's instance mask is not automatically a garment-only mask; garment regions belong to Experiment 7.
-
-**Landmarks:** TAP-Vid-DAVIS (below) supplies human point tracks for all five sequences.
-
-The existing [download helper](../realtime_tracking/download_ref_davis.py) selectively downloads validation sequences with HTTP range requests. With the project's Python dependencies installed, run from the repository root:
-
-```bash
-python realtime_tracking/download_ref_davis.py \
-  car-roundabout car-shadow bmx-trees dance-twirl lab-coat
-```
-
-This command has been prepared from the existing helper; it has not been executed in this session. The helper also downloads the referring-expression annotations. Downloaded frames and masks belong under `realtime_tracking/data/ref_davis17`, which is already ignored by Git.
-
-`car-turn` is another reasonable future rotation candidate, but it is a **training** sequence. The existing helper rejects training names, so use `car-roundabout` first rather than passing `car-turn` to this command.
-
-These short clips are smoke tests, not strong evidence for long-term drift correction or asynchronous refresh. At the evaluator's assumed 30 fps, 40-90 frames represent roughly 1.3-3 seconds; this is a replay assumption, not a verified source-capture rate. Add longer recordings for bundle adjustment and delayed updates. DAVIS masks support segmentation evaluation, not ground-truth depth, surface coordinates, or 6D object pose.
-
-## POT-280: longer planar tests with geometric annotations
-
-For more extensive planar testing, use the authors' [POT-280 benchmark page](https://liangp.github.io/data/pot280/). Each object has seven sequences spanning several motion and visibility conditions.
-
-Start with the **Poster-1 / V06** object pack:
-
-- [Publisher's V06.zip link](https://drive.google.com/file/d/1f2cue3bkqElYo3M6-frgq2-jG_u7fg5U/view).
-- [Official annotation ZIP](https://liangp.github.io/data/pot280/annotation.zip).
-
-I downloaded the approximately 4 MB annotation archive to a temporary directory and verified that `V06_1` through `V06_7` each have 501 rows in their corner-point, homography, and flag files. The video pack is linked from the publisher page and resolves to a Google Drive file page, but its archive has not been downloaded or inspected. Preview the variants before assigning a condition to a particular suffix; the suffix-to-motion mapping was not verified here.
-
-For quantitative evaluation, read the release's flag conventions and identify which annotations are valid or interpolated. Use the corner/homography labels for planar tracking and texture-coordinate tests, excluding occlusion-flagged frames. A filled quadrilateral is not a valid visible-surface mask behind an occluder; as with TMT, headline results use cached SAM 3 + EdgeTAM masks (prompt `"a poster"`) and the quadrilateral is a labelled control. The sequences give a longer planar test than the short DAVIS examples, but do not validate curved-object geometry.
-
-## Ground-truth-labelled datasets
-
-These add ground truth that the clips above lack. See "Ground-truth sources" in the experiment plan for how each is used and how strong it is. None has been downloaded yet; each needs the checks listed before use.
-
-| Dataset | What it provides | Use | Check before use |
-| --- | --- | --- | --- |
-| [TAP-Vid-DAVIS](https://github.com/google-deepmind/tapnet) ([paper](https://arxiv.org/abs/2211.03726)) | Human point tracks with occlusion flags on the 30 DAVIS 2017 validation videos, including all five above; about 22 tracks per video across the whole frame | Landmarks for the DAVIS clips, after keeping only tracks that start on the target | Coordinate convention: points are believed to be normalized to a 256×256 resize; confirm by overlay on our 480p frames. Count on-target tracks per clip |
-| [YCB-Video](https://rse-lab.cs.washington.edu/projects/posecnn) in [BOP format](https://bop.felk.cvut.cz/datasets) ([Hugging Face](https://huggingface.co/datasets/bop-benchmark/datasets)) | 92 real RGB-D videos of 21 household objects with per-frame 6D pose, per-frame intrinsics, visible-object masks and meshes | Real footage with dense true texture coordinates (render the mesh at the true pose) and true pose; sensor depth as a control | The original release is about 265 GB. List the BOP files and sizes first, and download at most three scenes: one textured object that rotates appreciably, plus one symmetric or low-texture contrast |
-| [Kubric MOVi](https://github.com/google-research/kubric) ([paper](https://arxiv.org/abs/2203.03570)) | Synthetic videos of rigid objects with known cameras, poses, depth and point tracks; more realistic than our renders | A middle step between our synthetic scenes and real footage | Stored as TFRecords. Convert about 10 MOVi-E validation scenes, each with one large moving rigid object, once in a throwaway environment. If access fails, drop it and record why. **2026-11-30:** access worked (public bucket, anonymous); 10 scenes converted from the first 9 of 64 validation shards (979 MB fetched); ids in the README |
-
-CoTracker3 ([official repository](https://github.com/facebookresearch/co-tracker)) is not a dataset; it supplies pseudo-labels for clips without other landmarks, as described in the experiment plan.
-
-## Controlled clips still worth recording
-
-Public footage is useful for realism. For the following conditions, an inexpensive controlled recording gives a clearer answer than the public candidates found so far.
-
-| Proposed local clip name | Recording procedure | What it isolates |
+| Clip | What happens | Why we use it |
 | --- | --- | --- |
-| `stationary_lighting` | Lock camera and object in place. Lock exposure, focus, and white balance. Move a lamp or cast a soft shadow over a textured object for 15-30 seconds. | Appearance changes while geometry stays fixed; look for texture drift and pose changes that should not occur |
-| `cloth_gentle_bend` | Slowly bend a patterned cloth panel or soft sheet in front of a fixed camera, beginning with no strong folds or occluders. Include a few visible landmarks for independent evaluation. | Whether local deformation helps; marker-assisted footage should be labeled as such |
-| `rigid_turn_return` | On a turntable marked with known angles, slowly rotate an asymmetric textured object away and back for 20-30 seconds. Add translational viewpoint change in a separate take. Keep a few identifiable surface landmarks. | Return-to-view alignment, keyframes, bundle adjustment, and numerical pose accuracy. The object turning already gives parallax (it is equivalent to the camera orbiting it); the translation take adds a second, independent kind of motion |
-| `rigid_occlude_return` | Move a rigid object behind an opaque card and bring it back, first with partial occlusion, then complete occlusion. Repeat without changing the object's material. | Re-localization and restoration of the same texture coordinates |
+| `dl_bookI_s1` | A book tilts | A clean test for flat objects. Also a tuning clip |
+| `dl_mugIII_s1` | A mug rotates | A curved, symmetric object. Its symmetry means shape alone can't tell how far it has turned, which makes it the clearest test of PnP (which uses texture) against ICP (which uses only shape) |
+| `dl_bookIII_s1` | A book is pushed in front of another | Occlusion |
 
-These names describe proposed recordings; no such local video files exist yet. Calibrate the camera with a checkerboard for geometry tests, with focus, zoom, and lens locked (see "Camera intrinsics" in the experiment plan). These recordings are the only clips in this guide with known intrinsics; the TMT and DAVIS clips need a first-frame estimate. Known turntable angles or synthetic camera poses are needed before reporting numerical pose accuracy as ground truth.
+TMT's corner labels came from a tracker that was started by hand, so they are good but not perfect. On the mug, one corner slides off the mug between roughly frames 340 and 900, so we treat its corners as loose and add CoTracker3 pseudo-labels. TMT's "normal light" links currently redirect to the diffuse-light files, so they are not a separate lighting condition.
 
-## Leads that are not ready-to-download recommendations
+### POT-280
 
-- **DeSurT:** relevant to gently deforming surfaces, but the archive linked by the authors' [benchmark index](https://haibinling.github.io/VTB/index.html) returned HTTP 404. Do not plan the first experiment around that link.
-- **UCSB lighting benchmark:** the [MTF dataset index](https://sites.ualberta.ca/~vis/mtf/) lists a mirror, but both the checked `UCSB.zip` and `UCSB_GT.zip` paths returned HTTP 404. A verified stationary-lighting video was not recovered from that route.
+[POT-280](https://liangp.github.io/data/pot280/) has longer clips of flat objects with corner labels on every second frame. We use the Poster-1 object (`V06`) in two variants: `V06_2`, where the poster rotates until it is upside down, and `V06_5`, where a sheet of paper is held over it. The dataset doesn't document what each variant or label flag means. We worked it out by drawing the labels over the video, and the README records what we found.
+
+### DAVIS 2017
+
+[DAVIS](https://davischallenge.org/davis2017/code.html) is the dataset layer 1 already uses, so these clips connect our results to the existing pipeline. The clips are short (40–90 frames, about 1.5–3 seconds at 30 fps), so they test realistic scenes rather than long-term drift.
+
+| Clip | Frames | Target (instance id) | SAM 3 prompt | What it tests |
+| --- | ---: | --- | --- | --- |
+| `car-roundabout` | 75 | the car (1) | `a car` | A rigid object changing viewpoint, with camera motion and clutter |
+| `car-shadow` | 40 | the car (1) | `a white car` | Lighting changes. Also layer 1's regression clip and a tuning clip |
+| `bmx-trees` | 80 | the bicycle (1) and the rider (2), scored separately | `a bicycle`; `a cyclist` | Hard occlusion by branches, plus blur and an articulated body |
+| `dance-twirl` | 90 | the dancer (1) | `a person` | A non-rigid body; expected to fail for rigid methods |
+| `lab-coat` | 47 | the rightmost person (3) | `a person in a lab coat` | A non-rigid body and a garment region for Experiment 7 |
+
+Instance ids were checked by eye. In `lab-coat`, three people wear lab coats; we track the rightmost one, who is never covered by the others and has the most TAP-Vid tracks. A person's mask is not a garment mask, so Experiment 7 caches separate garment masks.
+
+### YCB-Video
+
+[YCB-Video](https://rse-lab.cs.washington.edu/projects/posecnn) (in [BOP format](https://bop.felk.cvut.cz/datasets)) is real RGB-D footage of household objects, with the true pose of every object in every frame and a mesh for each object. That gives us exact, dense ground truth on real video. The full dataset is about 265 GB, so we fetched three object windows of about 300 frames each, chosen so the object turns at least 30°: a sugar box (textured), a bowl (symmetric with little texture) and a soup can (a textured label on a symmetric shape). The README explains how the windows were chosen.
+
+### Kubric MOVi-E
+
+[Kubric](https://github.com/google-research/kubric) renders realistic scanned objects tumbling through a scene, with known cameras, poses and depth. It sits between our simple renders and real footage. We converted 10 validation scenes, each with one large moving object.
+
+## Clips we planned but did not record
+
+The original plan included four home recordings: a stationary object under a moving lamp, a gently bent cloth, an object turned away and back on a marked turntable, and an object passed behind a card. On 2026-11-29 the team decided to rely on synthetic scenes and public clips instead (decision-log row 10 in the experiment plan). The synthetic moving-light, bending-sheet, turn-and-return and occluder scenes stand in for them. Their rows are kept in the tables below in case we record them later.
+
+Two other datasets looked useful but had broken links when checked: DeSurT (gently deforming surfaces, [index](https://haibinling.github.io/VTB/index.html)) and the UCSB lighting benchmark (listed on the [MTF index](https://sites.ualberta.ca/~vis/mtf/)).
 
 ## First evaluation batch
 
-Use the TMT tilting book, TMT rotating mug, DAVIS `car-roundabout`, DAVIS `bmx-trees`, and DAVIS `dance-twirl` for initial diagnostics. Keep `car-shadow` as a regression case because the repository already contains its saved results. Add the stationary-lighting and gentle-bend recordings to complete the controlled five-condition set; until they exist, the synthetic moving-light scene stands in for stationary lighting.
+The tables below are the exact clip lists each experiment runs. The code's clip matrix (`wrap3d/runner/matrix.py`) is checked against them by `tests/test_matrix.py` and `tests/test_matrix_ext.py`, so edit a table and the matrix together.
+
+**Experiments 1–3:**
 
 | Clip | Exp 1 | Exp 2 | Exp 3 | Ground truth | Masks |
 | --- | --- | --- | --- | --- | --- |
@@ -126,7 +92,7 @@ Use the TMT tilting book, TMT rotating mug, DAVIS `car-roundabout`, DAVIS `bmx-t
 | DAVIS `car-roundabout`, `car-shadow`, `bmx-trees` | ✓ | novel-view panels only | ✓ | TAP-Vid | DAVIS ground truth and cached EdgeTAM |
 | DAVIS `dance-twirl`, `lab-coat` | ✓ | – | ✓ (expected non-rigid failure) | TAP-Vid | DAVIS ground truth |
 
-**Experiments 4–9** use the following. The team decided on 2026-11-29 to rely on synthetic scenes and public clips (experiment plan decision-log row 10). The "Rec." rows are not planned and are kept only in case that changes; the synthetic stand-ins cover their conditions.
+**Experiments 4–9** use the following. "Rec." rows are the unrecorded clips described above and are skipped.
 
 | Clip | Exp 4 | Exp 5 | Exp 6 | Exp 7 | Exp 8 | Exp 9 | Ground truth | Masks |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -148,10 +114,10 @@ Use the TMT tilting book, TMT rotating mug, DAVIS `car-roundabout`, DAVIS `bmx-t
 | Rec. `stationary_lighting` | ✓ | – | – | – | – | – | as above | cached EdgeTAM |
 | Rec. `cloth_gentle_bend` | – | – | – | ✓ | – | – | as above | cached EdgeTAM |
 
-Experiment 8 runs every mode under live segmentation as well as with cached masks; see the experiment plan.
+Experiment 8 runs its segmentation live instead of reading cached masks.
 
-**Development set:** tune thresholds only on the seed-0 synthetic scenes, DAVIS `car-shadow`, and TMT `dl_bookI_s1`, then freeze them. Synthetic evaluation scenes use different seeds and materials. Report everything in the table above, with development clips marked.
+## Tuning clips versus scoring clips
 
-Store every landmark set under `geometry/annotations/` in the format described in the experiment plan's "Ground-truth sources".
+Thresholds are tuned only on the development clips and then frozen before anything is scored. The development clips are the seed-0 synthetic scenes, DAVIS `car-shadow` and TMT `dl_bookI_s1`. The seed-1 synthetic scenes use different materials, so a method can't simply memorize what it was tuned on. Results tables still list the development clips, marked as such.
 
-Use separate clips for tuning and final comparisons. Log source, exact file/sequence identity, target instance, frame range, replay timing, resolution, mask source, and calibration. Preserve actual frame order; looping a short video does not make it a valid long-term tracking test. Keep original annotations separate from model-generated masks or manually corrected regions.
+Every run records where its clip came from, the target instance, frame range, resolution, mask source and camera intrinsics. Clips play in their original frame order. Looping a short clip would not make it a fair long-term test.
