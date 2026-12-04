@@ -211,3 +211,96 @@ downloaded. Its README (`rmurai0610/MASt3R-SLAM` @ `e6f4e3d`) requires PyTorch b
 CUDA version, which Apple silicon does not have; no GPU node is used (decision-log row 9).
 `scripts/ff3d/mast3r_slam_status.py` (main environment) writes the status record
 `data/cache/ff3d/mast3r_slam/meta.json`: `runnable: null`, `status: "not attempted"`, `reason`.
+
+## SAM 3D Objects (Exp 10)
+
+- **Licence:** SAM 3D Objects code and weights are under Meta's **SAM License** (gated on Hugging
+  Face: each user requests access to `facebook/sam-3d-objects`). Research use here; the weights and
+  meshes built from them are not redistributed.
+- **What is installed, and from where:**
+  - Fork `data/envs/sam3d/repo` = github.com/fhijaz/sam3d-objects-mac (Apple Silicon port: native
+    sparse conv, pure-PyTorch rasterizers, a minimal `pytorch3d` shim) at
+    `8c8cf31f91824f47c21694593fcafee84b91e40c`, installed `pip install -e --no-deps`.
+  - Environment `data/envs/sam3d/.venv`: Python 3.11.14, torch 2.15.0 (MPS), the packages in the
+    fork's `PORT_LOG.md` list plus `easydict`. 1.9 GB.
+  - Checkpoints `data/models/sam-3d-objects/checkpoints/` = the `checkpoints/` folder of
+    `facebook/sam-3d-objects` (13,105,847,614 bytes, 13.1 GB: `pipeline.yaml`, `ss_generator`,
+    `ss_decoder`, `ss_encoder`, `slat_generator`, `slat_decoder_gs`, `slat_decoder_gs_4`,
+    `slat_decoder_mesh`, `slat_encoder` `.ckpt`/`.yaml`). Their sha256s are cached in
+    `data/models/sam-3d-objects/checkpoints_sha256.json` (keyed by size and mtime; hashed once).
+  - DINOv2 code only: facebookresearch/dinov2 at `7764ea0f912e53c92e82eb78a2a1631e92725fc8` in
+    `data/envs/sam3d/torch_home/hub/` (4.3 MB). No DINOv2 weights: the condition embedders'
+    DINO weights are inside `ss_generator.ckpt` and `slat_generator.ckpt`, and the script fails
+    if any backbone key is missing from the checkpoint (never random DINO weights).
+  - **Not downloaded:** MoGe (`Ruicheng/moge-vitl`, 1.26 GB), which the pipeline config builds
+    to make its own point map: the script overrides `depth_model` to null and passes a point map
+    from our frame-0 Depth Pro depth instead, so the shape and the pose use the same depth as the
+    rest of the experiment. Not rembg: our run mask is used.
+- **Inputs** (main environment, from `geometry/`):
+
+  ```
+  KMP_DUPLICATE_LIB_OK=TRUE ../.venv/bin/python scripts/img3d/export_exp10.py --all
+  ```
+
+  writes `data/exports/img3d/<clip id, "/" -> "__">/<mask source>/` with `frame0.png`,
+  `mask0.png` (0/255, not eroded), `depth0.npy` (float32 Depth Pro Z at the run's K, NaN
+  invalid) and `manifest.json` (K, sizes, sha256s). The export fails if the mask holds no finite
+  positive depth.
+- **Run** (from `geometry/`; nothing else on the GPU; 24 GB is enough only for one job at a time):
+
+  ```
+  caffeinate -i data/envs/sam3d/.venv/bin/python -u scripts/img3d/prepass_sam3d.py --exp10 \
+      >> runs/exp10/prepass_sam3d.log
+  ```
+
+  `--clips <clip id>...` builds only those clips (every exported mask source); `--force`
+  rebuilds; `--probe` runs stage 1 only (pose and sparse voxels) and prints the voxel silhouette
+  IoU, caching nothing. A complete cache with the same input sha256s, seed, steps and fork commit
+  is skipped. A failed job writes `error.json` and the sweep goes on (exit 1 at the end). One log
+  line per job: time, MPS and RSS peaks, smoke-check IoU and depth ratio.
+- **Environment variables** (the script sets them for its workers): `SPARSE_BACKEND=native`,
+  `ATTN_BACKEND=sdpa`, `SPARSE_ATTN_BACKEND=sdpa`, `PYTORCH_ENABLE_MPS_FALLBACK=1`,
+  `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.0` (the fork's `run.sh`/`cli.py` setting: without it the
+  default MPS cap kills the run mid-diffusion on 24 GB), `LIDRA_SKIP_INIT=true`,
+  `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `TORCH_HOME=data/envs/sam3d/torch_home`. The
+  workers also refuse any non-local socket connection or DNS lookup.
+- **Settings:** quality Low (10 steps for both stages, as the fork's CLI), seed 0, MPS, float16
+  backbones (the fork's MPS default), no `torch.compile`, layout post-optimisation off (as the
+  fork's CLI). Each job runs in two fresh processes, as the fork does (`cli.py`, then
+  `ply2glb.py`): `generate` (stage 1, pose, stage 2, `free_stage_models=True`) and `mesh` (mesh
+  decoder in fp32, on the CPU for sparse latents of >= 30,000 voxels, then the clean-up the fork
+  applies for `mesh.glb`). Skipped: gaussian decode, UV unwrap and texture baking, the game mesh.
+- **Point-map convention** (read from the fork, `inference_pipeline_pointmap.py`): an (H, W, 3)
+  map in the PyTorch3D camera frame, `(-x, -y, z)` of OpenCV camera points, any units (the
+  pipeline normalises it and returns the pose in the same units), NaN where invalid. Intrinsics
+  are inferred from the map, not passed, and used only by the layout post-optimisation (off).
+  The fork's `pytorch3d` shim has the look-at sign flipped (`camera_to_pytorch3d_camera` gives
+  diag(1, -1, -1), PyTorch3D gives diag(-1, -1, 1)); the script patches it at run time (with a
+  point map given it only feeds that intrinsics inference). That inference is also broken with
+  the installed moge 1.0.0 (`recover_focal_shift` returns `(focal, shift)`, the fork unpacks
+  `shift, focal`), so `meta.json` `focal_check` recovers the focal from our map with MoGe in the
+  right order and compares it with K (600.0 vs 600 on the smoke clip).
+- **Cache** (`data/cache/img3d/sam3d/<clip id, "/" -> "__">/<mask source>/`, read by
+  `wrap3d/img3d_cache.py`):
+  - `mesh.npz`: `vertices (V,3) float32`, `faces (F,3) int32`, SAM 3D's local object frame (the
+    decoder frame, z-up; the fork's `mesh.glb` is these vertices `@ [[1,0,0],[0,0,-1],[0,1,0]]`).
+  - `pose.json`: `R` (3x3), `t` (3), `s`, `convention`: `x_cam = s R x_local + t`, OpenCV camera
+    of frame 0, units of `depth0.npy`. From SAM 3D's layout (quaternion w first, translation,
+    scale, local -> PyTorch3D camera, row-vector `compose_transform`):
+    `R = diag(-1,-1,1) quaternion_to_matrix(q)^T`, `t = diag(-1,-1,1) t_p3d`.
+  - `meta.json`: model, fork URL and commit, DINOv2 commit, checkpoint sha256s, seed, steps,
+    devices, Python and torch versions, `build_ms`, `peak_mem_mb` (MPS driver-allocated and
+    process RSS, max over both processes), `pose_available`, input sha256s, the config
+    overrides, runtime patches, checkpoint load reports, env vars, `smoke_check` and `finished_at`.
+    `smoke_check`: IoU of the posed mesh's projected vertices (dilated 2 px) with `mask0.png`,
+    the same for filled triangles and for the stage-1 voxels, the median ratio of the posed
+    mesh's front-surface Z (15 barycentric samples per face, min-Z per pixel; a vertex z-buffer
+    lets back-side vertices through on a coarse mesh) to `depth0.npy` inside the mask, and the
+    IoU under rejected conventions (mirror, untransposed rotation, GLB y-up frame).
+  - `stage1_voxels.npy`: stage-1 sparse-structure voxel centres (`coords / 64 - 0.5`), same
+    local frame as the mesh.
+  - `error.json` (`error`, `at`, `stage`, log tail) after a failed attempt; a finished cache is
+    never deleted by a failure, and a later success removes `error.json`. `build.log` holds the
+    workers' output.
+  - `data/cache/img3d/sam3d/_runnable.json`: `runnable: false` with the error and what was tried
+    after an out-of-memory failure; `true` after the first successful build.

@@ -53,6 +53,9 @@ def write_export(out: Path, clip_id: str, mask_source: str, frame_rgb: np.ndarra
         raise ValueError(f"{clip_id}: frame {(h, w)}, mask {mask.shape}, depth {depth.shape} disagree")
     if not mask.any():
         raise ValueError(f"{clip_id} [{mask_source}]: empty frame-0 mask")
+    in_mask = depth[mask]
+    if not (np.isfinite(in_mask) & (in_mask > 0)).any():
+        raise ValueError(f"{clip_id} [{mask_source}]: no finite positive depth inside the frame-0 mask")
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     if not cv2.imwrite(str(out / "frame0.png"), cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)):

@@ -12,7 +12,8 @@ An isolated environment (SAM 3D Objects) runs once per (clip, mask source) and w
 ``BuildFailure`` reports "failed (build)" and loses every frame; there is no fallback and nothing
 is repaired. ``BuildFailure.reason`` is always exactly ``"failed (build)"``; ``detail["cause"]``
 says why: ``missing_cache``, ``error_json``, ``unreadable_cache``, ``empty_mesh``,
-``nonfinite_mesh``, ``bad_mesh`` or ``bad_pose`` (the last also carries ``detail["reason"]``).
+``nonfinite_mesh``, ``bad_mesh``, ``bad_pose`` (also carries ``detail["reason"]``) or
+``pose_missing`` (``meta.json`` says ``pose_available: true`` but there is no ``pose.json``).
 
 ``error.json`` beside a complete cache (``mesh.npz`` and ``meta.json``): the cache wins only when
 ``meta.json``'s ``finished_at`` is later than ``error.json``'s ``at`` (a rerun that succeeded after
@@ -166,6 +167,9 @@ def load_prediction(model: str, clip_id: str, mask_source: str, root: Path = CAC
             return _fail("bad_pose", reason=why)
         conv = pj.get("convention")
         convention = conv if isinstance(conv, str) else None
+    elif meta.get("pose_available") is True:
+        return _fail("pose_missing", reason="meta.json says pose_available but there is no pose.json",
+                     dir=str(d))
 
     n_raw = len(faces)
     decimated = n_raw > max_faces

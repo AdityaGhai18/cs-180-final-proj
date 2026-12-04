@@ -212,3 +212,20 @@ def test_export_writes_files_and_manifest(tmp_path):
     assert man["depth"]["depth_note"] == "n"
     with pytest.raises(ValueError):
         mod.write_export(out, "c", "gt", frame, np.zeros_like(mask), depth, K, {})
+    nan_depth = np.full((12, 16), np.nan)
+    nan_depth[0, 0] = 2.0                       # finite, but outside the mask
+    with pytest.raises(ValueError, match="no finite positive depth"):
+        mod.write_export(tmp_path / "nan", "c", "gt", frame, mask, nan_depth, K, {})
+    with pytest.raises(ValueError, match="no finite positive depth"):
+        mod.write_export(tmp_path / "neg", "c", "gt", frame, mask, np.full((12, 16), -1.0), K, {})
+
+
+def test_pose_available_without_pose_json_is_build_failure(tmp_path):
+    _write(tmp_path, meta={"model": MODEL, "pose_available": True,
+                           "finished_at": "2026-12-04T10:00:00+00:00"})
+    r = load_prediction(MODEL, CLIP, SRC, root=tmp_path)
+    assert isinstance(r, BuildFailure) and r.reason == "failed (build)"
+    assert r.detail["cause"] == "pose_missing"
+    _write(tmp_path, meta={"model": MODEL, "pose_available": False,
+                           "finished_at": "2026-12-04T10:00:00+00:00"})
+    assert isinstance(load_prediction(MODEL, CLIP, SRC, root=tmp_path), Prediction)
