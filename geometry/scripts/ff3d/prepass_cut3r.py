@@ -16,7 +16,11 @@ state and pose memory), exactly the per-frame body of the repository's ``forward
 ``_forward_impl`` (``model._encode_image`` then ``model._forward_decoder_step``). A frame's
 ``ms`` covers reading its PNG, CUT3R's own resize/crop/normalise (``load_frame``), the encoder,
 the decoder step and heads, and the pose readback, ending after ``torch.mps.synchronize()``.
-One untimed warm-up frame with a throw-away state runs first (MPS kernel compilation).
+An untimed warm-up (frame 0 twice, throw-away state) runs first (MPS kernel compilation).
+CUT3R is "not runnable" only if the model load or the device check (``Runner.smoke_check``)
+fails: that goes to ``<root>/ff3d/cut3r/_runnable.json`` and stops the sweep. Any other error
+is recorded in that job's ``meta.json`` (``error``, ``error_stage``, traceback) and the sweep
+goes on.
 
 Cache: ``<cache root>/ff3d/cut3r/<clip id "/" -> "__">/<variant>/`` with ``meta.json``,
 ``frames/{t:06d}.npz`` (``cam2world`` (4,4) float32 as CUT3R returns it; frame 0 also
@@ -44,8 +48,12 @@ from pathlib import Path
 
 import numpy as np
 
-# CUT3R's heads use the deprecated torch.cuda.amp.autocast(enabled=False); harmless, noisy.
-warnings.filterwarnings("ignore", category=FutureWarning, message=r".*torch\.cuda\.amp\.autocast")
+# PyTorch reads PYTORCH_ENABLE_MPS_FALLBACK when torch is imported; setting it later has no
+# effect. This script never sets it: unsupported MPS ops fail the job loudly unless the caller
+# exported it. The state is read here, before anything imports torch, and recorded per cache.
+MPS_FALLBACK_ENV = os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK")
+MPS_FALLBACK_ENABLED = MPS_FALLBACK_ENV == "1"
+TORCH_IMPORTED_BEFORE_SCRIPT = "torch" in sys.modules   # then the state above may not hold
 
 GEOMETRY = Path(__file__).resolve().parents[2]
 ENV_DIR = GEOMETRY / "data" / "envs" / "cut3r"
@@ -58,7 +66,9 @@ MODEL_KEY = "ff3d/cut3r"
 SIZE = 512                  # the 512 DPT checkpoint's input long edge (demo.py --size 512)
 LABEL = "pre-pass timing, no contention"
 MODES = ("full", "masked", "masked_blur")
-FORMAT_VERSION = 1          # bump when the cache contents change; older caches are rebuilt
+FORMAT_VERSION = 2          # bump when the cache contents change; older caches are rebuilt
+#                             2: frame-0 mask fraction in view, MPS fallback state, 2 warm-up steps
+RUNNABLE_NAME = "_runnable.json"   # <root>/ff3d/cut3r/: the device check, not tied to a job
 RUNTIME_PATCHES = [
     "checkpoint loaded by this script (same steps as dust3r.model.load_model) with "
     "torch.load(weights_only=False): torch>=2.6 defaults to weights_only=True, which cannot "
@@ -154,6 +164,29 @@ def view_box_original(geom: dict) -> list[float]:
     """The original-pixel rectangle ``[x0, y0, x1, y1]`` (edges) the model input covers."""
     (sx, sy), (ox, oy), (w2, h2) = geom["scale_xy"], geom["offset_xy"], geom["model_size"]
     return [ox / sx, oy / sy, (ox + w2) / sx, (oy + h2) / sy]
+
+
+def view_mask(geom: dict) -> np.ndarray:
+    """Original pixels the model saw: exactly the non-NaN region of ``resample_to_original``."""
+    w2, h2 = geom["model_size"]
+    return np.isfinite(resample_to_original(np.ones((h2, w2)), geom))
+
+
+def mask_fraction_in_view(mask: np.ndarray, geom: dict) -> dict:
+    """How much of a (frame-0) mask lies in the model's view (ruling Q48)."""
+    m = np.asarray(mask) > 0
+    w, h = geom["orig_size"]
+    if m.shape != (h, w):
+        raise ValueError(f"mask is {m.shape[1]}x{m.shape[0]}, frame is {w}x{h}")
+    n, n_in = int(m.sum()), int((m & view_mask(geom)).sum())
+    return {"frame0_mask_px": n, "frame0_mask_px_in_view": n_in,
+            "frame0_mask_fraction_in_view": (n_in / n) if n else None}
+
+
+def mps_fallback_state() -> dict:
+    return {"mps_fallback_enabled": MPS_FALLBACK_ENABLED,
+            "pytorch_enable_mps_fallback_env": MPS_FALLBACK_ENV,
+            "torch_imported_before_script": TORCH_IMPORTED_BEFORE_SCRIPT}
 
 
 def pose_deviation(c2w: np.ndarray) -> dict:
@@ -296,7 +329,6 @@ def _sha256_prefix(path: Path, n: int = 16) -> str:
 def import_cut3r():
     """Put the CUT3R repository on sys.path (as demo.py's ``add_path_to_dust3r`` does) and
     import it. Returns the modules used here and the RoPE implementation that loaded."""
-    os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
     src = str(REPO_DIR / "src")
     if src not in sys.path:
         sys.path.insert(0, src)
@@ -451,6 +483,7 @@ class Runner:
         self.model, self.model_args, self.load_report = load_model(self.model_mod, ckpt, device)
         self.load_s = time.perf_counter() - t0
         self.ckpt = ckpt
+        self.fallback_seen: set[str] = set()
         self.provenance = {
             "commit": _git_commit(REPO_DIR), "weights": ckpt.name,
             "checkpoint_bytes": ckpt.stat().st_size, "checkpoint_sha256_16": _sha256_prefix(ckpt),
@@ -458,14 +491,36 @@ class Runner:
             "numpy_version": np.__version__, "device": device, "dtype": "float32",
             "rope_impl": self.rope, "model_input_long_edge": SIZE,
             "square_policy_requested": self.square_policy,
-            "pytorch_enable_mps_fallback": os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK"),
+            **mps_fallback_state(),
             "runtime_patches": RUNTIME_PATCHES, "format_version": FORMAT_VERSION,
         }
 
-    def run(self, frames: list[Path], out: Path, meta: dict, log=print) -> dict:
+    def smoke_check(self) -> dict:
+        """Device check, independent of any clip: two streaming steps on a synthetic 512x384
+        frame. Failing here (not in a job) is what makes CUT3R "not runnable" on the device."""
+        import torch
+        rng = np.random.default_rng(0)
+        img = torch.from_numpy(rng.uniform(-1, 1, (1, 3, 384, 512)).astype(np.float32))
+        view = {"img": img.to(self.device),
+                "true_shape": torch.tensor([[384, 512]], device=self.device),
+                "img_mask": torch.tensor([True], device=self.device),
+                "ray_mask": torch.tensor([False], device=self.device),
+                "update": torch.tensor([True], device=self.device),
+                "reset": torch.tensor([False], device=self.device)}
+        stream = Cut3rStream(self.model, self.device)
+        t0 = time.perf_counter()
+        for _ in range(2):
+            res = stream.step(view)
+        c2w = self.pose_to_c2w(res["camera_pose"].clone())
+        _sync(self.device)
+        c2w = c2w[0].detach().cpu().numpy()
+        if not np.isfinite(c2w).all():
+            raise FloatingPointError(f"non-finite pose from the device check: {c2w.tolist()}")
+        return {"smoke_check_ms_2_steps": (time.perf_counter() - t0) * 1000.0}
+
+    def run(self, frames: list[Path], out: Path, meta: dict, geom: dict, log=print) -> dict:
         """Stream ``frames`` through CUT3R and write the cache at ``out``."""
         import torch
-        geom = frame_geometry(frames[0], self.square_policy)
         writer = CacheWriter(out, {
             **meta, **self.provenance, "runnable": True, "streaming": True,
             "n_frames_expected": len(frames), "label": LABEL,
@@ -478,8 +533,9 @@ class Runner:
             "timing_scope": "per frame: PNG read + CUT3R's loader resize/crop/normalise + "
                             "encoder + decoder step + heads + pose readback, ending after "
                             "torch.mps.synchronize(); excludes the frame-0 depth resampling and "
-                            "npz writes; one untimed warm-up frame with a throw-away state first",
-            "warmup_frames": 1, "host": platform.node(), "platform": platform.platform(),
+                            "npz writes; untimed warm-up first: frame 0 twice through a "
+                            "throw-away state (covers the i = 0 and i > 0 paths)",
+            "warmup_steps": 2, "host": platform.node(), "platform": platform.platform(),
             "started": datetime.now(timezone.utc).isoformat(), "finished": False})
         if self.device == "mps":
             torch.mps.empty_cache()
@@ -490,10 +546,13 @@ class Runner:
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
                 warnings.filterwarnings("ignore", category=FutureWarning)
-                # Warm-up: one untimed frame, fresh state, discarded (MPS kernel compilation).
-                Cut3rStream(self.model, self.device).step(
-                    make_view(frames[0], self.device, self.square_policy))
+                # Warm-up: frame 0 twice through a throw-away state (MPS kernel compilation of
+                # the first-frame and the later-frame paths), discarded.
+                warm = Cut3rStream(self.model, self.device)
+                for _ in range(2):
+                    warm.step(make_view(frames[0], self.device, self.square_policy))
                 _sync(self.device)
+                del warm
                 stream = Cut3rStream(self.model, self.device)
                 for t, path in enumerate(frames):
                     t0 = time.perf_counter()
@@ -523,9 +582,12 @@ class Runner:
                         log(f"  t={t:4d} {ms:8.1f} ms  peak {mem.peak:8.1f} MB ({mem.kind})")
             fallback_warnings = sorted({str(c.message) for c in caught
                                         if "fallback" in str(c.message).lower()})
+            # Torch warns about a fallback op once per process: keep a process-level list too.
+            self.fallback_seen.update(fallback_warnings)
         except Exception as e:  # noqa: BLE001 - recorded in the cache, the sweep goes on
             mem.stop()
-            writer.update_meta(error=f"{type(e).__name__}: {e}", traceback=traceback.format_exc(),
+            writer.update_meta(error=f"{type(e).__name__}: {e}", error_stage="run",
+                               traceback=traceback.format_exc(),
                                peak_mem_kind=mem.kind, peak_rss_mb=mem.peak_rss)
             raise
         mem.stop()
@@ -536,6 +598,7 @@ class Runner:
                    "peak_rss_mb": mem.peak_rss,
                    "peak_mps_driver_mb": mem.peak_mps if self.device == "mps" else None}
         writer.update_meta(**summary, mps_fallback_warnings=fallback_warnings,
+                           mps_fallback_warnings_process=sorted(self.fallback_seen),
                            finished=datetime.now(timezone.utc).isoformat())
         return summary
 
@@ -591,14 +654,69 @@ def job_frames(job: dict, jobs_root: Path, max_frames: int | None = None) -> tup
     missing = [p for p in frames if not p.is_file()]
     if missing:
         raise FileNotFoundError(f"{len(missing)} missing input frames, first {missing[0]}")
+    if job["mask_source"] is not None and man.get("mask_source") != job["mask_source"]:
+        raise ValueError(f"{exp}: export mask source {man.get('mask_source')!r}, job "
+                         f"{job['mask_source']!r}")
+    mask0 = exp / man["files"]["mask"].format(t=0) if "mask" in man["files"] else None
     return frames, {"export_dir": str(exp), "export_manifest_sha1": hashlib.sha1(man_bytes).hexdigest(),
-                    "export_mask_source": man.get("mask_source")}
+                    "export_mask_source": man.get("mask_source"),
+                    "frame0_mask_path": None if mask0 is None else str(mask0)}
 
 
-def write_unrunnable(out: Path, meta: dict, error: str) -> None:
-    out.mkdir(parents=True, exist_ok=True)
-    write_json(out / "meta.json", {"model": MODEL_KEY, **meta, "runnable": False, "error": error,
-                                   "finished": False})
+def frame0_mask_info(src: dict, geom: dict) -> dict:
+    """``mask_fraction_in_view`` of the export's eroded frame-0 mask (for ``full``, the first
+    source's mask), with the source it came from."""
+    info = {"frame0_mask_source": src["export_mask_source"],
+            "frame0_mask_kind": "export mask/000000.png (eroded as the masked inputs)"}
+    path = src.get("frame0_mask_path")
+    if path is None:
+        return {**info, "frame0_mask_px": None, "frame0_mask_px_in_view": None,
+                "frame0_mask_fraction_in_view": None}
+    import PIL.Image
+    with PIL.Image.open(path) as im:
+        mask = np.asarray(im.convert("L"))
+    return {**info, **mask_fraction_in_view(mask, geom)}
+
+
+def write_runnable(root: Path, record: dict) -> Path:
+    """``<root>/ff3d/cut3r/_runnable.json``: whether CUT3R runs on the device (the model load and
+    ``Runner.smoke_check``), kept apart from every job's cache so a failure never overwrites one."""
+    path = Path(root) / MODEL_KEY / RUNNABLE_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_json(path, {"model": MODEL_KEY, **record,
+                      "checked": datetime.now(timezone.utc).isoformat()})
+    return path
+
+
+def record_job_error(out: Path, meta: dict, stage: str, exc: BaseException) -> None:
+    """A job that failed before or after streaming: its cache directory says so (frames and
+    timing cleared, ``error`` in meta.json), so a reader reports it incomplete, never stale."""
+    err = {"error": f"{type(exc).__name__}: {exc}", "error_stage": stage,
+           "traceback": traceback.format_exc(), "finished": False}
+    try:
+        CacheWriter(out, {**meta, **err})
+    except Exception as e2:  # noqa: BLE001 - cannot even write the record: say so loudly
+        print(f"  could not record the error in {out}: {type(e2).__name__}: {e2}")
+
+
+def start_runner(args) -> "Runner | None":
+    """Load CUT3R and run the device check; record the outcome in ``_runnable.json``."""
+    base = {"device": args.device, "weights": CKPT.name, **mps_fallback_state()}
+    try:
+        runner = Runner(args.device, args.square_policy)
+        check = runner.smoke_check()
+    except Exception as e:  # noqa: BLE001 - this is the "not runnable" result
+        path = write_runnable(args.cache_root, {**base, "runnable": False,
+                                                "error": f"{type(e).__name__}: {e}",
+                                                "traceback": traceback.format_exc()})
+        print(f"CUT3R not runnable on {args.device}: {type(e).__name__}: {e} ({path})")
+        return None
+    write_runnable(args.cache_root, {**base, **runner.provenance, **check, "runnable": True,
+                                     "load_s": runner.load_s})
+    print(f"loaded CUT3R on {args.device} in {runner.load_s:.1f} s (rope {runner.rope}, "
+          f"sha256 {runner.provenance['checkpoint_sha256_16']}, "
+          f"mps fallback {'on' if MPS_FALLBACK_ENABLED else 'off'})")
+    return runner
 
 
 def main(argv=None) -> int:
@@ -625,6 +743,9 @@ def main(argv=None) -> int:
         ap.error("--smoke refuses the default cache root; pass --cache-root")
     if args.exp9 and args.max_frames is not None:
         ap.error("--max-frames is for --smoke only (a truncated cache would look complete)")
+    # CUT3R's heads use the deprecated torch.cuda.amp.autocast(enabled=False): harmless, noisy.
+    warnings.filterwarnings("ignore", category=FutureWarning,
+                            message=r".*torch\.cuda\.amp\.autocast")
 
     jobs = select_jobs(load_jobs(args.jobs), args.clips, args.modes)
     if not jobs:
@@ -634,69 +755,63 @@ def main(argv=None) -> int:
     if commit != EXPECTED_COMMIT:
         print(f"warning: CUT3R repository at {commit}, expected {EXPECTED_COMMIT}")
     base = {"commit": commit, "weights": CKPT.name, "device": args.device,
-            "format_version": FORMAT_VERSION, "smoke": bool(args.smoke)}
+            "format_version": FORMAT_VERSION, "smoke": bool(args.smoke),
+            "mps_fallback_enabled": MPS_FALLBACK_ENABLED}
 
     runner = None
-    failures = 0
-    ran_any = False
+    failed: list[str] = []
     for k, job in enumerate(jobs, 1):
+        tag = f"[{k}/{len(jobs)}] {job['clip_id']} {job['variant']}"
         out = cache_dir(job["clip_id"], job["variant"], args.cache_root)
+        meta = {**base, "clip_id": job["clip_id"], "variant": job["variant"],
+                "input_mode": job["input_mode"], "mask_source": job["mask_source"],
+                "n_frames_expected": job["n_frames"]}
+        # Every per-job error is recorded in that job's cache and the sweep goes on (M2, M3).
         try:
             frames, src = job_frames(job, args.jobs.parent, args.max_frames)
-        except (OSError, ValueError, KeyError) as e:      # a missing or stale export
-            failures += 1
-            print(f"[{k}/{len(jobs)}] {job['clip_id']} {job['variant']}: bad export: {e}")
+            geom = frame_geometry(frames[0], args.square_policy)
+            meta.update(src, n_frames_expected=len(frames), **frame0_mask_info(src, geom))
+        except Exception as e:  # noqa: BLE001
+            failed.append(job["variant"])
+            print(f"{tag}: FAILED preparing the job: {type(e).__name__}: {e}")
+            record_job_error(out, meta, "prepare", e)
             continue
-        meta = {"clip_id": job["clip_id"], "variant": job["variant"],
-                "input_mode": job["input_mode"], "mask_source": job["mask_source"], **src,
-                "smoke": bool(args.smoke)}
         expect = {**base, "clip_id": job["clip_id"], "input_mode": job["input_mode"],
                   "mask_source": job["mask_source"], "n_frames_expected": len(frames),
-                  "export_manifest_sha1": src["export_manifest_sha1"],
-                  "input_geometry": frame_geometry(frames[0], args.square_policy)}
+                  "export_manifest_sha1": src["export_manifest_sha1"], "input_geometry": geom}
         if not args.force and cache_is_current(out, expect):
-            print(f"[{k}/{len(jobs)}] current, skipped: {out}")
+            print(f"{tag}: current, skipped ({out})")
             continue
-        print(f"[{k}/{len(jobs)}] {job['clip_id']} {job['variant']} ({len(frames)} frames) -> {out}")
+        print(f"{tag} ({len(frames)} frames, mask in view "
+              f"{meta['frame0_mask_fraction_in_view']}) -> {out}")
         if runner is None:
-            try:
-                runner = Runner(args.device, args.square_policy)
-                print(f"loaded CUT3R on {args.device} in {runner.load_s:.1f} s "
-                      f"(rope {runner.rope}, sha256 {runner.provenance['checkpoint_sha256_16']})")
-            except Exception as e:  # noqa: BLE001
-                err = f"{type(e).__name__}: {e}"
-                write_unrunnable(out, {**meta, **base}, err + "\n" + traceback.format_exc())
-                print(f"CUT3R not runnable on {args.device}: {err}")
+            runner = start_runner(args)
+            if runner is None:
                 return 2
         try:
-            summary = runner.run(frames, out, meta)
-        except Exception as e:  # noqa: BLE001
-            failures += 1
+            summary = runner.run(frames, out, meta, geom)
+        except Exception as e:  # noqa: BLE001 - Runner.run already wrote error + traceback
+            failed.append(job["variant"])
             print(f"  FAILED: {type(e).__name__}: {e}")
-            if not ran_any and not any(out.glob("frames/*.npz")):
-                # Not one frame has run in this process: the model cannot run on this device.
-                _mark_unrunnable(out)
-                print(f"CUT3R not runnable on {args.device}; stopping")
-                return 2
+            meta_p = out / "meta.json"
+            if not (meta_p.is_file() and json.loads(meta_p.read_text()).get("error")):
+                record_job_error(out, meta, "run", e)       # failed before its writer existed
             continue
-        ran_any = True
         print(f"  done: median {summary['ms_median']:.1f} ms/frame, p95 {summary['ms_p95']:.1f}, "
               f"peak {summary['peak_mem_mb']:.0f} MB ({summary['peak_mem_kind']})")
         if args.check_batch:
-            chk = runner.batch_check(frames, out)
             meta_p = out / "meta.json"
+            try:
+                chk = runner.batch_check(frames, out)
+            except Exception as e:  # noqa: BLE001 - a diagnostic: the cache itself is fine
+                chk = {"error": f"{type(e).__name__}: {e}"}
             m = json.loads(meta_p.read_text())
             m["batch_check"] = chk
             write_json(meta_p, m)
             print(f"  batch check: {chk}")
-    return 1 if failures else 0
-
-
-def _mark_unrunnable(out: Path) -> None:
-    meta_p = out / "meta.json"
-    m = json.loads(meta_p.read_text()) if meta_p.is_file() else {"model": MODEL_KEY}
-    m["runnable"] = False
-    write_json(meta_p, m)
+    if failed:
+        print(f"{len(failed)} job(s) failed; see their meta.json 'error'")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

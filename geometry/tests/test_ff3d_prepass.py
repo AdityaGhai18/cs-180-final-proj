@@ -38,18 +38,27 @@ def cut3r():
 # --- naming and jobs ---------------------------------------------------------------------------
 
 def test_modes_match_wrap3d(exp, cut3r):
-    assert exp.MODES == prepass.MODES == cut3r.MODES
+    assert exp.MODES is prepass.MODES
+    assert cut3r.MODES == prepass.MODES
 
 
-def test_variant_names(exp):
-    assert exp.variant_name("full", "gt") == "full"
-    assert exp.variant_name("full", None) == "full"
-    assert exp.variant_name("masked", "gt") == "masked@gt"
-    assert exp.variant_name("masked_blur", "edgetam_cached") == "masked_blur@edgetam_cached"
+def test_variant_names_live_in_wrap3d(exp):
+    vn = prepass.variant_name
+    assert exp.variant_name is vn                     # the export script reuses it (M9)
+    assert vn("full", "gt") == "full"
+    assert vn("full", None) == "full"
+    assert vn("masked", "gt") == "masked@gt"
+    assert vn("masked_blur", "edgetam_cached") == "masked_blur@edgetam_cached"
     with pytest.raises(ValueError, match="needs a mask source"):
-        exp.variant_name("masked", None)
+        vn("masked", None)
     with pytest.raises(ValueError, match="unknown input mode"):
-        exp.variant_name("blurred", "gt")
+        vn("blurred", "gt")
+
+
+def test_cut3r_script_takes_variant_names_from_the_jobs_file():
+    """The CUT3R environment cannot import wrap3d: it never derives a name, it uses the job's."""
+    src = (SCRIPTS / "prepass_cut3r.py").read_text()
+    assert "variant_name" not in src and 'job["variant"]' in src
 
 
 def test_plan_jobs_two_sources_never_collide(exp, tmp_path):
@@ -118,8 +127,12 @@ def test_jobs_file_roundtrip_and_selection(exp, cut3r, tiny_scene, tmp_path):
     frames, src = cut3r.job_frames(loaded[1], tmp_path)
     assert len(frames) == clip.n_frames and frames[2].name == "000002.png"
     assert frames[0].parent.name == "masked" and src["export_mask_source"] == "gt"
-    frames, _ = cut3r.job_frames(loaded[0], tmp_path, max_frames=4)
+    assert src["frame0_mask_path"].endswith("mask/000000.png")
+    frames, src = cut3r.job_frames(loaded[0], tmp_path, max_frames=4)
     assert len(frames) == 4 and frames[0].parent.name == "full"
+    assert src["frame0_mask_path"].endswith("mask/000000.png")    # full: the source's mask
+    with pytest.raises(ValueError, match="export mask source"):
+        cut3r.job_frames({**loaded[1], "mask_source": "edgetam_cached"}, tmp_path)
     with pytest.raises(FileNotFoundError, match="export_exp9"):
         cut3r.load_jobs(tmp_path / "missing.json")
 
@@ -176,6 +189,52 @@ def test_resample_square_crop_nan_outside_view(cut3r):
     assert out[32, 0] == pytest.approx(0.5) and out[223, 0] == pytest.approx(382.5)
     with pytest.raises(ValueError, match="model input"):
         cut3r.resample_to_original(np.zeros((10, 10)), g)
+
+
+def test_mask_fraction_in_view_square_crop(cut3r):
+    g = cut3r.input_geometry(256, 256, square_policy="crop")     # sees rows 32..223
+    view = cut3r.view_mask(g)
+    assert view[32:224].all() and not view[:32].any() and not view[224:].any()
+    mask = np.zeros((256, 256), np.uint8)
+    mask[0:64, 10:20] = 255                                       # 32 of 64 rows in view
+    mask[100:132, 10:20] = 255                                    # all in view
+    info = cut3r.mask_fraction_in_view(mask, g)
+    assert info == {"frame0_mask_px": 960, "frame0_mask_px_in_view": 640,
+                    "frame0_mask_fraction_in_view": pytest.approx(2 / 3)}
+    empty = cut3r.mask_fraction_in_view(np.zeros((256, 256)), g)
+    assert empty["frame0_mask_px"] == 0 and empty["frame0_mask_fraction_in_view"] is None
+    whole = cut3r.mask_fraction_in_view(np.ones((480, 640)), cut3r.input_geometry(640, 480))
+    assert whole["frame0_mask_fraction_in_view"] == 1.0
+    with pytest.raises(ValueError, match="mask is"):
+        cut3r.mask_fraction_in_view(np.ones((10, 10)), g)
+
+
+def test_frame0_mask_info_reads_the_export_mask(cut3r, tmp_path):
+    import cv2
+    mask = np.zeros((256, 256), np.uint8)
+    mask[200:240, :] = 255                                        # rows 224..239 out of view
+    path = tmp_path / "000000.png"
+    cv2.imwrite(str(path), mask)
+    g = cut3r.input_geometry(256, 256)
+    info = cut3r.frame0_mask_info({"export_mask_source": "gt", "frame0_mask_path": str(path)}, g)
+    assert info["frame0_mask_source"] == "gt" and info["frame0_mask_px"] == 40 * 256
+    assert info["frame0_mask_fraction_in_view"] == pytest.approx(24 / 40)
+    none = cut3r.frame0_mask_info({"export_mask_source": None, "frame0_mask_path": None}, g)
+    assert none["frame0_mask_fraction_in_view"] is None
+
+
+def test_mps_fallback_state_read_at_import_and_never_set(monkeypatch):
+    src = (SCRIPTS / "prepass_cut3r.py").read_text()
+    assert 'setdefault("PYTORCH_ENABLE_MPS_FALLBACK"' not in src
+    assert 'os.environ["PYTORCH_ENABLE_MPS_FALLBACK"]' not in src
+    monkeypatch.setenv("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+    on = _load("prepass_cut3r")
+    assert on.mps_fallback_state()["mps_fallback_enabled"] is True
+    monkeypatch.delenv("PYTORCH_ENABLE_MPS_FALLBACK")
+    off = _load("prepass_cut3r")
+    assert off.mps_fallback_state() == {"mps_fallback_enabled": False,
+                                        "pytorch_enable_mps_fallback_env": None,
+                                        "torch_imported_before_script": "torch" in sys.modules}
 
 
 def test_pose_deviation(cut3r):
@@ -282,3 +341,110 @@ def test_cache_writer_restarts_from_scratch(cut3r, tmp_path):
 def test_cut3r_script_never_imports_wrap3d():
     src = (SCRIPTS / "prepass_cut3r.py").read_text()
     assert "import wrap3d" not in src and "from wrap3d" not in src
+
+
+# --- main(): the sweep keeps going past job failures (fix round 1: M2, M3) ------------------
+
+class FakeRunner:
+    """Stands in for the CUT3R model: writes a cache like ``Runner.run`` does."""
+    init_error: Exception | None = None
+    fail_variants: set = set()
+    runs: list = []
+
+    def __init__(self, device, square_policy):
+        if FakeRunner.init_error is not None:
+            raise FakeRunner.init_error
+        self.device, self.rope, self.load_s = device, "fake", 0.0
+        self.provenance = {"device": device, "checkpoint_sha256_16": "fake"}
+
+    def smoke_check(self):
+        return {"smoke_check_ms_2_steps": 1.0}
+
+    def run(self, frames, out, meta, geom):
+        FakeRunner.runs.append(meta["variant"])
+        mod = sys.modules["prepass_cut3r_under_test"]
+        w = mod.CacheWriter(out, {**meta, "runnable": True, "input_geometry": geom})
+        for t in range(len(frames)):
+            if meta["variant"] in FakeRunner.fail_variants and t == 2:
+                w.update_meta(error="RuntimeError: boom", error_stage="run")
+                raise RuntimeError("boom")
+            w.write_frame(t, 10.0, 1.0, cam2world=np.eye(4, dtype=np.float32))
+        w.update_meta(finished="now")
+        return {"ms_median": 10.0, "ms_p95": 10.0, "peak_mem_mb": 1.0, "peak_mem_kind": "fake"}
+
+
+@pytest.fixture
+def sweep(exp, tiny_scene, tmp_path, monkeypatch):
+    """A jobs file for one tiny clip, a fresh CUT3R module with ``Runner`` faked, and a runner."""
+    clip = tiny_scene("cylinder", "turntable")
+    jobs = exp.export_clip(clip, ["gt"], root=tmp_path / "exports", log=lambda m: None)
+    exp.write_jobs(jobs, tmp_path / "exports")
+    mod = _load("prepass_cut3r")
+    monkeypatch.setattr(mod, "Runner", FakeRunner)
+    FakeRunner.init_error, FakeRunner.fail_variants, FakeRunner.runs = None, set(), []
+    root = tmp_path / "cache"
+
+    def run(*extra):
+        import warnings
+        with warnings.catch_warnings():                  # main() adds a FutureWarning filter
+            return mod.main(["--exp9", "--jobs", str(tmp_path / "exports" / exp.JOBS_NAME),
+                             "--cache-root", str(root), *extra])
+    return mod, clip, root, run
+
+
+def _meta(root, clip, variant):
+    return json.loads((root / "ff3d" / "cut3r" / clip.id.replace("/", "__") / variant
+                       / "meta.json").read_text())
+
+
+def test_main_job_failure_is_recorded_and_the_sweep_continues(sweep):
+    mod, clip, root, run = sweep
+    FakeRunner.fail_variants = {"masked@gt"}
+    assert run() == 1
+    assert FakeRunner.runs == ["full", "masked@gt", "masked_blur@gt"]
+    bad = _meta(root, clip, "masked@gt")
+    assert bad["error"] == "RuntimeError: boom" and bad["error_stage"] == "run"
+    assert not PrepassCache("ff3d/cut3r", clip.id, "masked@gt", root=root).complete_for(clip.n_frames)
+    for v in ("full", "masked_blur@gt"):
+        assert PrepassCache("ff3d/cut3r", clip.id, v, root=root).complete_for(clip.n_frames)
+        m = _meta(root, clip, v)
+        assert m["mps_fallback_enabled"] is mod.MPS_FALLBACK_ENABLED
+        assert m["frame0_mask_source"] == "gt" and 0 < m["frame0_mask_fraction_in_view"] <= 1
+    status = json.loads((root / "ff3d" / "cut3r" / "_runnable.json").read_text())
+    assert status["runnable"] is True
+    # A rerun redoes only the failed job.
+    FakeRunner.fail_variants, FakeRunner.runs = set(), []
+    assert run() == 0 and FakeRunner.runs == ["masked@gt"]
+    # The fallback state is part of currency: a change rebuilds everything.
+    mod.MPS_FALLBACK_ENABLED = not mod.MPS_FALLBACK_ENABLED
+    FakeRunner.runs = []
+    assert run() == 0 and len(FakeRunner.runs) == 3
+
+
+def test_main_prepare_failure_is_recorded(sweep, tmp_path):
+    mod, clip, root, run = sweep
+    (tmp_path / "exports" / "gt" / clip.id.replace("/", "__") / "masked_blur" / "000003.png").unlink()
+    assert run() == 1
+    bad = _meta(root, clip, "masked_blur@gt")
+    assert bad["error_stage"] == "prepare" and "missing input frames" in bad["error"]
+    assert FakeRunner.runs == ["full", "masked@gt"]
+
+
+def test_main_unrunnable_only_from_the_device_check(sweep):
+    mod, clip, root, run = sweep
+    assert run() == 0                                         # complete caches exist
+    FakeRunner.init_error, FakeRunner.runs = RuntimeError("no MPS"), []
+    assert run("--force") == 2
+    status = json.loads((root / "ff3d" / "cut3r" / "_runnable.json").read_text())
+    assert status["runnable"] is False and "no MPS" in status["error"]
+    # The job caches were not touched by the failed start.
+    for v in ("full", "masked@gt", "masked_blur@gt"):
+        assert PrepassCache("ff3d/cut3r", clip.id, v, root=root).complete_for(clip.n_frames)
+
+
+def test_main_argument_guards(sweep):
+    mod, clip, root, run = sweep
+    with pytest.raises(SystemExit):
+        run("--max-frames", "3")
+    with pytest.raises(SystemExit):
+        mod.main(["--smoke"])                                 # default cache root refused

@@ -9,8 +9,10 @@ environments that cannot import ``wrap3d``. They exchange plain files with it:
   ``n_frames_expected``), ``frames/{t:06d}.npz`` (keys per model) and ``timing.json``
   (``ms``: per-frame list, ``null`` where not run; ``peak_mem_mb``).
 
-``model`` is a relative path: ``ff3d/<model>`` (variant = input mode) or ``densepose``
-(variant ``default``). ``t`` is the source clip index. A missing or partial cache is
+``model`` is a relative path: ``ff3d/<model>`` or ``densepose`` (variant ``default``). An ff3d
+variant is named by ``variant_name(input_mode, mask_source)``: ``full`` (no mask, one per clip) or
+``<input_mode>@<mask source>`` (ruling Q49), so a clip run with two mask sources keeps two masked
+caches; ``meta.json`` also records ``input_mode`` and ``mask_source``. ``t`` is the source clip index. A missing or partial cache is
 reported, never repaired: a method reading it reports ``lost`` for absent frames and the
 run records ``prepass_incomplete`` (see ``runner.offline.prepass_provenance``).
 """
@@ -37,6 +39,17 @@ MODES = ("full", "masked", "masked_blur")
 GRAY = 128
 BLUR_SIGMA = 15
 ERODE_PX = 5          # same erosion as the shared feature tracker (features.py)
+
+
+def variant_name(input_mode: str, mask_source: str | None) -> str:
+    """ff3d cache variant: ``full``, or ``<input_mode>@<mask source>`` for the masked modes (Q49)."""
+    if input_mode not in MODES:
+        raise ValueError(f"unknown input mode {input_mode!r}; expected {MODES}")
+    if input_mode == "full":
+        return "full"
+    if not mask_source:
+        raise ValueError(f"input mode {input_mode!r} needs a mask source")
+    return f"{input_mode}@{mask_source}"
 
 
 def cache_dir(model: str, clip_id: str, variant: str, root: Path = CACHE_ROOT) -> Path:

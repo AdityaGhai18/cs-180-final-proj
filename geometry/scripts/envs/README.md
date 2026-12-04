@@ -64,6 +64,9 @@ first source's export. Current exports are reused; `--force` redoes them. 24 cli
   `data/envs/cut3r/checkpoints/cut3r_512_dpt_4_64.pth` (3,173,761,006 bytes, sha256 prefix
   `45f7e98a0a64dbeb`, the authors' Google Drive link). The CUDA RoPE kernel (`croco/models/curope`)
   is not built. Runs on MPS in float32 (the repository's inference precision).
+  `PYTORCH_ENABLE_MPS_FALLBACK` is never set by the script (torch reads it at import): unsupported
+  MPS ops fail loudly unless the caller exported it. The state in effect, read before torch is
+  imported, is `meta.json` `mps_fallback_enabled` and is part of the cache-currency check.
 - **Run** (from `geometry/`):
 
   ```
@@ -75,6 +78,12 @@ first source's export. Current exports are reused; `--force` redoes them. 24 cli
   (commit, weights, device, export manifest, input geometry) are skipped, others are rebuilt from
   frame 0 (`--force` rebuilds all). `--smoke --cache-root DIR [--max-frames N] [--check-batch]`
   is for tests and refuses the default cache root. `--device cpu` is the fallback (about 2.5x slower).
+- **Failures:** the model load plus a device check (two streaming steps on a synthetic frame) decide
+  whether CUT3R runs at all; the result goes to `data/cache/ff3d/cut3r/_runnable.json`
+  (`runnable`, error, traceback) and a failure there stops the sweep (exit 2). Any other error
+  belongs to one job: its cache directory gets `error`, `error_stage` (`prepare` or `run`) and the
+  traceback in `meta.json` (partial frames kept, never resumed), and the sweep goes on (exit 1 at
+  the end). A rerun redoes only those jobs.
 - **Streaming:** frame by frame with CUT3R's persistent state and pose memory, the per-frame body
   of the repository's `forward_recurrent` (`_encode_image`, then `_forward_decoder_step`).
   `--check-batch` confirms it equals the repository's all-at-once `inference` (difference 0 on MPS).
@@ -83,7 +92,10 @@ first source's export. Current exports are reused; `--force` redoes them. 24 cli
   512 model was trained on 512x384 ... 256x512, never square: `--square-policy crop` (default, the
   demo's `load_images`: the model sees original rows 32-223 only), `squash` (whole frame resized
   anisotropically to 512x384, the repository's `load_images_for_eval(crop=False)`) or `square`
-  (512x512). `meta.json` `input_geometry` and `model_view_box_orig` record what the model saw.
+  (512x512). `meta.json` `input_geometry` and `model_view_box_orig` record what the model saw,
+  and `frame0_mask_fraction_in_view` (with `frame0_mask_px`, `frame0_mask_px_in_view`,
+  `frame0_mask_source`) how much of the export's eroded frame-0 mask lies in that view (ruling
+  Q48; for `full`, the first source's mask).
 - **npz keys** (`frames/{t:06d}.npz`): `cam2world` (4,4) float32 for every frame, exactly as CUT3R
   returns it (`pose_encoding_to_camera(camera_pose)`). Frame 0 also has `depth` and `conf` (H, W)
   float32 at the original frame size and `pts3d_self` (H2, W2, 3) at the model input size (the
@@ -99,8 +111,8 @@ first source's export. Current exports are reused; `--force` redoes them. 24 cli
   is used. Pixels outside the region the model saw are NaN, so `median(Z_depthpro / Z_model)` on
   the eroded frame-0 mask must drop NaN. `conf` is resampled the same way.
 - **Timing:** `ms` per frame = PNG read + resize/crop/normalise + encoder + decoder step + heads +
-  pose readback, ending after `torch.mps.synchronize()`. One untimed warm-up frame with a
-  throw-away state runs first per job. `peak_mem_mb` is `torch.mps.driver_allocated_memory()`
+  pose readback, ending after `torch.mps.synchronize()`. An untimed warm-up runs first per job:
+  frame 0 twice through a throw-away state (the first-frame and later-frame code paths). `peak_mem_mb` is `torch.mps.driver_allocated_memory()`
   (sampled after every frame; `meta.json` `peak_mem_kind`), or process RSS on CPU. MPS: about
   385 ms/frame and 4,384 MB; CPU: about 950 ms/frame and 5.3 GB RSS.
 - **Runtime patches** (the repository is unmodified; listed in `meta.json` `runtime_patches`):

@@ -15,9 +15,10 @@ write both into the same directory.
 
 It then writes the job list ``data/exports/ff3d_exp9_jobs.json`` that the pre-pass scripts read
 (``scripts/ff3d/prepass_cut3r.py --exp9``): one job per (clip, cache variant), see ``plan_jobs``.
-Cache variants (``data/cache/ff3d/<model>/<clip>/<variant>/``) are named by ``variant_name``:
-``full`` once per clip (it uses no mask), and ``<mode>@<mask source>`` for the masked modes,
-so the two sources of one clip never share a cache. ``meta.json`` in each cache also records
+Cache variants (``data/cache/ff3d/<model>/<clip>/<variant>/``) are named by
+``wrap3d.prepass.variant_name``: ``full`` once per clip (it uses no mask), and
+``<mode>@<mask source>`` for the masked modes, so the two sources of one clip never share a
+cache. Each job carries its variant name, so the isolated environments never derive it. ``meta.json`` in each cache also records
 ``input_mode`` and ``mask_source``, which is what ``wrap3d.prepass.prepass_run_info`` reads.
 """
 from __future__ import annotations
@@ -26,21 +27,11 @@ import argparse
 import json
 from pathlib import Path
 
+from wrap3d.prepass import MODES, variant_name
+
 GEOMETRY = Path(__file__).resolve().parents[2]
 EXPORT_ROOT = GEOMETRY / "data" / "exports"
 JOBS_NAME = "ff3d_exp9_jobs.json"
-MODES = ("full", "masked", "masked_blur")     # == wrap3d.prepass.MODES (checked in tests)
-
-
-def variant_name(mode: str, mask_source: str | None) -> str:
-    """Cache variant for an input mode: ``full``, or ``<mode>@<mask source>`` for masked modes."""
-    if mode not in MODES:
-        raise ValueError(f"unknown input mode {mode!r}; expected {MODES}")
-    if mode == "full":
-        return "full"
-    if not mask_source:
-        raise ValueError(f"input mode {mode!r} needs a mask source")
-    return f"{mode}@{mask_source}"
 
 
 def export_dir(clip_id: str, mask_source: str, root: Path = EXPORT_ROOT) -> Path:
