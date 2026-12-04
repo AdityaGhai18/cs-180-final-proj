@@ -15,7 +15,11 @@ def _jacobian(uv: np.ndarray):
 
 
 def _det_aniso(uv: np.ndarray):
-    a, b, c, d = _jacobian(uv)
+    return det_aniso_2x2(*_jacobian(uv))
+
+
+def det_aniso_2x2(a, b, c, d):
+    """Determinant and singular-value ratio sigma1/sigma2 of [[a, b], [c, d]] (elementwise)."""
     det = a * d - b * c
     e = a * a + b * b + c * c + d * d
     with np.errstate(invalid="ignore", divide="ignore"):

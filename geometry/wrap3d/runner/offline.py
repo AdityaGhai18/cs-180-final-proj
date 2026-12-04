@@ -45,6 +45,9 @@ Scoring rules decided here (plan, Metric definitions):
     counts toward peak memory; ``occlusion_error`` needs the scoring-only
     ``silhouette_gt`` and ``occluder_gt`` masks (Q7); ``memory`` (peak RSS and MPS driver
     memory, ``None`` when MPS is absent) is always recorded.
+  - ``hidden_side`` (Exp 10, only when ``cfg.hidden_side``; else the key is absent): needs
+    dense GT and object-mode output, else null. ``HiddenSideScorer`` with the clip's dataset
+    ``K``; writes ``hidden_side.npz`` (stride-4 ``err``/``cls`` grids) beside metrics.json.
 - ``prepass`` / ``prepass_incomplete`` go into run.json for methods exposing a pre-pass cache
   (``method.prepass``); frames missing from the cache are the method's to report ``lost``.
 - Videos: ``grid.mp4`` (numbered-grid diagnostic) and ``material.mp4``
@@ -75,6 +78,7 @@ from ..metrics import (AUX_DEPTH, AUX_MESH_FACES, AUX_MESH_VERTS, MemoryMonitor,
                        changed_outside, compute_budget, coordinate_jitter, coverage_frame,
                        coverage_summary, depth_scale, distortion_frame, distortion_summary,
                        foldover_count, foldover_summary, geometry_stability, image_slip_frame,
+                       HiddenSideScorer,
                        jandf, jump_count, landmark_3d_positions, occlusion_frame,
                        occlusion_summary, pose_errors, pose_errors_axis, reappearance,
                        sample_uv, slip_from_samples, update_discontinuity)
@@ -87,6 +91,7 @@ ORANGE_PEEL_PNG = Path(__file__).parents[3] / "data" / "textures" / "procedural_
 INTRINSICS_MODES = ("dataset", "estimated", "guess")
 N_FAILURES = 5
 MAX_DIAGNOSTIC_ARRAY_SIZE = 64
+HIDDEN_SIDE_NPZ = "hidden_side.npz"
 
 
 @dataclass
@@ -105,6 +110,7 @@ class RunConfig:
     mask_control: bool = False
     worker_kind: str = "deferred"
     nominal_ms: dict[str, float] = field(default_factory=dict)
+    hidden_side: bool = False
 
     def to_log(self) -> dict:
         """All fields; ``controls`` is logged as its sorted keys only, plus ``control_values``:
@@ -113,6 +119,13 @@ class RunConfig:
         d["controls"] = sorted(self.controls)
         d["control_values"] = {k: v for k, v in sorted(self.controls.items()) if isinstance(v, str)}
         return d
+
+
+def _scoring_K(clip: Clip) -> Intrinsics:
+    """The clip's dataset K: ground-truth scoring projects true points, whatever K the method got."""
+    if clip.K is None:
+        raise ValueError(f"{clip.id}: hidden_side scoring needs the clip's dataset K")
+    return clip.K
 
 
 def load_texture(name: str) -> np.ndarray:
@@ -446,6 +459,7 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
     foldover_counts: list[int] = []
     jf_packed: list[tuple] = []   # (shown, valid-region, gt) bit-packed per frame
     occ_has, occ_err = [], []
+    hidden_scorer = None
     gt_masks = clip.masks.get("gt")
     occluder_masks, silhouette_masks = clip.masks.get("occluder_gt"), clip.masks.get("silhouette_gt")
     events_by_frame: dict[int, list[str]] = {}
@@ -595,6 +609,10 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
                                else transform(T_gt[0], gt.obj_xyz[both]) / tile_world0)
                         dense_err = float(np.median(np.linalg.norm(coords[both] - ref, axis=1)))
                     jump_series.append(dense_err)
+                    if cfg.hidden_side and coord_kind == "obj":
+                        if t == 0:
+                            hidden_scorer = HiddenSideScorer(_scoring_K(clip), dense)
+                        hidden_scorer.add_frame(t, out, mask, gt=gt)
                     if t == 0:
                         Z = _method_depth(out, mask)
                         if Z is not None:
@@ -755,6 +773,11 @@ def run_offline(clip: Clip, method: WrapMethod, cfg: RunConfig, out_root: Path =
                 **geometry_stability(stability_positions, diameter),
                 "n_frames": len(stability_positions), "diameter": diameter,
                 "diameter_source": source}
+    if cfg.hidden_side:
+        metrics["hidden_side"] = None
+        if hidden_scorer is not None:
+            metrics["hidden_side"] = hidden_scorer.summary()
+            hidden_scorer.save(run_dir / HIDDEN_SIDE_NPZ)
     write_json(run_dir / "metrics.json", metrics)
 
     if mask_policy is not None:
