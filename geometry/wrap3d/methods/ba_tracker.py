@@ -16,7 +16,7 @@ from ..keyframes import Keyframe
 from ..mesh import reference_diagonal
 from ..render import RenderOutput
 from .base import WrapOutput
-from .memory import MemoryMethod
+from .memory import MemoryMethod, display_reference_coordinates
 
 
 @dataclass
@@ -253,42 +253,13 @@ class BATracker(MemoryMethod):
                        diag: dict) -> WrapOutput:
         out = super()._render_output(r, mask, T, diag)
         if self._geometry_moved:
-            self._display_reference_coordinates(r, out, diag)
+            display_reference_coordinates(self._mesh, r, out, diag)
         return out
 
     def _display_reference_coordinates(self, r: RenderOutput, out: WrapOutput,
                                        diag: dict) -> None:
-        """Replace ray-hit object points and normals with ``obj_ref`` interpolation.
-
-        The hit face and barycentric weights come from the moved mesh; the coordinates
-        come from the vertices' creation-time positions. Pixels whose face has no
-        finite reference keep the ray-hit values and are counted.
-        """
-        obj_ref = self._mesh.attributes.get("obj_ref")
-        valid = np.asarray(out.valid, bool)
-        if out.obj_xyz is None or not valid.any():
-            return
-        if obj_ref is None:
-            diag["obj_ref_fallback_px"] = int(valid.sum())
-            return
-        pixels = np.flatnonzero(valid.reshape(-1))
-        tri = np.asarray(r.tri_id, int).reshape(-1)[pixels]
-        corners = np.asarray(obj_ref, float)[self._mesh.faces[tri]]          # (n, 3, 3)
-        bary = np.asarray(r.bary, float).reshape(-1, 2)[pixels]
-        weights = np.column_stack((1.0 - bary[:, 0] - bary[:, 1], bary))
-        points = np.einsum("nk,nkc->nc", weights, corners)
-        normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
-        with np.errstate(invalid="ignore", divide="ignore"):
-            normals /= np.linalg.norm(normals, axis=1, keepdims=True)
-        rendered_normals = np.asarray(out.normals_obj, float).reshape(-1, 3)[pixels]
-        normals[np.sum(normals * rendered_normals, axis=1) < 0] *= -1   # face the ray
-        ok = np.isfinite(points).all(axis=1) & np.isfinite(normals).all(axis=1)
-        obj_xyz = np.array(out.obj_xyz, float, copy=True)
-        normals_obj = np.array(out.normals_obj, float, copy=True)
-        obj_xyz.reshape(-1, 3)[pixels[ok]] = points[ok]
-        normals_obj.reshape(-1, 3)[pixels[ok]] = normals[ok]
-        out.obj_xyz, out.normals_obj = obj_xyz, normals_obj
-        diag["obj_ref_fallback_px"] = int((~ok).sum())
+        """``memory.display_reference_coordinates`` on this tracker's mesh (kept for callers)."""
+        display_reference_coordinates(self._mesh, r, out, diag)
 
     def _record_frame(self, frame: int, out: WrapOutput) -> None:
         n = min(len(self.ids), len(self.points3d), len(self.heldout), len(self.pts))
