@@ -955,6 +955,9 @@ def _record_runnable(cache_root: Path, job: str, built: bool, error: str = "", s
             rec = {}
     built_l = rec.get("built") if isinstance(rec.get("built"), list) else []
     oom_l = rec.get("oom") if isinstance(rec.get("oom"), list) else []
+    if "built" not in rec and rec.get("runnable") is True:     # pre-fix-round-1 record
+        built_l = [{"job": str(rec.get("note", "unknown")).removesuffix(" built"),
+                    "at": rec.get("at")}]
     if built:
         built_l = [b for b in built_l if b.get("job") != job] + [{"job": job, "at": now_iso()}]
     else:
