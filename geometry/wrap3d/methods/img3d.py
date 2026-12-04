@@ -20,10 +20,16 @@ the fit gates is ``failed (fit)``. Either way every frame (frame 0 included) is 
 Depth Pro surface is used only as the registration target, never as the model.
 
 ``correction``: ``fixed`` never reshapes the mesh (Exp 5's depth-keyframe job still runs and
-may append surface extensions after the predicted vertices). ``nudge`` (Task X5) moves
-vertices in a background job and sets ``_geometry_moved``; from then on displayed
-``obj_xyz`` and ``normals_obj`` are interpolated from ``obj_ref``
-(``memory.display_reference_coordinates``), so texture coordinates never move.
+may append surface extensions after the predicted vertices). ``nudge`` (Task X5) runs the same
+job (same kind, keyframes, extensions and timing) and, at alignment fitness >= 0.6, also
+computes a displacement field toward the aligned keyframe depth (``nudge_field``). The field
+is applied when the keyframe is integrated (``_on_keyframe_added``, after the worker
+adapter's stale checks): to the job snapshot's vertices, the live track points and every
+keyframe's ``points_obj``; it sets ``_geometry_moved``. From then on displayed ``obj_xyz``
+and ``normals_obj`` are interpolated from ``obj_ref``
+(``memory.display_reference_coordinates``), so texture coordinates never move. A skipped
+nudge leaves a ``nudge_skipped:<reason>`` event and ``diagnostics["nudge"]``; an applied one
+``mesh_nudged:<n_moved>`` and ``diagnostics["nudge"]`` (``max_disp_frac``, ``mesh_stretch``).
 
 ``run_params`` (logged by the runner as ``method_params``; one dict, updated in place) holds
 the status, the build failure detail, the ``FitResult`` fields, ``build_ms`` / ``peak_mem_mb``
@@ -34,17 +40,23 @@ from the cache meta, ``registration_ms``, ``n_faces_raw``, ``decimated`` and
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Literal
 
 import numpy as np
+from scipy.spatial import cKDTree
 
-from ..camera import transform
+from ..async_worker import JobResult
+from ..camera import invert_pose, project, transform, unproject
 from ..img3d_register import register_prediction
-from ..mesh import Mesh
+from ..keyframes import Keyframe
+from ..mesh import Mesh, reference_diagonal
+from ..metrics.shape import mesh_stretch
 from ..render import RenderOutput
 from .base import InitData, WrapOutput
-from .memory import MemoryMethod, display_reference_coordinates
+from .memory import (EXTENSION_MIN_FITNESS, DepthKeyframeResult, MemoryMethod,
+                     UpdateDepthAlignment, display_reference_coordinates)
 from .pnp import reference_depth
 from .schedules import FROZEN_TRIGGER_PARAMETERS
 
@@ -54,6 +66,132 @@ STATUS_OK = "ok"
 FAILED_FIT = "failed (fit)"
 # Object-mode placeholders for the all-lost output of a failed run (no mesh, so no placement).
 _FAILED_TILE_WORLD = 1.0
+
+# Nudge starting values (the plan's grid: sigma in {0.02, 0.05, 0.10}, cap in {0.01, 0.02,
+# 0.05}; tuned once and frozen in Task X7). All are fractions of the frame-0 reference
+# diagonal (the registered startup mesh's bounding-box diagonal).
+NUDGE_SIGMA_FRAC = 0.05
+NUDGE_CAP_FRAC = 0.02
+NUDGE_REJECT_FRAC = 0.03           # Exp 5's max_dist: a residual longer than this is an outlier
+NUDGE_MAX_REJECTED_FRAC = 0.5      # more measured residuals rejected than this: no vertex moves
+NUDGE_VISIBLE_TOL_FRAC = 0.01      # vertex depth vs rendered depth at its pixel (visibility)
+_FIELD_CHUNK_ENTRIES = 4_000_000   # query x source distances evaluated per chunk
+
+
+@dataclass
+class NudgeField:
+    """A smooth displacement field from residuals measured at ``sources``.
+
+    At a query point: the Gaussian-weighted (σ = ``sigma``) mean of the residuals at sources
+    within ``2 sigma`` (weights normalized over those sources); zero where no source is
+    within ``2 sigma``; each displacement's length clamped to ``cap``.
+    """
+    sources: np.ndarray       # (M,3) measured vertex positions (object frame)
+    residuals: np.ndarray     # (M,3) kept residuals along the vertex normals
+    sigma: float
+    cap: float
+
+    def __call__(self, points: np.ndarray) -> np.ndarray:
+        points = np.asarray(points, float).reshape(-1, 3)
+        out = np.zeros_like(points)
+        finite = np.flatnonzero(np.isfinite(points).all(axis=1))
+        if not len(self.sources) or not len(finite):
+            return out
+        radius2 = (2.0 * self.sigma) ** 2
+        tree = cKDTree(self.sources)
+        nearest, _ = tree.query(points[finite], k=1,
+                                distance_upper_bound=2.0 * self.sigma * (1 + 1e-9) + 1e-12)
+        candidates = finite[np.isfinite(nearest)]
+        s2 = np.einsum("ij,ij->i", self.sources, self.sources)
+        chunk = max(1, _FIELD_CHUNK_ENTRIES // len(self.sources))
+        for start in range(0, len(candidates), chunk):
+            idx = candidates[start:start + chunk]
+            q = points[idx]
+            d2 = np.einsum("ij,ij->i", q, q)[:, None] + s2[None, :] - 2.0 * (q @ self.sources.T)
+            np.maximum(d2, 0.0, out=d2)
+            w = np.where(d2 <= radius2, np.exp(-0.5 * d2 / self.sigma ** 2), 0.0)
+            total = w.sum(axis=1)
+            ok = total > 0
+            out[idx[ok]] = (w[ok] @ self.residuals) / total[ok, None]
+        norms = np.linalg.norm(out, axis=1)
+        over = norms > self.cap
+        out[over] *= (self.cap / norms[over])[:, None]
+        return out
+
+
+def nudge_field(vertices: np.ndarray, normals: np.ndarray, visible: np.ndarray,
+                observed: np.ndarray, diagonal: float, sigma_frac: float, cap_frac: float,
+                reject_frac: float = NUDGE_REJECT_FRAC) -> tuple[NudgeField, dict]:
+    """The field ``nudge_displacements`` evaluates, and its counts.
+
+    A visible vertex with a finite observed point and a finite unit normal is measured; its
+    residual is ``((p_obs - v) . n) n``, kept if its length is at most
+    ``reject_frac * diagonal``. Counts: ``n_visible``, ``n_measured``, ``n_rejected``.
+    """
+    diagonal = float(diagonal)
+    if not np.isfinite(diagonal) or diagonal <= 0:
+        raise ValueError(f"diagonal must be finite and positive, got {diagonal}")
+    if not (sigma_frac > 0 and cap_frac >= 0 and reject_frac >= 0):
+        raise ValueError("sigma_frac must be positive; cap_frac and reject_frac non-negative")
+    vertices = np.asarray(vertices, float).reshape(-1, 3)
+    normals = np.asarray(normals, float).reshape(-1, 3)
+    observed = np.asarray(observed, float).reshape(-1, 3)
+    visible = np.asarray(visible, bool).reshape(-1)
+    if not (len(normals) == len(observed) == len(visible) == len(vertices)):
+        raise ValueError("vertices, normals, visible and observed must have the same length")
+    with np.errstate(invalid="ignore", divide="ignore"):
+        unit = normals / np.linalg.norm(normals, axis=1, keepdims=True)
+    measured = (visible & np.isfinite(observed).all(axis=1) & np.isfinite(unit).all(axis=1)
+                & np.isfinite(vertices).all(axis=1))
+    along = np.einsum("ij,ij->i", observed[measured] - vertices[measured], unit[measured])
+    residuals = along[:, None] * unit[measured]
+    keep = np.abs(along) <= reject_frac * diagonal
+    field_ = NudgeField(sources=vertices[measured][keep].copy(), residuals=residuals[keep],
+                        sigma=float(sigma_frac) * diagonal, cap=float(cap_frac) * diagonal)
+    counts = {"n_visible": int(visible.sum()), "n_measured": int(measured.sum()),
+              "n_rejected": int((~keep).sum())}
+    return field_, counts
+
+
+def nudge_displacements(vertices: np.ndarray, normals: np.ndarray, visible: np.ndarray,
+                        observed: np.ndarray, diagonal: float, sigma_frac: float,
+                        cap_frac: float, reject_frac: float = NUDGE_REJECT_FRAC) -> np.ndarray:
+    """(V,3) displacements moving ``vertices`` toward ``observed`` along their normals.
+
+    For each visible vertex with a finite observed point, the residual along its normal,
+    ``((p_obs - v) . n) n``, kept if its length is at most ``reject_frac * diagonal``. The
+    kept residuals are spread to all vertices with a Gaussian of σ = ``sigma_frac *
+    diagonal`` (weights normalized over measured vertices within 2σ; a vertex with no
+    measured neighbour within 2σ does not move); each displacement is then clamped to
+    ``cap_frac * diagonal``.
+    """
+    field_, _ = nudge_field(vertices, normals, visible, observed, diagonal, sigma_frac,
+                            cap_frac, reject_frac)
+    return field_(vertices)
+
+
+def _vertex_normals(mesh: Mesh) -> np.ndarray:
+    """Area-weighted vertex normals (unit; zero rows stay NaN-free zeros)."""
+    tri = mesh.vertices[mesh.faces]
+    face_n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    vn = np.zeros_like(mesh.vertices)
+    for k in range(3):
+        np.add.at(vn, mesh.faces[:, k], face_n)
+    return vn / np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-300)
+
+
+@dataclass
+class NudgeKeyframeResult(DepthKeyframeResult):
+    """Exp 5's depth-keyframe result plus the nudge computed for the job's mesh snapshot.
+
+    ``displacements`` (``n_snapshot`` x 3) is None when the nudge was skipped
+    (``nudge_diag["skip"]`` says why). ``displacement_field`` moves other object points
+    (tracks, keyframe points) the same way.
+    """
+    displacements: np.ndarray | None
+    n_snapshot: int
+    displacement_field: NudgeField | None = None
+    nudge_diag: dict = field(default_factory=dict)
 
 
 def _copy_mesh(mesh: Mesh) -> Mesh:
@@ -70,7 +208,9 @@ class Img3DMethod(MemoryMethod):
     """Keyframe PnP on an image-to-3D mesh registered to frame 0 (see the module docstring)."""
 
     def __init__(self, model: Literal["sam3d", "sf3d"], correction: Literal["fixed", "nudge"],
-                 mask_source: str, cache_root: Path | None = None, **memory_kwargs):
+                 mask_source: str, cache_root: Path | None = None, *,
+                 nudge_sigma_frac: float | None = None, nudge_cap_frac: float | None = None,
+                 nudge_reject_frac: float | None = None, **memory_kwargs):
         # img3d_cache imports wrap3d.prepass, which imports the runner (which imports the
         # methods), so it is imported here; None means CACHE_ROOT_IMG3D.
         from ..img3d_cache import CACHE_ROOT_IMG3D
@@ -78,8 +218,17 @@ class Img3DMethod(MemoryMethod):
             raise ValueError(f"model {model!r} not in {MODELS}")
         if correction not in CORRECTIONS:
             raise ValueError(f"correction {correction!r} not in {CORRECTIONS}")
-        if correction == "nudge":
-            raise NotImplementedError("the nudge correction is Exp 10 Task X5")
+        nudge_args = (nudge_sigma_frac, nudge_cap_frac, nudge_reject_frac)
+        if correction == "fixed" and any(a is not None for a in nudge_args):
+            raise ValueError("nudge_* parameters only apply to correction='nudge'")
+        self.nudge_sigma_frac = float(NUDGE_SIGMA_FRAC if nudge_sigma_frac is None
+                                      else nudge_sigma_frac)
+        self.nudge_cap_frac = float(NUDGE_CAP_FRAC if nudge_cap_frac is None else nudge_cap_frac)
+        self.nudge_reject_frac = float(NUDGE_REJECT_FRAC if nudge_reject_frac is None
+                                       else nudge_reject_frac)
+        if not (self.nudge_sigma_frac > 0 and self.nudge_cap_frac >= 0
+                and self.nudge_reject_frac >= 0):
+            raise ValueError("nudge_sigma_frac must be positive; cap and reject non-negative")
         depth_source = memory_kwargs.pop("depth_source", "depthpro")
         if depth_source != "depthpro":
             # The model is the predicted mesh; Depth Pro is only the registration target.
@@ -96,6 +245,8 @@ class Img3DMethod(MemoryMethod):
         self._mesh: Mesh | None = None
         self._registered: Mesh | None = None
         self._geometry_moved = False
+        self._nudge_diagonal = float("nan")
+        self._n_nudges = 0
         # One dict, updated in place: run_offline logs it before initialize and rewrites
         # run.json after initialize, so the status and fit land there too.
         self.run_params: dict = {}
@@ -112,6 +263,12 @@ class Img3DMethod(MemoryMethod):
             silhouette_iou=None, init_used=None, n_starts=None, passed=None, ms=None,
             pose_fit=None, mesh_vertices=None, mesh_faces=None,
         )
+        if self.correction == "nudge":
+            self.run_params.update(
+                nudge_sigma_frac=self.nudge_sigma_frac, nudge_cap_frac=self.nudge_cap_frac,
+                nudge_reject_frac=self.nudge_reject_frac,
+                nudge_max_rejected_frac=NUDGE_MAX_REJECTED_FRAC,
+                nudge_visible_tol_frac=NUDGE_VISIBLE_TOL_FRAC, nudge_diagonal=None)
 
     # --- initialization -----------------------------------------------------------
 
@@ -138,6 +295,8 @@ class Img3DMethod(MemoryMethod):
         self.status = None
         self._mesh = self._registered = self.startup_mesh = None
         self._geometry_moved = False
+        self._nudge_diagonal = float("nan")
+        self._n_nudges = 0
         self._reset_run_params()
 
         pred = load_prediction(self.model, init.clip_id, self.mask_source, root=self.cache_root)
@@ -172,9 +331,13 @@ class Img3DMethod(MemoryMethod):
         super().initialize(init)          # PnP (uv_ref, triplanar, features) + memory (obj_ref, keyframe 0)
         self._registered = None
         self.startup_mesh = _copy_mesh(self._mesh)
+        # The nudge's sigma, cap and reject distance are fractions of this frame-0 diagonal.
+        self._nudge_diagonal = float(reference_diagonal(self.startup_mesh))
         self.status = STATUS_OK
         self.run_params.update(status=STATUS_OK, mesh_vertices=len(self._mesh.vertices),
                                mesh_faces=len(self._mesh.faces))
+        if self.correction == "nudge":
+            self.run_params["nudge_diagonal"] = self._nudge_diagonal
 
     def _model(self, init: InitData) -> tuple[Mesh, np.ndarray | None, dict]:
         """The registered predicted mesh in C0; depth None, so features use its own render."""
@@ -209,6 +372,136 @@ class Img3DMethod(MemoryMethod):
         if self._geometry_moved:
             display_reference_coordinates(self._mesh, r, out, diag)
         return out
+
+    # --- the nudge ----------------------------------------------------------------
+
+    def _build_depth_keyframe(self, frame_index: int, frame: np.ndarray, mask: np.ndarray,
+                              pose: np.ndarray, mesh_snapshot: Mesh) -> DepthKeyframeResult:
+        """``fixed``: Exp 5's job. ``nudge``: Exp 5's job plus the snapshot's displacements."""
+        if self.correction != "nudge":
+            return super()._build_depth_keyframe(frame_index, frame, mask, pose, mesh_snapshot)
+        alignment = self._align_update_depth(frame_index, frame, mask, pose, mesh_snapshot)
+        base = self._depth_keyframe_from_alignment(alignment, frame_index, frame, mask, pose,
+                                                   mesh_snapshot)
+        displacements, field_, diag = self._nudge_job(alignment, mask, pose, mesh_snapshot)
+        return NudgeKeyframeResult(
+            **{f.name: getattr(base, f.name) for f in fields(DepthKeyframeResult)},
+            displacements=displacements, n_snapshot=len(mesh_snapshot.vertices),
+            displacement_field=field_, nudge_diag=diag)
+
+    def _nudge_job(self, alignment: UpdateDepthAlignment, mask: np.ndarray, pose: np.ndarray,
+                   snapshot: Mesh) -> tuple[np.ndarray | None, NudgeField | None, dict]:
+        """Displacements of ``snapshot``'s vertices toward the aligned update depth.
+
+        The alignment ``correction`` maps update-depth camera points onto the snapshot
+        rendered at ``pose``, so the snapshot sits at ``pose_obs = correction^-1 @ pose`` in
+        the update depth's camera. Visible vertices: in front of that camera, inside the
+        frame and the mask, and within ``NUDGE_VISIBLE_TOL_FRAC`` of the diagonal of the
+        snapshot's depth rendered at ``pose_obs`` at their pixel. Observed point: the update
+        depth at the vertex's (nearest) pixel, back-projected and moved into the object frame
+        by ``pose_obs^-1 = pose^-1 @ correction`` (as Exp 5 places its extensions). Nearest
+        pixel, not bilinear, so no observed point mixes depths across a depth edge; the
+        residual is measured along the normal, so the sub-pixel offset hardly matters.
+        """
+        diagonal = self._nudge_diagonal
+        diag = {"fitness": float(alignment.fitness), "skip": None}
+        if alignment.fitness < EXTENSION_MIN_FITNESS:
+            diag["skip"] = "low_fitness"
+            return None, None, diag
+        correction = np.asarray(alignment.correction, float)
+        pose_obs = invert_pose(correction) @ np.asarray(pose, float)
+        rendered = (alignment.rendered if np.allclose(correction, np.eye(4), rtol=0, atol=1e-12)
+                    else alignment.renderer.render(snapshot, pose_obs, self._K))
+        V = snapshot.vertices
+        cam = transform(pose_obs, V)
+        H, W = mask.shape
+        with np.errstate(invalid="ignore", divide="ignore"):
+            uv = project(self._K, cam)
+        inside = (np.isfinite(uv).all(axis=1) & (cam[:, 2] > 0) & (uv[:, 0] > -0.5)
+                  & (uv[:, 0] < W - 0.5) & (uv[:, 1] > -0.5) & (uv[:, 1] < H - 0.5))
+        idx = np.flatnonzero(inside)
+        px = np.rint(uv[idx]).astype(int)
+        rows, cols = px[:, 1], px[:, 0]
+        rendered_z = np.asarray(rendered.depth, float)[rows, cols]
+        z_obs = np.asarray(alignment.depth, float)[rows, cols]
+        visible = np.zeros(len(V), bool)
+        observed = np.full_like(V, np.nan)
+        with np.errstate(invalid="ignore"):
+            visible[idx] = (mask[rows, cols] & rendered.hit[rows, cols]
+                            & (np.abs(rendered_z - cam[idx, 2])
+                               <= NUDGE_VISIBLE_TOL_FRAC * diagonal))
+            ok = visible[idx] & np.isfinite(z_obs) & (z_obs > 0)
+        points_cam = unproject(self._K, px[ok].astype(float), z_obs[ok])
+        observed[idx[ok]] = transform(invert_pose(pose_obs), points_cam)
+        field_, counts = nudge_field(V, _vertex_normals(snapshot), visible, observed, diagonal,
+                                     self.nudge_sigma_frac, self.nudge_cap_frac,
+                                     self.nudge_reject_frac)
+        diag.update(counts)
+        if counts["n_measured"] == 0:
+            diag["skip"] = "no_measured_vertices"
+            return None, None, diag
+        if counts["n_rejected"] > NUDGE_MAX_REJECTED_FRAC * counts["n_measured"]:
+            diag["skip"] = "mostly_rejected"
+            return None, None, diag
+        return field_(V), field_, diag
+
+    def _skip_nudge(self, out: WrapOutput, info: dict, reason: str) -> None:
+        info["skip"] = reason
+        out.events.append(f"nudge_skipped:{reason}")
+        out.diagnostics["nudge"] = info
+
+    def _on_keyframe_too_small(self, result: JobResult, out: WrapOutput) -> None:
+        if self.correction == "nudge":
+            self._skip_nudge(out, {"src_frame": int(result.job.src_frame)},
+                             "keyframe_too_small")
+
+    def _on_keyframe_added(self, keyframe: Keyframe, result: JobResult, timestamp: float,
+                           out: WrapOutput) -> None:
+        """Apply the job's nudge. Stale (generation / lost) results never get here: the
+        worker adapter discards them with ``async_discarded:<reason>``."""
+        super()._on_keyframe_added(keyframe, result, timestamp, out)
+        if self.correction != "nudge":
+            return
+        value = result.value
+        info = {"src_frame": int(result.job.src_frame)}
+        if not isinstance(value, NudgeKeyframeResult):
+            self._skip_nudge(out, info, "no_nudge_result")
+            return
+        info.update(value.nudge_diag)
+        if value.displacements is None or value.displacement_field is None:
+            self._skip_nudge(out, info, info.get("skip") or "no_displacements")
+            return
+        n = int(value.n_snapshot)
+        disp = np.asarray(value.displacements, float)
+        if n > len(self._mesh.vertices) or disp.shape != (n, 3):
+            info.update(n_snapshot=n, n_mesh=len(self._mesh.vertices))
+            self._skip_nudge(out, info, "snapshot_mismatch")
+            return
+        norms = np.linalg.norm(disp, axis=1)
+        n_moved = int((norms > 0).sum())
+        vertices = self._mesh.vertices.copy()
+        vertices[:n] += disp
+        self._mesh = self._mesh.with_vertices(vertices)
+        field_ = value.displacement_field
+        if len(self.points3d):
+            self.points3d = self.points3d + field_(self.points3d)
+        for kf in self.keyframes.all():
+            if len(kf.points_obj):
+                kf.points_obj = kf.points_obj + field_(kf.points_obj)
+        if n_moved:
+            self._geometry_moved = True
+        self._n_nudges += 1
+        n0 = len(self.startup_mesh.vertices)
+        total = np.linalg.norm(vertices[:n0] - self.startup_mesh.vertices, axis=1)
+        diagonal = self._nudge_diagonal
+        info.update(
+            n_snapshot=n, n_moved=n_moved, n_nudges=self._n_nudges,
+            max_disp_frac=float(norms.max(initial=0.0) / diagonal),
+            max_total_disp_frac=float(total.max(initial=0.0) / diagonal),
+            mesh_stretch=mesh_stretch(self.startup_mesh.vertices, vertices[:n0],
+                                      self.startup_mesh.faces))
+        out.events.append(f"mesh_nudged:{n_moved}")
+        out.diagnostics["nudge"] = info
 
     # --- outputs ------------------------------------------------------------------
 

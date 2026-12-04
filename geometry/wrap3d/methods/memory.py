@@ -37,6 +37,22 @@ class DepthKeyframeResult:
     extension_capped: bool
 
 
+@dataclass
+class UpdateDepthAlignment:
+    """A depth job's update depth and its rigid alignment to the mesh snapshot's render.
+
+    ``correction`` maps the update depth's camera points onto the rendered surface (camera
+    frame); ``rendered`` is the snapshot rendered at the job's pose by ``renderer``.
+    """
+    depth: np.ndarray
+    rendered: RenderOutput
+    renderer: Open3DRaycastRenderer
+    fitness: float
+    rmse: float
+    correction: np.ndarray
+    overlap_points: int
+
+
 def _empty_points() -> np.ndarray:
     return np.empty((0, 3), dtype=np.float64)
 
@@ -261,6 +277,13 @@ class MemoryMethod(PnPMethod):
     def _build_depth_keyframe(self, frame_index: int, frame: np.ndarray, mask: np.ndarray,
                               pose: np.ndarray, mesh_snapshot: Mesh) -> DepthKeyframeResult:
         """Infer, align once on overlap, describe the view, and mesh unseen pixels."""
+        alignment = self._align_update_depth(frame_index, frame, mask, pose, mesh_snapshot)
+        return self._depth_keyframe_from_alignment(alignment, frame_index, frame, mask, pose,
+                                                   mesh_snapshot)
+
+    def _align_update_depth(self, frame_index: int, frame: np.ndarray, mask: np.ndarray,
+                            pose: np.ndarray, mesh_snapshot: Mesh) -> UpdateDepthAlignment:
+        """The update depth for ``frame_index`` and its p2plane alignment on the overlap."""
         depth_result = self._init.frame_depth(UPDATE_DEPTH_SOURCE, frame_index)
         depth = np.asarray(depth_result.depth, float)
         if depth.shape != mask.shape:
@@ -285,21 +308,28 @@ class MemoryMethod(PnPMethod):
             fitness, rmse = float(aligned.fitness), float(aligned.rmse)
             if np.isfinite(aligned.T).all():
                 correction = aligned.T
+        return UpdateDepthAlignment(depth=depth, rendered=rendered, renderer=renderer,
+                                    fitness=fitness, rmse=rmse, correction=correction,
+                                    overlap_points=len(source.points))
 
+    def _depth_keyframe_from_alignment(self, alignment: UpdateDepthAlignment, frame_index: int,
+                                       frame: np.ndarray, mask: np.ndarray, pose: np.ndarray,
+                                       mesh_snapshot: Mesh) -> DepthKeyframeResult:
+        """Mesh uncovered mask pixels (at fitness >= 0.6) and describe the view."""
         extension = None
         capped = False
-        uncovered = mask & ~rendered.hit
-        if fitness >= EXTENSION_MIN_FITNESS and np.any(uncovered):
-            extension, capped = _new_surface_mesh(depth, uncovered, self._K, pose,
-                                                  correction, len(mesh_snapshot.faces))
+        uncovered = mask & ~alignment.rendered.hit
+        if alignment.fitness >= EXTENSION_MIN_FITNESS and np.any(uncovered):
+            extension, capped = _new_surface_mesh(alignment.depth, uncovered, self._K, pose,
+                                                  alignment.correction, len(mesh_snapshot.faces))
         combined = (Mesh.merged([mesh_snapshot, extension]) if extension is not None
                     else mesh_snapshot)
-        key_render = renderer.render(combined, pose, self._K)
+        key_render = alignment.renderer.render(combined, pose, self._K)
         gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
         keyframe = _keyframe_from_render(frame_index, pose, gray, mask, key_render)
         return DepthKeyframeResult(
-            keyframe=keyframe, extension=extension, fitness=fitness, rmse=rmse,
-            overlap_points=len(source.points),
+            keyframe=keyframe, extension=extension, fitness=alignment.fitness,
+            rmse=alignment.rmse, overlap_points=alignment.overlap_points,
             extension_faces=0 if extension is None else len(extension.faces),
             extension_capped=capped,
         )
@@ -321,6 +351,8 @@ class MemoryMethod(PnPMethod):
                 out.events.append("keyframe_added")
                 changed = True
                 self._on_keyframe_added(value.keyframe, result, timestamp, out)
+            else:
+                self._on_keyframe_too_small(result, out)
             if value.extension is not None and value.fitness >= EXTENSION_MIN_FITNESS:
                 self._mesh = Mesh.merged([self._mesh, value.extension])
                 out.events.append(f"surface_extended:{value.extension_faces}")
@@ -347,6 +379,10 @@ class MemoryMethod(PnPMethod):
                            timestamp: float, out: WrapOutput) -> None:
         """Hook called after a completed depth job adds a keyframe to the store."""
         del keyframe, result, timestamp, out
+
+    def _on_keyframe_too_small(self, result: JobResult, out: WrapOutput) -> None:
+        """Hook called when a completed depth job's keyframe has too few points to add."""
+        del result, out
 
     def _launch_update(self, frame: np.ndarray, mask: np.ndarray, timestamp: float,
                        out: WrapOutput) -> None:

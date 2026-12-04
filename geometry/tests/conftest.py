@@ -39,3 +39,25 @@ def tiny_scene(tmp_path_factory):
         return load_synthetic(paths[key])
 
     return make
+
+
+LONG_TURN_FRAMES = 36
+
+
+@pytest.fixture(scope="session")
+def long_turn_clip(tmp_path_factory):
+    """``tiny_scene("asymmetric", "turn_away_return")`` with LONG_TURN_FRAMES frames.
+
+    The 12-frame tiny clip turns 30-40 degrees per frame near the peak; LK loses every
+    track by frame 3 there for any PnP tracker, so Exp 10's comparisons would be 0 vs 0.
+    Same scene, sampled 3x more finely (~4 degrees per frame near the middle). Shared by
+    ``test_exp10_img3d.py`` and ``test_exp10_nudge.py``.
+    """
+    import dataclasses
+
+    from wrap3d.data.synthetic import load_synthetic
+    from wrap3d.synthetic.config import tiny_config
+    from wrap3d.synthetic.generate import generate_scene
+    cfg = tiny_config("asymmetric", "turn_away_return")
+    cfg = dataclasses.replace(cfg, n_frames=LONG_TURN_FRAMES, name=f"{cfg.name}_n{LONG_TURN_FRAMES}")
+    return load_synthetic(generate_scene(cfg, tmp_path_factory.mktemp("long_turn")))

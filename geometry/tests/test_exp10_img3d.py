@@ -7,7 +7,6 @@ the true frame-0 depth at the run's focal stands in for it (as in ``test_exp9_ff
 It reaches the method only through ``init.depth``, the slot real Depth Pro output uses.
 """
 import copy
-import dataclasses
 import json
 
 import numpy as np
@@ -31,7 +30,6 @@ R_CANON = Rotation.from_euler("xyz", [90, 30, -45], degrees=True).as_matrix()
 S_CANON = 0.5
 T_CANON = np.array([0.1, -0.2, 0.3])
 BUILD_MS, PEAK_MEM_MB = 4321.0, 2048.0
-LONG_TURN_FRAMES = 36
 
 
 def _sim(R, s, t):
@@ -122,23 +120,6 @@ def _peak_turn_frame(clip) -> int:
 @pytest.fixture(scope="module")
 def turn_clip(tiny_scene):
     return tiny_scene("asymmetric", "turn_away_return")
-
-
-@pytest.fixture(scope="module")
-def long_turn_clip(tmp_path_factory):
-    """``tiny_scene("asymmetric", "turn_away_return")`` with LONG_TURN_FRAMES frames.
-
-    The 12-frame tiny clip turns 30-40 degrees per frame near the peak; LK loses every
-    track by frame 3 there for any PnP tracker (both this method and the baseline), so the
-    coverage comparison would be 0 vs 0. Same scene, sampled 3x more finely (~4 degrees
-    per frame near the middle).
-    """
-    from wrap3d.data.synthetic import load_synthetic
-    from wrap3d.synthetic.config import tiny_config
-    from wrap3d.synthetic.generate import generate_scene
-    cfg = tiny_config("asymmetric", "turn_away_return")
-    cfg = dataclasses.replace(cfg, n_frames=LONG_TURN_FRAMES, name=f"{cfg.name}_n{LONG_TURN_FRAMES}")
-    return load_synthetic(generate_scene(cfg, tmp_path_factory.mktemp("long_turn")))
 
 
 @pytest.fixture(scope="module")
