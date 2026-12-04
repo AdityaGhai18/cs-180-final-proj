@@ -452,3 +452,52 @@ def test_tune_refuses_to_overwrite(tmp_path, exp10, capsys):
     err = capsys.readouterr().err
     assert "--force" in err and "0.05" in err
     assert not (tmp_path / "runs" / "exp10").exists()
+
+
+# --- timing gate: caffeinate wrapper is self ---------------------------------------------------
+
+class _FakeProc:
+    def __init__(self, pid, cmdline, cwd="/proj/geometry"):
+        self.info = {"pid": pid, "cmdline": cmdline}
+        self._cwd = cwd
+
+    def cwd(self):
+        return self._cwd
+
+
+def _gate(monkeypatch, own, others):
+    gate = _load("run_exp5")
+
+    class Me:
+        def cmdline(self):
+            return own
+
+        def parents(self):
+            return []
+
+    monkeypatch.setattr(gate.psutil, "Process", Me)
+    monkeypatch.setattr(gate.psutil, "process_iter", lambda attrs=None: iter(others))
+    monkeypatch.setattr(gate.os, "getloadavg", lambda: (0.5, 0.5, 0.5))
+    return gate
+
+
+OWN = ["/proj/.venv/bin/python", "-u", "scripts/run_exp10.py", "--all"]
+
+
+def test_gate_ignores_caffeinate_wrapper_of_own_command(monkeypatch):
+    wrapper = _FakeProc(1, ["caffeinate", "-i", "../.venv/bin/python", "-u",
+                            "scripts/run_exp10.py", "--all"])
+    _gate(monkeypatch, OWN, [wrapper])._assert_timing_host_idle()
+
+
+def test_gate_blocks_caffeinate_wrapping_other_run(monkeypatch):
+    other = _FakeProc(2, ["caffeinate", "-i", "../.venv/bin/python", "-u",
+                          "scripts/run_exp10.py", "--timing"])
+    with pytest.raises(RuntimeError, match="another benchmark/test process"):
+        _gate(monkeypatch, OWN, [other])._assert_timing_host_idle()
+
+
+def test_gate_blocks_plain_pytest(monkeypatch):
+    other = _FakeProc(3, ["/proj/.venv/bin/python", "-m", "pytest", "-q"])
+    with pytest.raises(RuntimeError, match="another benchmark/test process"):
+        _gate(monkeypatch, OWN, [other])._assert_timing_host_idle()

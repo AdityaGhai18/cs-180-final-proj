@@ -70,6 +70,43 @@ def _own_lineage() -> set[int]:
     return pids
 
 
+_CAFFEINATE_ARG_FLAGS = ("-t", "-w")
+
+
+def _caffeinate_wrapped(cmdline: list[str]) -> list[str] | None:
+    """The command a ``caffeinate [flags] <cmd>`` argv wraps, or None if it is not caffeinate."""
+    if not cmdline or os.path.basename(cmdline[0]) != "caffeinate":
+        return None
+    i = 1
+    while i < len(cmdline) and cmdline[i].startswith("-"):
+        i += 2 if cmdline[i] in _CAFFEINATE_ARG_FLAGS else 1
+    return cmdline[i:]
+
+
+def _same_interpreter(ours: str, theirs: str, cwd: str | None) -> bool:
+    if os.path.basename(ours) == os.path.basename(theirs):
+        return True
+    if cwd and not os.path.isabs(theirs):
+        theirs = os.path.join(cwd, theirs)
+    return os.path.realpath(ours) == os.path.realpath(theirs)
+
+
+def _is_own_caffeinate_wrapper(process, own_cmdline: list[str]) -> bool:
+    """macOS ``caffeinate -i <cmd>`` runs ``<cmd>`` as a sibling, not a child, so the lineage
+    misses it. Treat caffeinate wrapping exactly our own command line as self; a caffeinate
+    wrapping any other command (another run_exp, a pytest) still blocks."""
+    wrapped = _caffeinate_wrapped(process.info.get("cmdline") or [])
+    if not wrapped or not own_cmdline or len(wrapped) != len(own_cmdline):
+        return False
+    if wrapped[1:] != own_cmdline[1:]:
+        return False
+    try:
+        cwd = process.cwd()
+    except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess, OSError):
+        cwd = None
+    return _same_interpreter(own_cmdline[0], wrapped[0], cwd)
+
+
 def _assert_timing_host_idle() -> None:
     """Enforce the Plan 1 R19 timing gate before any new realtime batch.
 
@@ -82,9 +119,13 @@ def _assert_timing_host_idle() -> None:
     active = []
     markers = TIMING_GATE_MARKERS
     lineage = _own_lineage()
+    try:
+        own_cmdline = psutil.Process().cmdline()
+    except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+        own_cmdline = []
     for process in psutil.process_iter(["pid", "cmdline"]):
         try:
-            if process.info["pid"] in lineage:
+            if process.info["pid"] in lineage or _is_own_caffeinate_wrapper(process, own_cmdline):
                 continue
             command = " ".join(process.info.get("cmdline") or []).lower()
             if any(marker in command for marker in markers):
