@@ -153,9 +153,13 @@ def test_fit_static_camera_takes_scale_from_depth():
     fit = fit_chunk_similarity(poses[4:8], nxt, [3.6] * 4, [2.0] * 4)
     assert fit["fit"] == "pose_rotation" and fit["scale_from"] == "depth_ratio"
     np.testing.assert_allclose(fit["S"], S, atol=1e-9)
+    assert "scale from the median-depth ratio" in fit["reason"]          # every fallback says why
+    # No depth and no centre motion: the scale is undetermined, never guessed.
     no_depth = fit_chunk_similarity(poses[4:8], nxt)
-    assert no_depth["scale_from"] == "undetermined" and no_depth["scale"] == 1.0
-    assert "scale set to 1" in no_depth["reason"]
+    assert no_depth["scale_from"] == "undetermined" and no_depth["scale"] is None
+    assert no_depth["S"] is None and no_depth["residual_rms"] is None
+    assert no_depth["reason"].startswith("scale undetermined")
+    assert "no depth" in no_depth["reason"]
     with pytest.raises(ValueError):
         fit_chunk_similarity([], [])
 
@@ -176,6 +180,13 @@ def test_fit_rejects_umeyama_that_disagrees_with_the_poses():
     assert fit["rot_umeyama_vs_poses_deg"] == pytest.approx(30.0, abs=1e-6)
     assert "rejected" in fit["reason"]
     np.testing.assert_allclose(split_similarity(fit["S"])[1], _rot([0, 1, 0], 50), atol=1e-9)
+    # The distrusted centres do not set the scale either: the depth ratio does.
+    assert fit["scale_from"] == "depth_ratio" and fit["scale"] == pytest.approx(1.5)
+    assert "not the rejected centres" in fit["reason"]
+    # Rejected, and no depth to replace the centres' scale: undetermined.
+    bare = fit_chunk_similarity(poses[:4], nxt)
+    assert bare["umeyama_rejected"] and bare["S"] is None and bare["scale_from"] == "undetermined"
+    assert bare["reason"].startswith("scale undetermined") and "rejected" in bare["reason"]
 
 
 def test_fit_small_baseline_takes_scale_from_depth():
@@ -187,6 +198,7 @@ def test_fit_small_baseline_takes_scale_from_depth():
     assert not fit["umeyama_tried"] and fit["fit"] == "pose_rotation"
     assert fit["scale_from"] == "depth_ratio" and fit["scale"] == pytest.approx(0.8)
     assert fit["baseline_rel"] < ff3d_align.MIN_BASELINE_REL
+    assert "median-depth ratio" in fit["reason"]
 
 
 def test_apply_similarity_keeps_poses_rigid():
@@ -387,7 +399,8 @@ def test_is_oom(vggt):
 
 # --- Runner.run with the model faked: cache files, OOM retry, and ff3d_align end to end ----------
 
-def _fake_runner(vggt, poses, depth, oom_above=None, chunk_scales=(1.0, 0.5, 2.0, 1.3)):
+def _fake_runner(vggt, poses, depth, oom_above=None, chunk_scales=(1.0, 0.5, 2.0, 1.3),
+                 chunk0_scale=1.0):
     """The real ``Runner.run`` with ``infer_paths`` replaced: each chunk's poses are in its first
     frame's camera at a known scale, as VGGT's would be."""
     class Fake(vggt.Runner):
@@ -403,7 +416,7 @@ def _fake_runner(vggt, poses, depth, oom_above=None, chunk_scales=(1.0, 0.5, 2.0
             self.calls.append((ts[0], len(ts)))
             if oom_above is not None and len(ts) > oom_above:
                 raise RuntimeError("MPS backend out of memory (fake)")
-            scale = chunk_scales[(ts[0] // 20) % len(chunk_scales)] if ts[0] else 1.0
+            scale = chunk_scales[(ts[0] // 20) % len(chunk_scales)] if ts[0] else chunk0_scale
             base = poses[ts[0]]
             G = similarity_matrix(1.0 / scale, base[:3, :3], base[:3, 3])
             c2w = np.stack([apply_similarity(np.linalg.inv(G), poses[t]) for t in ts])
@@ -442,6 +455,47 @@ def test_run_writes_chunks_that_align_back(vggt, tmp_path):
     _assert_poses(load_cam2world(cache), poses, atol=1e-4)
     assert [r["fit"] for r in alignment_info(cache)["chunks"]] == ["reference", "umeyama",
                                                                     "umeyama"]
+
+
+def test_chained_translations_are_in_frame0_depth_units(vggt, tmp_path):
+    """Chunk 0's own scale is not 1 (VGGT's units are arbitrary): the chained poses come out in
+    chunk 0's units, the same units as frame 0's ``depth``, whatever the later chunks' scales."""
+    k = 0.37                                            # chunk 0 units per true unit
+    poses = _trajectory("spiral", 50)
+    runner = _fake_runner(vggt, poses, depth=[4.0] * 50, chunk0_scale=k)
+    frames = [Path(f"{t:06d}.png") for t in range(50)]
+    vggt.run_job(runner, frames, vggt.cache_dir(CLIP, "full", tmp_path),
+                 {"model": vggt.MODEL_KEY, "variant": "full"}, vggt.input_geometry(640, 480),
+                 log=lambda m: None)
+    cache = PrepassCache("ff3d/vggt", CLIP, "full", root=tmp_path)
+    depth0 = cache.load(0)["depth"]
+    np.testing.assert_allclose(depth0, 4.0 * k, rtol=1e-6)
+    got = load_cam2world(cache)
+    expect = [similarity_matrix(k, np.eye(3), np.zeros(3)) @ T for T in poses]  # scaled copies
+    for T in expect:
+        T[:3, :3] = T[:3, :3] / k
+    _assert_poses(got, expect, atol=1e-4)
+    # Translation over depth is unit-free and matches the truth.
+    for t in (10, 30, 49):
+        np.testing.assert_allclose(got[t][:3, 3] / float(np.nanmedian(depth0)),
+                                   poses[t][:3, 3] / 4.0, atol=1e-5)
+    rows = alignment_info(cache)["chunks"]
+    assert [r["cum_scale"] for r in rows] == pytest.approx([1.0, k / 0.5, k / 2.0], rel=1e-4)
+
+
+def test_undetermined_scale_breaks_the_chain(tmp_path):
+    """A static camera with no usable depth: chunk 1's scale cannot be determined, so chunk 1 is
+    unaligned (not given a guessed scale of 1) and every later chunk with it."""
+    poses = _trajectory("static", 64)
+    cache, _ = _write_vggt_cache(tmp_path, poses, depth=[float("nan")] * 64)
+    got = load_cam2world(cache)
+    _assert_poses(got, poses, frames=range(24))         # chunk 0 only
+    info = alignment_info(cache)
+    rows = {r["chunk"]: r for r in info["chunks"]}
+    assert not rows[1]["aligned"] and rows[1]["reason"].startswith("scale undetermined")
+    assert rows[1]["scale"] is None and rows[1]["scale_from"] == "undetermined"
+    assert rows[2]["reason"] == "chunk 1 not aligned" and not rows[2]["aligned"]
+    assert info["unaligned_frames"] == list(range(24, 64))
 
 
 def test_run_retries_at_12_after_out_of_memory(vggt, tmp_path):

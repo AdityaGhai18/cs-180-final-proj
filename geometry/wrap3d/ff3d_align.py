@@ -21,11 +21,13 @@ often nearly collinear (smooth motion), or move by little more than their noise,
 static camera), and then Umeyama's rotation, or everything, is undetermined. Such a pair is
 fitted by ``pose_rotation`` instead: the rotation from the overlap frames' own camera rotations
 (both chunks predict them), the scale by least squares on the centres given that rotation, or,
-when the centres spread over less than ``MIN_BASELINE_REL`` of the depth, from the ratio of the
-frames' median depths (``fit_chunk_similarity``).
+when the centres spread over less than ``MIN_BASELINE_REL`` of the depth or Umeyama was rejected,
+from the ratio of the frames' median depths (``fit_chunk_similarity``). Each fallback records its
+``reason``.
 
 Frames missing from the cache, or in a chunk that cannot be chained (no usable overlap with an
-aligned chunk), are absent from the result. Nothing is interpolated.
+aligned chunk, or no way to determine its scale: reason "scale undetermined", never a guessed 1),
+are absent from the result, and so is every later chunk. Nothing is interpolated.
 """
 from __future__ import annotations
 
@@ -125,7 +127,10 @@ def fit_chunk_similarity(prev: list[np.ndarray], nxt: list[np.ndarray],
     ``min_planarity``, spread >= ``min_baseline_rel`` x the median depth) and its rotation is
     within ``max_rot_disagree_deg`` of the one the overlap frames' rotations imply; otherwise
     ``pose_rotation`` (see the module docstring). ``umeyama_tried`` / ``umeyama_rejected`` say
-    whether Umeyama was attempted and turned down for that disagreement. Returns ``S`` and diagnostics:
+    whether Umeyama was attempted and turned down for that disagreement; a rejected fit's centres
+    are not used for the scale either (the depth ratio is). Every fallback sets ``reason``. When no
+    scale can be determined, nothing is guessed: ``S`` and ``scale`` are None, ``scale_from`` is
+    "undetermined" and ``reason`` starts "scale undetermined". Returns ``S`` and diagnostics:
     ``residual_rms`` (centre residual, previous chunk's units), ``residual_rel_spread``,
     ``residual_rel_depth``, ``rot_disagreement_deg_max`` (how far the fitted rotation is from
     the one each overlap frame's own rotations imply), ``scale_depth_ratio``.
@@ -158,40 +163,70 @@ def fit_chunk_similarity(prev: list[np.ndarray], nxt: list[np.ndarray],
     if tried:
         s_u, R_u, t_u = umeyama(src, dst, with_scale=True)
         ume = {"scale": float(s_u), "rot_vs_poses_deg": _angle_deg(R_pose.T @ R_u)}
-    if ume is not None and ume["rot_vs_poses_deg"] <= max_rot_disagree_deg:
-        fit = "umeyama"
+    rejected = ume is not None and ume["rot_vs_poses_deg"] > max_rot_disagree_deg
+    reasons: list[str] = []
+    s = None
+    if ume is not None and not rejected:
+        fit, scale_from = "umeyama", "centres"
         s, R, t = s_u, R_u, t_u
     else:
-        fit = "pose_rotation"
-        R = R_pose
-        if ume is not None:
-            reason = (f"umeyama rotation {ume['rot_vs_poses_deg']:.1f} deg from the overlap poses' "
-                      "rotation: rejected")
-        p, q = src - src.mean(0), dst - dst.mean(0)
-        if baseline_ok:
-            s = float(np.einsum("ij,ij->", (R @ p.T).T, q) / np.einsum("ij,ij->", p, p))
-            scale_from = "centres"
-        elif depth_ratio is not None:
-            s, scale_from = depth_ratio, "depth_ratio"
+        fit, R = "pose_rotation", R_pose
+        spread = f"camera centres spread over {baseline_rel:.2%} of the depth"
+        if rejected:
+            # The guard distrusts these centres: their scale is not used either.
+            reasons.append(f"umeyama rotation {ume['rot_vs_poses_deg']:.1f} deg from the overlap "
+                           "poses' rotation: rejected, rotation from the poses")
+            if depth_ratio is not None:
+                s, scale_from = depth_ratio, "depth_ratio"
+                reasons.append("scale from the median-depth ratio, not the rejected centres")
+            else:
+                scale_from = "undetermined"
+                reasons.append("no depth to replace the rejected centres' scale")
         else:
-            s, scale_from = 1.0, "undetermined"
-            reason = "camera centres do not move and no depth: scale set to 1"
-        if not np.isfinite(s) or s <= 0:
-            s, scale_from = (depth_ratio, "depth_ratio") if depth_ratio else (1.0, "undetermined")
-        t = (dst - s * (R @ src.T).T).mean(axis=0)
-    resid = dst - (s * (R @ src.T).T + t)
-    residual = float(np.sqrt((resid ** 2).sum(axis=1).mean()))
-    disagree = max(_angle_deg(P[k, :3, :3].T @ R @ N[k, :3, :3]) for k in range(n))
+            reasons.append("centres too few, collinear or static for umeyama "
+                           f"(n={n}, planarity {planarity:.3f}): rotation from the poses")
+            if baseline_ok:
+                p, q = src - src.mean(0), dst - dst.mean(0)
+                s_c = float(np.einsum("ij,ij->", (R @ p.T).T, q) / np.einsum("ij,ij->", p, p))
+                if np.isfinite(s_c) and s_c > 0:
+                    s, scale_from = s_c, "centres"
+                    reasons.append("scale by least squares on the centres")
+                elif depth_ratio is not None:
+                    s, scale_from = depth_ratio, "depth_ratio"
+                    reasons.append(f"centre scale {s_c:.3g} not positive: scale from the "
+                                   "median-depth ratio")
+                else:
+                    scale_from = "undetermined"
+                    reasons.append(f"centre scale {s_c:.3g} not positive and no depth")
+            elif depth_ratio is not None:
+                s, scale_from = depth_ratio, "depth_ratio"
+                reasons.append(f"{spread} (< {min_baseline_rel:.0%}): scale from the "
+                               "median-depth ratio")
+            else:
+                scale_from = "undetermined"
+                reasons.append(f"{spread} (< {min_baseline_rel:.0%}) and no depth")
+        if s is not None:
+            t = (dst - s * (R @ src.T).T).mean(axis=0)
+    if s is None:
+        # Never guessed: the caller marks the chunk unaligned, which breaks the chain there.
+        reason = "scale undetermined: " + "; ".join(reasons)
+        S = residual = disagree = None
+    else:
+        reason = "; ".join(reasons) or None
+        S = similarity_matrix(s, R, t)
+        resid = dst - (s * (R @ src.T).T + t)
+        residual = float(np.sqrt((resid ** 2).sum(axis=1).mean()))
+        disagree = float(max(_angle_deg(P[k, :3, :3].T @ R @ N[k, :3, :3]) for k in range(n)))
     return {
-        "S": similarity_matrix(s, R, t), "fit": fit, "scale": float(s),
-        "scale_from": "centres" if fit == "umeyama" else scale_from,
+        "S": S, "fit": fit, "scale": None if s is None else float(s), "scale_from": scale_from,
         "n_overlap": n, "planarity": planarity, "baseline_rel": float(baseline_rel),
         "spread_prev": spread_dst, "spread_next": spread_src,
         "residual_rms": residual,
-        "residual_rel_spread": residual / spread_dst if spread_dst > 0 else None,
-        "residual_rel_depth": residual / depth_ref if depth_ref else None,
-        "rot_disagreement_deg_max": float(disagree),
-        "umeyama_tried": bool(tried), "umeyama_rejected": bool(tried and fit != "umeyama"),
+        "residual_rel_spread": residual / spread_dst if residual is not None and spread_dst > 0
+        else None,
+        "residual_rel_depth": residual / depth_ref if residual is not None and depth_ref else None,
+        "rot_disagreement_deg_max": disagree,
+        "umeyama_tried": bool(tried), "umeyama_rejected": bool(rejected),
         "umeyama_scale": None if ume is None else ume["scale"],
         "rot_umeyama_vs_poses_deg": None if ume is None else ume["rot_vs_poses_deg"],
         "scale_depth_ratio": depth_ratio, "reason": reason,
@@ -266,8 +301,14 @@ def _align_vggt(cache: PrepassCache) -> tuple[dict[int, np.ndarray], dict]:
                                     [frames[t][0] for t in shared],
                                     [data[prev][t][1] for t in shared],
                                     [frames[t][1] for t in shared])
-        G[c] = G[prev] @ fitd.pop("S")
-        row.update(fitd, aligned=True, overlap_frames=shared, cum_scale=split_similarity(G[c])[0])
+        S = fitd.pop("S")
+        row.update(fitd, overlap_frames=shared)
+        if S is None:                       # scale undetermined: not guessed, the chain stops
+            row["aligned"] = False
+            rows.append(row)
+            continue
+        G[c] = G[prev] @ S
+        row.update(aligned=True, cum_scale=split_similarity(G[c])[0])
         rows.append(row)
     poses: dict[int, np.ndarray] = {}
     source: dict[int, int] = {}
