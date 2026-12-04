@@ -40,12 +40,12 @@ from the cache meta, ``registration_ms``, ``n_faces_raw``, ``decimated`` and
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Literal
 
 import numpy as np
-from scipy.spatial import cKDTree
 
 from ..async_worker import JobResult
 from ..camera import invert_pose, project, transform, unproject
@@ -75,7 +75,7 @@ NUDGE_CAP_FRAC = 0.02
 NUDGE_REJECT_FRAC = 0.03           # Exp 5's max_dist: a residual longer than this is an outlier
 NUDGE_MAX_REJECTED_FRAC = 0.5      # more measured residuals rejected than this: no vertex moves
 NUDGE_VISIBLE_TOL_FRAC = 0.01      # vertex depth vs rendered depth at its pixel (visibility)
-_FIELD_CHUNK_ENTRIES = 4_000_000   # query x source distances evaluated per chunk
+_FIELD_CHUNK_ENTRIES = 4_000_000   # query x source distances evaluated per block
 
 
 @dataclass
@@ -92,27 +92,61 @@ class NudgeField:
     cap: float
 
     def __call__(self, points: np.ndarray) -> np.ndarray:
+        """Displacements at ``points`` (non-finite rows get zero).
+
+        Exact, but only near pairs are evaluated: space is cut into cubes of side ``2 sigma``
+        and the queries in each cube are compared (densely) with the sources in its 27
+        neighbouring cubes, which hold every source within ``2 sigma`` of them. The cost
+        follows the neighbourhood size, not queries x sources.
+        """
         points = np.asarray(points, float).reshape(-1, 3)
         out = np.zeros_like(points)
         finite = np.flatnonzero(np.isfinite(points).all(axis=1))
         if not len(self.sources) or not len(finite):
             return out
         radius2 = (2.0 * self.sigma) ** 2
-        tree = cKDTree(self.sources)
-        nearest, _ = tree.query(points[finite], k=1,
-                                distance_upper_bound=2.0 * self.sigma * (1 + 1e-9) + 1e-12)
-        candidates = finite[np.isfinite(nearest)]
+        cell = 2.0 * self.sigma
+        origin = self.sources.min(axis=0)
+        s_key = np.floor((self.sources - origin) / cell).astype(np.int64)
+        q_key = np.floor((points[finite] - origin) / cell).astype(np.int64)
+        # Queries more than one cube outside the sources' box have no source within 2 sigma.
+        lo_box, hi_box = s_key.min(axis=0) - 1, s_key.max(axis=0) + 1
+        near = np.all((q_key >= lo_box) & (q_key <= hi_box), axis=1)
+        finite, q_key = finite[near], q_key[near]
+        if not len(finite):
+            return out
+        shape = hi_box - lo_box + 1
+        def flat(key):
+            k = key - lo_box
+            return (k[:, 0] * shape[1] + k[:, 1]) * shape[2] + k[:, 2]
+        s_flat = flat(s_key)
+        s_order = np.argsort(s_flat, kind="stable")
+        s_sorted = s_flat[s_order]
         s2 = np.einsum("ij,ij->i", self.sources, self.sources)
-        chunk = max(1, _FIELD_CHUNK_ENTRIES // len(self.sources))
-        for start in range(0, len(candidates), chunk):
-            idx = candidates[start:start + chunk]
-            q = points[idx]
-            d2 = np.einsum("ij,ij->i", q, q)[:, None] + s2[None, :] - 2.0 * (q @ self.sources.T)
-            np.maximum(d2, 0.0, out=d2)
-            w = np.where(d2 <= radius2, np.exp(-0.5 * d2 / self.sigma ** 2), 0.0)
-            total = w.sum(axis=1)
-            ok = total > 0
-            out[idx[ok]] = (w[ok] @ self.residuals) / total[ok, None]
+        offsets = np.array([(a * shape[1] + b) * shape[2] + c
+                            for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1)])
+        q_flat = flat(q_key)
+        q_order = np.argsort(q_flat, kind="stable")
+        cells, starts = np.unique(q_flat[q_order], return_index=True)
+        ends = np.r_[starts[1:], len(q_order)]
+        for c, a, b in zip(cells, starts, ends):
+            nb = c + offsets
+            lo = np.searchsorted(s_sorted, nb, side="left")
+            hi = np.searchsorted(s_sorted, nb, side="right")
+            if not np.any(hi > lo):
+                continue
+            src = np.concatenate([s_order[x:y] for x, y in zip(lo, hi) if y > x])
+            S, S2, R = self.sources[src], s2[src], self.residuals[src]
+            step = max(1, _FIELD_CHUNK_ENTRIES // len(src))
+            for start in range(a, b, step):
+                rows = finite[q_order[start:min(b, start + step)]]
+                q = points[rows]
+                d2 = np.einsum("ij,ij->i", q, q)[:, None] + S2[None, :] - 2.0 * (q @ S.T)
+                np.maximum(d2, 0.0, out=d2)
+                w = np.where(d2 <= radius2, np.exp(-0.5 * d2 / self.sigma ** 2), 0.0)
+                total = w.sum(axis=1)
+                ok = total > 0
+                out[rows[ok]] = (w[ok] @ R) / total[ok, None]
         norms = np.linalg.norm(out, axis=1)
         over = norms > self.cap
         out[over] *= (self.cap / norms[over])[:, None]
@@ -186,12 +220,29 @@ class NudgeKeyframeResult(DepthKeyframeResult):
 
     ``displacements`` (``n_snapshot`` x 3) is None when the nudge was skipped
     (``nudge_diag["skip"]`` says why). ``displacement_field`` moves other object points
-    (tracks, keyframe points) the same way.
+    (tracks, keyframe points) the same way. ``keyframe_on_extension`` marks this job's
+    keyframe points that lie on its own extension (any bilinear tap on an extension face);
+    the extension is not nudged, so neither are they.
     """
     displacements: np.ndarray | None
     n_snapshot: int
     displacement_field: NudgeField | None = None
     nudge_diag: dict = field(default_factory=dict)
+    keyframe_on_extension: np.ndarray | None = None
+
+
+def _points_on_faces_from(rendered: RenderOutput, pixels: np.ndarray, first_face: int
+                          ) -> np.ndarray:
+    """Whether any of the 4 bilinear taps (as ``pnp._bilinear`` takes them) of each pixel
+    hits a face with index >= ``first_face``."""
+    tri = np.asarray(rendered.tri_id)
+    H, W = tri.shape
+    pixels = np.asarray(pixels, float).reshape(-1, 2)
+    x0 = np.clip(np.floor(pixels[:, 0]).astype(int), 0, max(W - 2, 0))
+    y0 = np.clip(np.floor(pixels[:, 1]).astype(int), 0, max(H - 2, 0))
+    x1, y1 = np.minimum(x0 + 1, W - 1), np.minimum(y0 + 1, H - 1)
+    taps = np.stack([tri[y0, x0], tri[y0, x1], tri[y1, x0], tri[y1, x1]])
+    return (taps >= int(first_face)).any(axis=0)
 
 
 def _copy_mesh(mesh: Mesh) -> Mesh:
@@ -383,11 +434,21 @@ class Img3DMethod(MemoryMethod):
         alignment = self._align_update_depth(frame_index, frame, mask, pose, mesh_snapshot)
         base = self._depth_keyframe_from_alignment(alignment, frame_index, frame, mask, pose,
                                                    mesh_snapshot)
+        started = time.perf_counter()
         displacements, field_, diag = self._nudge_job(alignment, mask, pose, mesh_snapshot)
+        on_extension = np.zeros(len(base.keyframe.points_obj), bool)
+        if displacements is not None and base.extension is not None and len(on_extension):
+            # The keyframe was described on snapshot + extension; find its extension points.
+            combined = Mesh.merged([mesh_snapshot, base.extension])
+            key_render = alignment.renderer.render(combined, pose, self._K)
+            on_extension = _points_on_faces_from(key_render, base.keyframe.keypoints,
+                                                 len(mesh_snapshot.faces))
+        diag["n_keyframe_points_on_extension"] = int(on_extension.sum())
+        diag["job_nudge_ms"] = (time.perf_counter() - started) * 1e3
         return NudgeKeyframeResult(
             **{f.name: getattr(base, f.name) for f in fields(DepthKeyframeResult)},
             displacements=displacements, n_snapshot=len(mesh_snapshot.vertices),
-            displacement_field=field_, nudge_diag=diag)
+            displacement_field=field_, nudge_diag=diag, keyframe_on_extension=on_extension)
 
     def _nudge_job(self, alignment: UpdateDepthAlignment, mask: np.ndarray, pose: np.ndarray,
                    snapshot: Mesh) -> tuple[np.ndarray | None, NudgeField | None, dict]:
@@ -443,7 +504,10 @@ class Img3DMethod(MemoryMethod):
         if counts["n_rejected"] > NUDGE_MAX_REJECTED_FRAC * counts["n_measured"]:
             diag["skip"] = "mostly_rejected"
             return None, None, diag
-        return field_(V), field_, diag
+        started = time.perf_counter()
+        displacements = field_(V)
+        diag["field_ms"] = (time.perf_counter() - started) * 1e3
+        return displacements, field_, diag
 
     def _skip_nudge(self, out: WrapOutput, info: dict, reason: str) -> None:
         info["skip"] = reason
@@ -452,8 +516,11 @@ class Img3DMethod(MemoryMethod):
 
     def _on_keyframe_too_small(self, result: JobResult, out: WrapOutput) -> None:
         if self.correction == "nudge":
-            self._skip_nudge(out, {"src_frame": int(result.job.src_frame)},
-                             "keyframe_too_small")
+            info = {"src_frame": int(result.job.src_frame)}
+            if isinstance(result.value, NudgeKeyframeResult):
+                info.update(result.value.nudge_diag)
+                info["job_skip"] = info.get("skip")    # the job's own reason, if it had one
+            self._skip_nudge(out, info, "keyframe_too_small")
 
     def _on_keyframe_added(self, keyframe: Keyframe, result: JobResult, timestamp: float,
                            out: WrapOutput) -> None:
@@ -477,6 +544,7 @@ class Img3DMethod(MemoryMethod):
             info.update(n_snapshot=n, n_mesh=len(self._mesh.vertices))
             self._skip_nudge(out, info, "snapshot_mismatch")
             return
+        started = time.perf_counter()
         norms = np.linalg.norm(disp, axis=1)
         n_moved = int((norms > 0).sum())
         vertices = self._mesh.vertices.copy()
@@ -485,9 +553,15 @@ class Img3DMethod(MemoryMethod):
         field_ = value.displacement_field
         if len(self.points3d):
             self.points3d = self.points3d + field_(self.points3d)
+        on_extension = value.keyframe_on_extension
         for kf in self.keyframes.all():
-            if len(kf.points_obj):
-                kf.points_obj = kf.points_obj + field_(kf.points_obj)
+            if not len(kf.points_obj):
+                continue
+            moves = field_(kf.points_obj)
+            if (kf is value.keyframe and on_extension is not None
+                    and len(on_extension) == len(moves)):
+                moves[on_extension] = 0.0     # on this job's (un-nudged) extension
+            kf.points_obj = kf.points_obj + moves
         if n_moved:
             self._geometry_moved = True
         self._n_nudges += 1
@@ -500,6 +574,7 @@ class Img3DMethod(MemoryMethod):
             max_total_disp_frac=float(total.max(initial=0.0) / diagonal),
             mesh_stretch=mesh_stretch(self.startup_mesh.vertices, vertices[:n0],
                                       self.startup_mesh.faces))
+        info["integration_ms"] = (time.perf_counter() - started) * 1e3
         out.events.append(f"mesh_nudged:{n_moved}")
         out.diagnostics["nudge"] = info
 

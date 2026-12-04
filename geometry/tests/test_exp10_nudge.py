@@ -30,7 +30,8 @@ from wrap3d.mesh import Mesh, attach_obj_ref, reference_diagonal
 from wrap3d.methods import Img3DMethod
 from wrap3d.methods import memory as memory_mod
 from wrap3d.methods.base import WrapOutput, validate_output
-from wrap3d.methods.img3d import (NUDGE_CAP_FRAC, NudgeKeyframeResult, _copy_mesh,
+from wrap3d.methods import img3d as img3d_mod
+from wrap3d.methods.img3d import (NUDGE_CAP_FRAC, NudgeField, NudgeKeyframeResult, _copy_mesh,
                                   nudge_displacements)
 from wrap3d.metrics.shape import shape_error
 from wrap3d.registration import RegResult
@@ -70,10 +71,22 @@ def _pin_registration(monkeypatch, fitness: float) -> None:
     monkeypatch.setattr(memory_mod, "estimate_normals", lambda cloud, radius: cloud)
 
 
-def _unit_method(tmp_path, monkeypatch, radius_obs: float, *, fitness: float = 1.0, **kw):
+def _disc(radius: float, z: float, n: int = 48) -> Mesh:
+    """A flat disc facing the camera at depth ``z``."""
+    angles = np.linspace(0.0, 2 * np.pi, n, endpoint=False)
+    rim = np.column_stack([radius * np.cos(angles), radius * np.sin(angles), np.full(n, z)])
+    vertices = np.vstack([[0.0, 0.0, z], rim])
+    faces = np.column_stack([np.zeros(n, int), 1 + np.arange(n), 1 + (np.arange(n) + 1) % n])
+    return Mesh(vertices, faces)
+
+
+def _unit_method(tmp_path, monkeypatch, radius_obs: float, *, fitness: float = 1.0,
+                 plate_radius: float | None = None, **kw):
     """A nudge method on a predicted sphere of radius R_UNIT, observing one of ``radius_obs``.
 
-    Returns ``(method, frame, mask)``; ``mask`` is the observed sphere's silhouette.
+    ``plate_radius``: the observed scene also has a flat plate through the sphere's centre,
+    so the mask reaches past the predicted sphere and the job meshes an extension there.
+    Returns ``(method, frame, mask)``; ``mask`` is the observed scene's silhouette.
     """
     _pin_registration(monkeypatch, fitness)
     m = Img3DMethod(MODEL, "nudge", mask_source=SRC, cache_root=tmp_path, **kw)
@@ -84,8 +97,10 @@ def _unit_method(tmp_path, monkeypatch, radius_obs: float, *, fitness: float = 1
     m.status = "ok"
     m._placement, m._depth0 = None, None
     m._tile_origin, m._tile_world = np.zeros(3), 0.25
-    observed = Open3DRaycastRenderer().render(_sphere(radius_obs, (0.0, 0.0, Z_UNIT)),
-                                              np.eye(4), K_UNIT)
+    scene = _sphere(radius_obs, (0.0, 0.0, Z_UNIT))
+    if plate_radius is not None:
+        scene = Mesh.merged([scene, _disc(plate_radius, Z_UNIT)])
+    observed = Open3DRaycastRenderer().render(scene, np.eye(4), K_UNIT)
     depth = np.where(observed.hit, observed.depth, np.nan).astype(np.float32)
 
     def frame_depth(source, t):
@@ -177,6 +192,46 @@ def test_cap_and_reject():
     assert np.all(np.linalg.norm(d[(V[:, 0] > 0.3) & (V[:, 2] < -0.3)], axis=1) > 0.04)
 
 
+def _dense_field(field_: NudgeField, points: np.ndarray) -> np.ndarray:
+    """The original O(queries x sources) evaluation of the field (reference for the fast path)."""
+    points = np.asarray(points, float)
+    out = np.zeros_like(points)
+    finite = np.isfinite(points).all(axis=1)
+    if len(field_.sources):
+        d2 = ((points[finite][:, None, :] - field_.sources[None, :, :]) ** 2).sum(axis=2)
+        w = np.where(d2 <= (2 * field_.sigma) ** 2, np.exp(-0.5 * d2 / field_.sigma ** 2), 0.0)
+        total = w.sum(axis=1)
+        ok = total > 0
+        rows = np.flatnonzero(finite)[ok]
+        out[rows] = (w[ok] @ field_.residuals) / total[ok, None]
+    norms = np.linalg.norm(out, axis=1)
+    over = norms > field_.cap
+    out[over] *= (field_.cap / norms[over])[:, None]
+    return out
+
+
+@pytest.mark.parametrize("sigma_frac", [0.02, 0.05, 0.10])
+@pytest.mark.parametrize("chunk_entries", [4_000_000, 500])
+def test_radius_limited_field_matches_dense(monkeypatch, sigma_frac, chunk_entries):
+    """The cube-blocked evaluation equals the dense evaluation (also in small chunks)."""
+    monkeypatch.setattr(img3d_mod, "_FIELD_CHUNK_ENTRIES", chunk_entries)
+    rng = np.random.default_rng(11)
+    V = rng.uniform(-1.0, 1.0, (1500, 3))
+    n = rng.normal(size=(1500, 3))
+    visible = rng.random(1500) < 0.6
+    observed = V + rng.normal(0.0, 0.05, (1500, 3))
+    observed[rng.random(1500) < 0.1] = np.nan
+    diagonal = float(np.linalg.norm(np.ptp(V, axis=0)))
+    field_, counts = img3d_mod.nudge_field(V, n, visible, observed, diagonal, sigma_frac, 0.03)
+    assert counts["n_rejected"] > 0 and len(field_.sources) > 100
+    queries = np.vstack([V, rng.uniform(-2.0, 2.0, (300, 3)), np.full((2, 3), np.nan)])
+    fast = field_(queries)
+    np.testing.assert_allclose(fast, _dense_field(field_, queries), rtol=0, atol=1e-9)
+    assert (np.linalg.norm(fast, axis=1) > 0).sum() > 500
+    np.testing.assert_allclose(nudge_displacements(V, n, visible, observed, diagonal, sigma_frac,
+                                                   0.03), fast[:len(V)], rtol=0, atol=1e-12)
+
+
 def test_nudge_parameters_and_name(tmp_path):
     m = Img3DMethod(MODEL, "nudge", mask_source=SRC, cache_root=tmp_path, nudge_cap_frac=0.01)
     assert m.name == "img3d_sam3d_nudge"
@@ -218,6 +273,7 @@ def test_nudge_moves_mesh_tracks_and_keyframes(tmp_path, monkeypatch):
                                                   / m._nudge_diagonal)
     assert info["mesh_stretch"]["n_faces"] == len(m.startup_mesh.faces)
     assert info["mesh_stretch"]["n_flipped"] == 0
+    assert info["integration_ms"] >= 0 and info["field_ms"] >= 0 and info["job_nudge_ms"] >= 0
     # Texture coordinates stay with the vertices' creation-time positions.
     np.testing.assert_array_equal(m._mesh.attributes["obj_ref"][:n], before)
     # Tracks and keyframe points move with the same field.
@@ -318,6 +374,55 @@ def test_texture_coords_unchanged_by_nudge(tmp_path, monkeypatch):
     normal = np.cross(obj_ref[1] - obj_ref[0], obj_ref[2] - obj_ref[0])
     normal /= np.linalg.norm(normal)
     assert abs(abs(float(out.normals_obj[y, x] @ normal)) - 1.0) < 1e-6
+
+
+def _spy_job(m) -> dict:
+    """Record each job's result and its keyframe points as the job returned them."""
+    captured = {}
+    build = m._build_depth_keyframe
+
+    def spy(*args):
+        value = build(*args)
+        captured["value"] = value
+        captured["points"] = value.keyframe.points_obj.copy()
+        return value
+    m._build_depth_keyframe = spy
+    return captured
+
+
+def test_keyframe_points_on_own_extension_not_nudged(tmp_path, monkeypatch):
+    """Minor 1: the job's new keyframe points on its own (un-nudged) extension stay put."""
+    m, frame, mask = _unit_method(tmp_path, monkeypatch, R_UNIT * 1.02, plate_radius=0.45)
+    captured = _spy_job(m)
+    _submit(m, frame, mask, 2)
+    out = _release(m, 2)
+    value = captured["value"]
+    assert any(e.startswith("surface_extended:") for e in out.events)
+    on_ext = value.keyframe_on_extension
+    assert on_ext is not None and 0 < on_ext.sum() < len(on_ext)
+    assert out.diagnostics["nudge"]["n_keyframe_points_on_extension"] == int(on_ext.sum())
+    original = captured["points"]
+    # Unflagged points lie on the predicted sphere (every bilinear tap on a snapshot face).
+    centre = np.array([0.0, 0.0, Z_UNIT])
+    assert np.all(np.abs(np.linalg.norm(original[~on_ext] - centre, axis=1) - R_UNIT) < 2e-3)
+    (kf,) = [k for k in m.keyframes.all() if k is value.keyframe]
+    np.testing.assert_array_equal(kf.points_obj[on_ext], original[on_ext])
+    expected = original[~on_ext] + value.displacement_field(original[~on_ext])
+    np.testing.assert_allclose(kf.points_obj[~on_ext], expected, atol=1e-12)
+    assert np.abs(kf.points_obj[~on_ext] - original[~on_ext]).max() > 1e-3
+
+
+def test_keyframe_too_small_keeps_job_skip_reason(tmp_path, monkeypatch):
+    """Minor 2: a too-small keyframe's skip still reports the job's own reason."""
+    m, _, mask = _unit_method(tmp_path, monkeypatch, R_UNIT * 1.02, fitness=0.3)
+    flat = np.full((K_UNIT.height, K_UNIT.width, 3), 128, np.uint8)   # no SIFT features
+    _submit(m, flat, mask, 2)
+    out = _release(m, 2)
+    assert "keyframe_added" not in out.events
+    assert "nudge_skipped:keyframe_too_small" in out.events
+    info = out.diagnostics["nudge"]
+    assert info["skip"] == "keyframe_too_small" and info["job_skip"] == "low_fitness"
+    assert info["fitness"] == pytest.approx(0.3)
 
 
 # --- on the long turn-away clip --------------------------------------------------------------
