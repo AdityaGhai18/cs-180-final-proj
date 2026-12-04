@@ -835,6 +835,8 @@ def build_job(export: Path, cache_root: Path, ckpt: dict, fork: dict, force: boo
     The attempt logs to ``_work/build.log``; on success it becomes ``build.log``, on failure
     ``build_failed.log`` (a finished cache's ``build.log`` is never overwritten by a failure).
     """
+    # Workers run with cwd = the work dir, so every path they get must be absolute.
+    export, cache_root = Path(export).resolve(), Path(cache_root).resolve()
     # From the export path alone, so a broken manifest still gets an error.json.
     clip_id, src = export.parent.name.replace("__", "/"), export.name
     out = Path(cache_root) / MODEL / export.parent.name / export.name
@@ -1116,6 +1118,7 @@ def main(argv=None) -> int:
     ap.add_argument("--device", choices=["cpu", "mps"], help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
 
+    args.export_root, args.cache_root = args.export_root.resolve(), args.cache_root.resolve()
     if args.worker == "generate":
         return worker_generate(args.export, args.work, probe=args.probe)
     if args.worker == "mesh":
