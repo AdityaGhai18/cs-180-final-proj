@@ -189,6 +189,10 @@ def _ext_rows() -> dict[str, list[ClipSpec]]:
         + _davis("car-shadow", ["gt", edge]) + _davis("bmx-trees", ["gt"])
         + [_recording("rigid_turn_return"), _recording("rigid_occlude_return")],
         "exp9": cyl_asym + cam_rot + _kubric() + _ycbv() + _davis("car-roundabout", ["gt", edge]),
+        # Exp 10 (image-to-3D shape completion): the turn-away and turn-return synthetic clips
+        # (seeds 0 and 1), YCB-Video, and DAVIS car-roundabout with both mask sources.
+        "exp10": _synthetic(["asymmetric_turn_away_return_long", "asymmetric_turn_return"])
+        + _ycbv() + _davis("car-roundabout", ["gt", edge]),
     }
 
 
