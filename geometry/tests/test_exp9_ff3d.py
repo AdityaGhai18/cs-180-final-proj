@@ -23,7 +23,6 @@ from wrap3d.runner.offline import RunConfig, build_init, run_offline
 
 K_MODEL = 2.5          # Depth Pro units per model unit in the fixtures
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
-HAS_ALIGN = importlib.util.find_spec("wrap3d.ff3d_align") is not None
 
 
 def _cfg(mask="gt"):
@@ -242,14 +241,6 @@ def test_non_rigid_pose_rejected(clip, tmp_path):
         method.initialize(_init(clip, method))
 
 
-@pytest.mark.skipif(HAS_ALIGN, reason="wrap3d.ff3d_align is installed")
-def test_vggt_needs_alignment_module(clip, tmp_path):
-    _write_cache(tmp_path, clip, "full", lambda t: np.eye(4), model="ff3d/vggt")
-    method = FF3DPoseMethod("vggt", "full", cache_root=tmp_path)
-    with pytest.raises(RuntimeError, match="ff3d_align"):
-        method.initialize(_init(clip, method))
-
-
 # --- runner and report -----------------------------------------------------------------------
 
 def _load_script(name):
@@ -277,8 +268,8 @@ def sweep(clip, tmp_path, patched_depth, monkeypatch):
         json.dumps({"runnable": True, "device": "cpu"}))
     (cache_root / "ff3d" / "mast3r_slam").mkdir(parents=True)
     (cache_root / "ff3d" / "mast3r_slam" / "meta.json").write_text(
-        json.dumps({"status": "not attempted", "runnable": None,
-                    "error": "install not approved"}))
+        json.dumps({"status": "not attempted", "runnable": None, "error": None,
+                    "reason": "install not approved", "recorded": "2026-12-03"}))
     name = clip.id.split("/", 1)[1]
     spec = ClipSpec("synthetic", {"name": name}, ["gt"], "synthetic", False)
     monkeypatch.setattr(runner, "_matrix_specs", lambda clips: [spec])
@@ -335,6 +326,7 @@ def test_report_exp9_tables(sweep, clip, monkeypatch):
     assert n_rows == 6 + 1                              # 6 ff3d conditions + the Exp 3 slot
     assert "Exp 4 rows unavailable" in doc              # no Exp 4 manifest under this root
     assert "| mast3r_slam | not attempted |" in doc
+    assert "install not approved" in doc and "2026-12-03" in doc
     assert "## prepass_last_attempt_failed" in doc and "OSError: export moved" in doc
     assert "not run by design (ruling Q51)" in doc
     assert "cache incomplete" in doc and "cache missing" in doc

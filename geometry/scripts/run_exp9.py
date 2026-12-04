@@ -113,10 +113,12 @@ def model_status(model: str, cache_root: Path = CACHE_ROOT) -> dict:
             status = doc.get("status") or ("runnable" if runnable else
                                            "not runnable" if runnable is False else "unknown")
             return {"model": model, "status_file": str(path), "runnable": runnable,
-                    "status": status, "error": doc.get("error"), "device": doc.get("device"),
-                    "label": doc.get("label"), "checked": doc.get("checked") or doc.get("finished")}
+                    "status": status, "error": doc.get("error"), "reason": doc.get("reason"),
+                    "device": doc.get("device"),
+                    "label": doc.get("label"), "checked": (doc.get("checked") or doc.get("finished")
+                                                            or doc.get("recorded"))}
     return {"model": model, "status_file": None, "runnable": None,
-            "status": "no status file", "error": None}
+            "status": "no status file", "error": None, "reason": None}
 
 
 def cache_status(cache: PrepassCache, n_frames: int, model_info: dict) -> str:
@@ -243,8 +245,8 @@ def run(args) -> int:
     }
     _save_manifest(manifest_path, manifest)
     for model, info in statuses.items():
-        print(f"model {model}: {info['status']}"
-              + (f" ({info['error']})" if info.get("error") else ""), flush=True)
+        detail = info.get("error") or info.get("reason")
+        print(f"model {model}: {info['status']}" + (f" ({detail})" if detail else ""), flush=True)
 
     for clip, spec, masks in _iter_loaded(specs, manifest):
         intrinsics = intrinsics_mode(spec)

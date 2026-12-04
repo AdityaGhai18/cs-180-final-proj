@@ -1486,7 +1486,7 @@ def exp9_report(root: Path, compare_root: Path | None = None,
         "Read from each model's status file under the cache root (`_runnable.json`, or "
         "`meta.json` for MASt3R-SLAM).",
         markdown_table(statuses, ["model", "status", "runnable", "device", "label", "error",
-                                  "checked", "status_file"]),
+                                  "reason", "checked", "status_file"]),
         "## Pose error, slip, ms per frame and memory",
         note,
         "\n".join(f"- {n}" for n in compare_notes),

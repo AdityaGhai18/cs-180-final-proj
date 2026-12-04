@@ -69,30 +69,10 @@ ASSUMPTION = {
 }
 
 
-def _pose_loader(model: str):
-    """``(load_cam2world, alignment_info | None, name)``.
-
-    Uses ``wrap3d.ff3d_align`` (Task G2). Until that module lands, CUT3R falls back to reading
-    its stored ``cam2world`` (what ``load_cam2world`` returns for CUT3R unchanged); VGGT has no
-    fallback, because its chunks must be aligned.
-    """
-    try:
-        from .. import ff3d_align
-    except ModuleNotFoundError as e:
-        if e.name != "wrap3d.ff3d_align":
-            raise
-        if model != "cut3r":
-            raise RuntimeError(f"{model} poses need wrap3d.ff3d_align (Task G2), which is not "
-                               "installed") from None
-        return _stored_cam2world, None, "local fallback: stored CUT3R cam2world (ff3d_align absent)"
+def _pose_loader():
+    """``(load_cam2world, alignment_info, name)`` from ``wrap3d.ff3d_align`` (Task G2)."""
+    from .. import ff3d_align           # ff3d_align imports prepass, which imports the runner
     return ff3d_align.load_cam2world, ff3d_align.alignment_info, "wrap3d.ff3d_align.load_cam2world"
-
-
-def _stored_cam2world(cache: PrepassCache) -> dict[int, np.ndarray]:
-    """TEMPORARY fallback until wrap3d.ff3d_align lands: each present frame's stored pose."""
-    n = cache.n_expected or 0
-    return {t: np.asarray(cache.load(t)["cam2world"], np.float64)
-            for t in range(n) if cache.has(t)}
 
 
 def _check_rigid(c2w: dict[int, np.ndarray], where: str) -> None:
@@ -194,7 +174,7 @@ class FF3DPoseMethod:
         r0 = self.renderer.render(self._mesh, np.eye(4), self._K)
         self._depth0 = np.where(r0.hit & mask0, r0.depth, np.nan)   # pnp's frame-0 visibility
 
-        load, align_info, loader_name = _pose_loader(self.model)
+        load, align_info, loader_name = _pose_loader()
         self._c2w = {int(t): np.asarray(T, np.float64) for t, T in load(cache).items()}
         _check_rigid(self._c2w, str(cache.dir))
 
@@ -222,7 +202,7 @@ class FF3DPoseMethod:
         self.run_params.update(
             scale_s=self._s, scale=scale, scale_status=self.init_info["scale_status"],
             pose_loader=loader_name,
-            alignment=align_info(cache) if align_info is not None else None,
+            alignment=align_info(cache),
             frame0_mask_fraction_in_view=self.init_info["frame0_mask_fraction_in_view"])
         print(f"[{self.name}] {init.clip_id} {self.variant}: scale s = {self._s} "
               f"({scale['n_px']} px of {scale['n_mask_px']} in the eroded frame-0 mask); "
