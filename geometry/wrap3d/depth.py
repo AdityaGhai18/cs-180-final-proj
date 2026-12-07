@@ -140,7 +140,9 @@ def resolve_depth_model(clip, source: str) -> ModelName:
 
 def _default_device() -> str:
     import torch
-    return "mps" if torch.backends.mps.is_available() else "cpu"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cuda" if torch.cuda.is_available() else "cpu"   # exp11: Linux GPU host
 
 
 class DepthModel:
