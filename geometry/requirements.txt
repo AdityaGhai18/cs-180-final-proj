@@ -11,3 +11,5 @@ transformers==5.24.1
 # Local-cache probe for layer 1 models (wrap3d/data/masks.py); installed with transformers.
 huggingface_hub==2.5.0
 psutil==7.2.2
+# GPU rendering and texturing (wrap3d/gl.py, used when WRAP3D_GPU=1).
+moderngl==5.13.0

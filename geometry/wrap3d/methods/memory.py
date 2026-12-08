@@ -15,6 +15,7 @@ from ..keyframes import Keyframe, KeyframeStore, relocalize, sift_features
 from ..mesh import Mesh, attach_obj_ref, mesh_from_depth
 from ..pointcloud import estimate_normals, masked_cloud, voxel_downsample
 from ..registration import RegResult, register
+from ..gl import make_renderer
 from ..render import Open3DRaycastRenderer, RenderOutput
 from .base import InitData, WrapOutput
 from .pnp import PnPMethod, _bilinear
@@ -331,7 +332,7 @@ class MemoryMethod(PnPMethod):
         depth = np.asarray(depth_result.depth, float)
         if depth.shape != mask.shape:
             raise ValueError(f"{self._init.clip_id}: update depth shape {depth.shape} != {mask.shape}")
-        renderer = Open3DRaycastRenderer(cache_size=2)
+        renderer = make_renderer(cache_size=2)
         rendered = renderer.render(mesh_snapshot, pose, self._K)
         overlap = (mask & rendered.hit & np.isfinite(depth) & np.isfinite(rendered.depth)
                    & (depth > 0) & (rendered.depth > 0))

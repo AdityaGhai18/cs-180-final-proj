@@ -44,6 +44,7 @@ from scipy.spatial import cKDTree
 
 from ..camera import invert_pose, make_pose
 from ..depth import FRAME_DEPTH_SOURCES
+from ..gl import make_renderer
 from ..render import Open3DRaycastRenderer
 from ..texture import triplanar_placement
 from .base import InitData, WrapOutput
@@ -341,7 +342,7 @@ class GrowModelMethod:
         if depth_source not in DEPTH_SOURCES:
             raise ValueError(f"depth_source {depth_source!r} not in {DEPTH_SOURCES}")
         self.mode, self.depth_source, self.seed = mode, depth_source, seed
-        self.renderer = renderer or Open3DRaycastRenderer()
+        self.renderer = renderer or make_renderer()
         self.name = f"growmodel_{mode}_{depth_source}"
 
     def _depth(self, t: int) -> tuple[np.ndarray, float]:

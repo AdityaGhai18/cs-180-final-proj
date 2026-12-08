@@ -69,6 +69,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from ..gl import gl_shade_and_composite, gpu_enabled
 from ..camera import Intrinsics, transform
 from ..data.clip import Clip
 from ..data.masks import EDGETAM_SOURCE, load_mask_meta
@@ -209,8 +210,11 @@ def shade_and_composite(texture, frame, mask, coord, valid, normals=None):
     """Sample the texture, shade it by the frame and composite into ``valid``.
 
     Returns ``(image, render_ms, composite_ms)``; with an empty mask or empty
-    ``valid`` the image is the original frame and both times are ``None``.
+    ``valid`` the image is the original frame and both times are ``None``. With
+    ``WRAP3D_GPU=1`` the work runs on the GPU (``wrap3d.gl.gl_shade_and_composite``).
     """
+    if gpu_enabled():
+        return gl_shade_and_composite(texture, frame, mask, coord, valid, normals)
     if not mask.any() or not valid.any():
         return frame.copy(), None, None
     t0 = time.perf_counter()

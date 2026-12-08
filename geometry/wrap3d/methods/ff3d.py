@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, Literal
 import cv2
 import numpy as np
 
+from ..gl import make_renderer
 from ..render import Open3DRaycastRenderer
 from .base import InitData, WrapOutput
 from .pnp import build_fixed_surface, fixed_render_output, reference_depth
@@ -142,7 +143,7 @@ class FF3DPoseMethod:
         self.variant = variant_name(input_mode, mask_source)
         self.cache_root = Path(cache_root) if cache_root is not None else CACHE_ROOT
         self.erode_px = ERODE_PX if erode_px is None else int(erode_px)
-        self.renderer = renderer or Open3DRaycastRenderer()
+        self.renderer = renderer or make_renderer()
         self.prepass: PrepassCache | None = None      # set by initialize; read by the runners
         # One dict, updated in place by initialize: run_offline logs it as method_params and
         # rewrites run.json after initialize, so the scale lands there too.
