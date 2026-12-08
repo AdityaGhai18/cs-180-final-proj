@@ -28,6 +28,7 @@ import time
 import traceback
 from pathlib import Path
 
+from wrap3d.methods.schedules import FROZEN_TRIGGER_PARAMETERS
 from wrap3d.methods import GrowModelMethod, IcpMethod, MemoryMethod, PnPMethod
 from wrap3d.runner.matrix import ClipSpec, available_mask_sources, iter_clips, _synthetic, _davis
 from wrap3d.runner.offline import RunConfig, run_offline
@@ -54,6 +55,11 @@ METHODS = {
     "pnp_tri": lambda: PnPMethod(depth_source="depthpro", seed=0, mapping="triplanar"),
     "memory_keyframes_fixed_10": lambda: MemoryMethod("keyframes", schedule="fixed_10",
                                                       depth_source="depthpro", seed=0),
+    # Exp 5's headline row (frozen trigger thresholds). No timing nominals here, so
+    # background jobs land with zero delay (favourable to memory).
+    "memory_keyframes_triggered": lambda: MemoryMethod(
+        "keyframes", schedule="triggered", trigger_parameters=dict(FROZEN_TRIGGER_PARAMETERS),
+        depth_source="depthpro", seed=0),
     "icp_p2plane_reference_prev_refreshed_dav2_rel_small_triplanar": lambda: IcpMethod(
         "p2plane", target="reference", init="prev", geometry="refreshed",
         depth_source="dav2_rel_small", mapping="triplanar", seed=0,
