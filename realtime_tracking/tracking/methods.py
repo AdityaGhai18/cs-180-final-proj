@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+import cv2
 import torch
 import torch.nn.functional as F
 from PIL import Image
@@ -150,6 +151,82 @@ class EdgeTamTracker:
         return time.perf_counter() - t0
 
 
+class FlowPropagator:
+    """The plan for these expierments is sam once, then some flow propogration, with periodic drift checking,
+    Propagate a binary mask between processed frames with DIS or KLT + affine RANSAC.
+    DIS = dense trackign the flow of every pixel to every other pixel,
+    KLT + affine transformation detects corners within the SAM mask and then sparsely tracks them, should be lighter than dence """
+
+    def __init__(self, method: str):
+        if method not in ("dis", "klt", "dis-ransac"):
+            raise ValueError(method)
+        self.method = method
+        self.flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST) if method != "klt" else None
+        self.error = None
+
+    def start(self, frame_idx, frame, mask):
+        t0 = time.perf_counter()
+        self.gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
+        self.mask = mask.astype(bool).copy()
+        self.error = "empty mask" if not self.mask.any() else None
+        return self.mask, time.perf_counter() - t0
+
+    def step(self, frame_idx, frame):
+        t0 = time.perf_counter()
+        gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
+        self.error = None
+        if not self.mask.any():
+            self.error = "empty mask"
+            result = self.mask.copy()
+        elif self.method == "dis":
+            # Backward flow maps each destination pixel to a source pixel for remap.
+            flow = self.flow.calc(gray, self.gray, None)
+            h, w = gray.shape
+            x, y = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+            result = cv2.remap(self.mask.astype(np.uint8), x + flow[..., 0], y + flow[..., 1],
+                               cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT).astype(bool)
+        elif self.method == "dis-ransac":
+            flow = self.flow.calc(self.gray, gray, None)
+            # Sample a regular grid inside the mask to bound RANSAC cost.
+            ys, xs = np.nonzero(self.mask & (np.indices(self.mask.shape)[0] % 4 == 0)
+                                & (np.indices(self.mask.shape)[1] % 4 == 0))
+            matrix = None
+            if len(xs) >= 3:
+                points = np.column_stack((xs, ys)).astype(np.float32)
+                targets = points + flow[ys, xs]
+                matrix, _ = cv2.estimateAffinePartial2D(points, targets, method=cv2.RANSAC,
+                                                        ransacReprojThreshold=3.0)
+            if matrix is None:
+                self.error = "insufficient dense flow"
+                result = np.zeros_like(self.mask)
+            else:
+                result = cv2.warpAffine(self.mask.astype(np.uint8), matrix, (gray.shape[1], gray.shape[0]),
+                                        flags=cv2.INTER_NEAREST).astype(bool)
+        else:
+            points = cv2.goodFeaturesToTrack(self.gray, 200, 0.01, 5, mask=self.mask.astype(np.uint8))
+            matrix = None
+            if points is not None and len(points) >= 3:
+                tracked, status, _ = cv2.calcOpticalFlowPyrLK(self.gray, gray, points, None)
+                if tracked is not None and status is not None:
+                    valid = status.ravel().astype(bool)
+                    if valid.sum() >= 3:
+                        matrix, _ = cv2.estimateAffinePartial2D(points[valid], tracked[valid], method=cv2.RANSAC)
+            if matrix is None:
+                self.error = "insufficient KLT tracks"
+                result = np.zeros_like(self.mask)
+            else:
+                result = cv2.warpAffine(self.mask.astype(np.uint8), matrix, (gray.shape[1], gray.shape[0]),
+                                        flags=cv2.INTER_NEAREST).astype(bool)
+        if not result.any() and self.error is None:
+            self.error = "empty propagated mask"
+        self.gray, self.mask = gray, result
+        return result, time.perf_counter() - t0
+
+    def correct(self, mask):
+        self.mask = mask.astype(bool).copy()
+        self.error = "empty EdgeTAM mask" if not self.mask.any() else None
+
+
 class DinoMatcher:
     """Plain feature matching: each patch takes the label of its most similar patches in memory
     (frame 0 + last few frames), within a local window. No training beyond the frozen ViT."""
@@ -206,4 +283,87 @@ class DinoMatcher:
         self.memory = (self.memory + [(feats, labels)])[-self.n_recent:]
         result = self._up(labels, frame.shape[:2])
         sync(self.device)
+        return result, time.perf_counter() - t0
+
+
+class FlowFeatureTracker:
+    """DIS plus a fixed frame-0 DINO appearance memory, without training.
+
+    Feature matches may add or remove pixels near the flow mask; ambiguous pixels retain the flow
+    prediction. Frame-0 memory is intentionally never updated from an unverified prediction.
+    """
+
+    def __init__(self, encoder: DinoMatcher, margin: float = 0.04, search_radius: int = 24,
+                 max_features: int = 256, feature_interval: int = 1):
+        if feature_interval < 1:
+            raise ValueError("feature_interval must be positive")
+        self.encoder = encoder
+        self.flow = FlowPropagator("dis")
+        self.margin = margin
+        self.search_radius = search_radius
+        self.max_features = max_features
+        self.feature_interval = feature_interval
+        self.error = None
+        self.last_timings = {}
+
+    def _sample(self, features: torch.Tensor, selected: torch.Tensor) -> torch.Tensor:
+        bank = features[selected]
+        if len(bank) > self.max_features:
+            indices = torch.linspace(0, len(bank) - 1, self.max_features, device=bank.device).long()
+            bank = bank[indices]
+        return bank.detach()
+
+    def start(self, frame_idx: int, frame: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, float]:
+        t0 = time.perf_counter()
+        self.flow.start(frame_idx, frame, mask)
+        self.processed_steps = 0
+        features = self.encoder._features(frame)
+        labels = self.encoder._down(mask)
+        # Nearby background is more useful than distant, unrelated parts of the scene.
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (81, 81))
+        ring = cv2.dilate(mask.astype(np.uint8), kernel).astype(bool) & ~mask.astype(bool)
+        background = self.encoder._down(ring)
+        self.foreground = self._sample(features, labels >= 0.65)
+        self.background = self._sample(features, (labels <= 0.05) & (background >= 0.5))
+        self.error = None
+        if not len(self.foreground) or not len(self.background):
+            self.error = "insufficient frame-0 feature memory; using flow only"
+        sync(self.encoder.device)
+        return mask.astype(bool).copy(), time.perf_counter() - t0
+
+    def step(self, frame_idx: int, frame: np.ndarray) -> tuple[np.ndarray, float]:
+        t0 = time.perf_counter()
+        predicted, flow_s = self.flow.step(frame_idx, frame)
+        self.processed_steps += 1
+        self.error = self.flow.error
+        self.last_timings = {"flow_s": flow_s, "feature_s": 0.0, "fusion_s": 0.0,
+                             "feature_computed": False}
+        if not predicted.any() or not len(self.foreground) or not len(self.background):
+            if predicted.any():
+                self.error = "insufficient frame-0 feature memory; using flow only"
+            return predicted, time.perf_counter() - t0
+
+        # Between scheduled feature frames, propagate only the binary mask with DIS.
+        if self.processed_steps % self.feature_interval:
+            return predicted, time.perf_counter() - t0
+
+        feature_start = time.perf_counter()
+        features = self.encoder._features(frame)
+        self.last_timings["feature_computed"] = True
+        sync(self.encoder.device)
+        self.last_timings["feature_s"] = time.perf_counter() - feature_start
+        fusion_start = time.perf_counter()
+        with torch.inference_mode():
+            fg = (features @ self.foreground.T).max(dim=1).values
+            bg = (features @ self.background.T).max(dim=1).values
+            difference = (fg - bg).view(1, 1, self.encoder.gh, self.encoder.gw)
+            difference = F.interpolate(difference, size=predicted.shape, mode="bilinear", align_corners=False)
+            difference = difference[0, 0].cpu().numpy()
+        size = 2 * self.search_radius + 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+        search = cv2.dilate(predicted.astype(np.uint8), kernel).astype(bool)
+        result = search & ((predicted & (difference >= -self.margin)) | (difference > self.margin))
+        self.flow.correct(result)
+        self.error = self.flow.error
+        self.last_timings["fusion_s"] = time.perf_counter() - fusion_start
         return result, time.perf_counter() - t0

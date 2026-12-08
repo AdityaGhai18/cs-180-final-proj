@@ -17,7 +17,9 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -31,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sam3_utils import choose_device  # noqa: E402
 from tracking.data import load_sequence  # noqa: E402
 from tracking.plot import plot_over_time  # noqa: E402
-from tracking.methods import DinoMatcher, EdgeTamTracker, Sam3Detector, iou  # noqa: E402
+from tracking.methods import DinoMatcher, EdgeTamTracker, FlowFeatureTracker, FlowPropagator, Sam3Detector, iou  # noqa: E402
 
 HERE = Path(__file__).resolve().parents[1]  # realtime_tracking/
 FPS = 30.0
@@ -43,6 +45,7 @@ def arrival(k: int) -> float:
     return (k - 1) / FPS
 MIN_SAM3_SCORE = 0.5
 HARD_RESET_IOU = 0.3
+EDGETAM_CORRECTION_INTERVAL = 10  # processed frames; override with --correction-interval
 
 
 @dataclass
@@ -50,6 +53,7 @@ class Output:
     src: int        # frame the mask was computed on
     finish: float   # simulated time (s) the mask became available
     mask: np.ndarray
+    error: str | None = None
 
 
 @dataclass
@@ -63,20 +67,26 @@ class Run:
     events: list[str] = field(default_factory=list)
     insert_frames: list[int] = field(default_factory=list)  # frames where a SAM 3 correction took effect
     reset_frames: list[int] = field(default_factory=list)
+    rejected_correction_frames: list[int] = field(default_factory=list)
+    stage_times: list[dict] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------- method definitions
 def parse_method(name: str) -> dict:
     """A | B | D | C-async<seconds> (C-async0 = re-check as soon as the previous check finishes)."""
-    if name in ("A", "B", "D"):
+    if name in ("A", "B", "D", "E-DIS", "F-KLT", "G-DIS-RANSAC", "H-DIS-safe", "E-DIS-only", "I-DIS-memory"):
         return {"kind": name}
+    match = re.fullmatch(r"(E-DIS|F-KLT|G-DIS-RANSAC|H-DIS-safe|I-DIS-memory)@(\d+)", name)
+    if match and int(match.group(2)) > 0:
+        return {"kind": match.group(1), "interval": int(match.group(2))}
     if name.startswith("C-async"):
         return {"kind": "C-async", "interval": float(name[7:])}
     raise SystemExit(f"Unknown method {name}")
 
 
-def simulate(name: str, frames, prompt, init_mask, models, realtime: bool) -> Run:
+def simulate(name: str, frames, prompt, init_mask, models, realtime: bool, correction_interval: int = EDGETAM_CORRECTION_INTERVAL) -> Run:
     cfg, run = parse_method(name), Run()
+    correction_interval = cfg.get("interval", correction_interval)
     n = len(frames)
     det: Sam3Detector | None = models.get("sam3")
 
@@ -92,12 +102,21 @@ def simulate(name: str, frames, prompt, init_mask, models, realtime: bool) -> Ru
     mask0, dt_det = first_mask()
     if cfg["kind"] == "A":
         tracker, m, dt_trk = None, mask0, 0.0
+    elif cfg["kind"] in ("E-DIS-only", "I-DIS-memory"):
+        tracker = (FlowPropagator("dis") if cfg["kind"] == "E-DIS-only"
+                   else FlowFeatureTracker(models["dino"], feature_interval=cfg.get("interval", 1)))
+        m, dt_trk = tracker.start(0, frames[0], mask0)
+    elif cfg["kind"] in ("E-DIS", "F-KLT", "G-DIS-RANSAC", "H-DIS-safe"):
+        tracker = FlowPropagator({"E-DIS": "dis", "F-KLT": "klt", "G-DIS-RANSAC": "dis-ransac", "H-DIS-safe": "dis"}[cfg["kind"]])
+        m, dt_trk = tracker.start(0, frames[0], mask0)
+        _, dt_edge = models["edgetam"].start(0, frames[0], mask0)
+        dt_trk += dt_edge
     else:
         tracker = models["dino"] if cfg["kind"] == "D" else models["edgetam"]
         m, dt_trk = tracker.start(0, frames[0], mask0)
     run.startup_s = dt_det + dt_trk
     t = 0.0
-    run.outputs.append(Output(0, t, m))
+    run.outputs.append(Output(0, t, m, getattr(tracker, "error", None)))
 
     last = 0
     last_sam3_frame, last_launch, pending = 0, 0.0, None
@@ -117,8 +136,31 @@ def simulate(name: str, frames, prompt, init_mask, models, realtime: bool) -> Ru
             m = m if m is not None else np.zeros(frames[idx].shape[:2], bool)
             step = dt
 
-        elif cfg["kind"] in ("B", "D"):
+        elif cfg["kind"] in ("B", "D", "E-DIS-only", "I-DIS-memory"):
             m, step = tracker.step(idx, frames[idx])
+            if cfg["kind"] == "I-DIS-memory":
+                run.stage_times.append({"frame": idx, **tracker.last_timings})
+                if tracker.error:
+                    run.events.append(f"frame {idx}: {tracker.error}")
+
+        elif cfg["kind"] in ("E-DIS", "F-KLT", "G-DIS-RANSAC", "H-DIS-safe"):
+            m, step = tracker.step(idx, frames[idx])
+            if (len(run.step_times) + 1) % correction_interval == 0:
+                candidate, dt = models["edgetam"].step(idx, frames[idx])
+                step += dt
+                guard_start = time.perf_counter()
+                if cfg["kind"] == "H-DIS-safe" and m.any() and not candidate.any():
+                    run.rejected_correction_frames.append(idx)
+                    run.events.append(f"frame {idx}: rejected empty EdgeTAM correction; retained propagation")
+                else:
+                    m = candidate
+                    tracker.correct(m)
+                    run.inserts += 1
+                    run.insert_frames.append(idx)
+                    run.events.append(f"frame {idx}: fixed EdgeTAM correction")
+                step += time.perf_counter() - guard_start
+            if tracker.error:
+                run.events.append(f"frame {idx}: propagation error: {tracker.error}")
 
         else:  # C-async
             # 1) apply a finished background SAM 3 result (it describes frame x, which is in the past)
@@ -145,7 +187,7 @@ def simulate(name: str, frames, prompt, init_mask, models, realtime: bool) -> Ru
 
         t += step
         run.step_times.append(step)
-        run.outputs.append(Output(idx, t, m))
+        run.outputs.append(Output(idx, t, m, getattr(tracker, "error", None)))
         last = idx
 
         # 3) C-async: launch background SAM 3 on the frame just processed (its time is NOT on the clock)
@@ -187,16 +229,40 @@ def score(run: Run, gt: list[np.ndarray]) -> dict:
     J = [iou(o.mask, gt[o.src]) for o in run.outputs]
     Fm = [boundary_f(o.mask, gt[o.src]) for o in run.outputs]
     lat = [1000 * (o.finish - arrival(o.src)) for o in run.outputs[1:]] or [0.0]  # frame 0 = startup
+    # Integrate the age of the latest displayed frame over the playback interval.
+    # Frame 0 is available at t=0 after startup, which is measured separately.
+    duration = max((len(gt) - 1) / FPS, 0.0)
+    area, start, source_time = 0.0, 0.0, 0.0
+    viewer_curve = [{"time_s": 0.0, "delay_ms": 0.0}]
+    for o in run.outputs[1:]:
+        end = min(max(o.finish, start), duration)
+        area += ((end - source_time) ** 2 - (start - source_time) ** 2) / 2
+        viewer_curve.append({"time_s": end, "delay_ms": 1000 * (end - source_time)})
+        start = end
+        if o.finish > duration:
+            break
+        source_time = arrival(o.src)
+        viewer_curve.append({"time_s": end, "delay_ms": 1000 * (end - source_time)})
+    if start < duration:
+        area += ((duration - source_time) ** 2 - (start - source_time) ** 2) / 2
+        viewer_curve.append({"time_s": duration, "delay_ms": 1000 * (duration - source_time)})
     return {
         "J&F": float(np.mean(J) + np.mean(Fm)) / 2, "J": float(np.mean(J)), "F": float(np.mean(Fm)),
         "fps": float(len(run.step_times) / sum(run.step_times)) if run.step_times else 0.0,
         "latency_p50_ms": float(np.percentile(lat, 50)), "latency_p95_ms": float(np.percentile(lat, 95)),
+        "latency_max_ms": float(max(lat)), "viewer_delay_auc_ms_s": 1000 * area,
+        "viewer_delay_mean_ms": 1000 * area / duration if duration else 0.0,
+        "viewer_delay_curve": viewer_curve,
         "frames_shown": len(run.outputs), "frames_J<0.5": int(sum(j < 0.5 for j in J)),
         "sam3_calls": run.sam3_calls, "inserts": run.inserts, "hard_resets": run.hard_resets,
+        "rejected_corrections": len(run.rejected_correction_frames),
         "startup_ms": 1000 * run.startup_s,
         "per_frame": [{"frame": o.src, "J": j, "latency_ms": l}
                       for o, j, l in zip(run.outputs, J, [0.0] + lat[:len(run.outputs) - 1])],
-        "insert_frames": run.insert_frames, "reset_frames": run.reset_frames, "events": run.events,
+        "insert_frames": run.insert_frames, "reset_frames": run.reset_frames,
+        "rejected_correction_frames": run.rejected_correction_frames, "events": run.events,
+        "stage_times": run.stage_times,
+        "feature_refresh_frames": [s["frame"] for s in run.stage_times if s.get("feature_computed")],
     }
 
 
@@ -242,6 +308,8 @@ def write_video(path: Path, frames, gt, runs: dict, texture=None):
             if ready:
                 o = ready[-1]
                 label = f"{name} | {res['fps']:.1f} fps | {1000 * (k - o.src) / FPS:.0f} ms behind"
+                if o.error:
+                    label += f" | ERROR: {o.error}"
                 tiles.append(overlay(frames[o.src], o.mask, (40, 200, 90), label, texture))
             else:
                 blank = np.zeros_like(frame)
@@ -268,9 +336,13 @@ def main() -> None:
     p.add_argument("--prompt", help="defaults to the first Ref-DAVIS17 expression for the object")
     p.add_argument("--methods", nargs="+", default=["A", "B", "C-async2", "D"])
     p.add_argument("--init", choices=["sam3", "gt"], default="sam3", help="gt = debug without SAM 3")
+    p.add_argument("--correction-interval", type=int, default=EDGETAM_CORRECTION_INTERVAL, help="EdgeTAM correction every N processed frames")
+    p.add_argument("--offline", action="store_true", help="also evaluate every frame without real-time skipping")
     p.add_argument("--out", type=Path, default=HERE / "outputs")
     p.add_argument("--texture", type=Path, default=HERE.parent / "data/textures/procedural_orange_peel.png")
     args = p.parse_args()
+    if args.correction_interval < 1:
+        p.error("--correction-interval must be positive")
 
     seq = load_sequence(args.video)
     gt = seq.gt[args.object]
@@ -282,9 +354,9 @@ def main() -> None:
     models = {}
     if needs_sam3:
         models["sam3"] = Sam3Detector(device)
-    if any(m != "A" and m != "D" for m in args.methods):
+    if any(parse_method(m)["kind"] in ("B", "C-async", "E-DIS", "F-KLT", "G-DIS-RANSAC", "H-DIS-safe") for m in args.methods):
         models["edgetam"] = EdgeTamTracker(device)
-    if "D" in args.methods:
+    if any(parse_method(m)["kind"] in ("D", "I-DIS-memory") for m in args.methods):
         models["dino"] = DinoMatcher(device)
 
     # warm-up so the first timed call isn't paying for kernel compilation
@@ -301,18 +373,28 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     results, runs = {}, {}
     for name in args.methods:
-        run = simulate(name, seq.frames, prompt, init_mask, models, realtime=True)
+        run = simulate(name, seq.frames, prompt, init_mask, models, realtime=True, correction_interval=args.correction_interval)
         res = score(run, gt)
+        if args.offline:
+            offline = simulate(name, seq.frames, prompt, init_mask, models, realtime=False, correction_interval=args.correction_interval)
+            offline_j = [iou(o.mask, gt[o.src]) for o in offline.outputs]
+            res["offline"] = {"J": float(np.mean(offline_j)),
+                              "per_frame": [{"frame": o.src, "J": j} for o, j in zip(offline.outputs, offline_j)],
+                              "insert_frames": offline.insert_frames,
+                              "rejected_correction_frames": offline.rejected_correction_frames,
+                              "stage_times": offline.stage_times,
+                              "feature_refresh_frames": [s["frame"] for s in offline.stage_times if s.get("feature_computed")],
+                              "events": offline.events}
         results[name], runs[name] = res, (run, res)
         print(f"{name:10s} J&F {res['J&F']:.3f} | {res['fps']:5.1f} fps | latency p50 {res['latency_p50_ms']:6.0f} ms "
               f"p95 {res['latency_p95_ms']:6.0f} ms | startup {res['startup_ms']:5.0f} ms | shown {res['frames_shown']}/{len(gt)} frames | "
               f"SAM3 calls {res['sam3_calls']} inserts {res['inserts']} resets {res['hard_resets']}")
 
     summary = {"video": args.video, "object": args.object, "prompt": prompt, "device": str(device),
-               "init": args.init, "fps_clock": FPS, "results": results}
+               "init": args.init, "fps_clock": FPS, "correction_interval": args.correction_interval, "results": results}
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
-    cols = ["J&F", "J", "F", "fps", "latency_p50_ms", "latency_p95_ms", "startup_ms", "frames_shown", "frames_J<0.5",
-            "sam3_calls", "inserts", "hard_resets"]
+    cols = ["J&F", "J", "F", "fps", "latency_p50_ms", "latency_p95_ms", "latency_max_ms", "viewer_delay_auc_ms_s", "viewer_delay_mean_ms", "startup_ms", "frames_shown", "frames_J<0.5",
+            "sam3_calls", "inserts", "hard_resets", "rejected_corrections"]
     with open(out / "results.csv", "w") as f:
         f.write("method," + ",".join(cols) + "\n")
         for name, r in results.items():
