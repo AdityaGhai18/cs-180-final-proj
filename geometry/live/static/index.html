@@ -12,7 +12,7 @@
       <span class="logo" aria-hidden="true"></span>
       <div>
         <h1>Live Texture Wrap</h1>
-        <p class="sub">Text prompt → SAM 3 → DepthPro2 mesh → PnP tracking → GPU texturing</p>
+        <p class="sub">Text prompt → SAM 3 → DepthPro2 mesh → PnP tracking + depthfit growth → GPU texturing</p>
       </div>
     </div>
     <div class="fps" id="fps" title="Frames shown per second">— fps</div>
@@ -69,6 +69,10 @@
           <button class="btn ghost" id="reset">Reset</button>
         </div>
         <label class="field">
+          <span>Tracker <small>(from the next lock-on)</small></span>
+          <select id="tracker" aria-label="Tracker"></select>
+        </label>
+        <label class="field">
           <span>Depth model</span>
           <select id="depth-model" aria-label="Depth model"></select>
         </label>
@@ -115,6 +119,7 @@
           <div><dt>Texture + composite</dt><dd id="s-tex">—</dd></div>
           <div><dt>Points / inliers</dt><dd id="s-pts">—</dd></div>
           <div class="wide"><dt>Last lock-on</dt><dd id="s-lock">—</dd></div>
+          <div class="wide"><dt>Surface</dt><dd id="s-surface">—</dd></div>
         </dl>
       </div>
     </aside>

@@ -168,6 +168,10 @@ def settings():
         s.opacity = float(np.clip(float(body["opacity"]), 0.0, 1.0))
     if "show_points" in body:
         s.show_points = bool(body["show_points"])
+    if "tracker" in body:
+        err = engine.set_tracker(str(body["tracker"]))
+        if err:
+            return jsonify(error=err, **_status()), 400
     if "depth_model" in body:
         err = engine.set_depth_model(str(body["depth_model"]))
         if err:

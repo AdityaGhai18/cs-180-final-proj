@@ -10,6 +10,11 @@ One ``Engine`` holds the whole live session:
   the newest frame; pressing Lock on then only runs SAM 3's text + mask decoder (~0.2 s)
   and the mesh build (~0.3 s) on that pre-encoded frame (at most ``PRE_MAX_AGE_S`` old).
   The focal length is the running median of the per-frame estimates.
+- **Surface growth** (tracker ``depthfit``, the default): Exp 12's ``depthfit2_fixed_5``.
+  Every few frames a background job takes the current frame, runs SAM 3 (the object's
+  outline) and the depth model on it, fits that depth's scale and shift to the mesh at the
+  tracked pose, and meshes the object pixels the model does not cover yet (see
+  ``LiveDepthFit``). Each job takes ~1.7 s; tracking keeps going meanwhile.
 - **Per frame** (``process``): LK point tracking + PnP give the pose, the GPU renderer
   draws the mesh (``wrap3d.gl``), and the GPU shader textures, shades and composites it.
   The tracker's mask is the model's own outline from the previous frame, dilated
@@ -20,9 +25,10 @@ Two one-thread executors keep the GPU users apart:
 
 - ``self._gl``: all OpenGL work (a GL context belongs to the thread that made it), i.e.
   ``process`` and the tracker's initialization; the web server calls ``submit``.
-- ``self._torch``: all PyTorch work (model loading, SAM 3, Depth Pro). PyTorch's MPS
-  backend is not safe to drive from two threads at once (two overlapping lock-ons crashed
-  the server with a Metal "uncommitted encoder" assertion), so lock-ons queue here.
+- ``self._torch``: all model calls. The models (SAM 3, the depth model) run in a child
+  process (``models_proc.py``): in this process SAM 3's encoder held the GIL while
+  waiting for the GPU and froze the textured view for ~1.2 s. This thread sends one call
+  at a time (PyTorch's MPS backend is not safe to drive from two threads at once either).
 """
 from __future__ import annotations
 
@@ -39,28 +45,23 @@ import numpy as np
 
 GEOMETRY = Path(__file__).resolve().parents[1]
 REPO = GEOMETRY.parent
-for p in (GEOMETRY, REPO / "realtime_tracking", REPO / "realtime_tracking" / "tracking"):
+for p in (Path(__file__).resolve().parent, GEOMETRY, REPO / "realtime_tracking",
+          REPO / "realtime_tracking" / "tracking"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
+from models_proc import ModelProcess  # noqa: E402
 from wrap3d.camera import Intrinsics  # noqa: E402
 from wrap3d.gl import gl_shade_and_composite  # noqa: E402
 from wrap3d.methods.base import InitData  # noqa: E402
+from wrap3d.async_worker import ThreadWorker  # noqa: E402
+from wrap3d.methods.depthfit import DepthFitMemoryMethod  # noqa: E402
 from wrap3d.methods.memory import MemoryMethod  # noqa: E402
 from wrap3d.texture import Placement, checkerboard, numbered_grid  # noqa: E402
 
 log = logging.getLogger("live")
 MASK_DILATE_PX = 25          # how far the object may move between frames and stay tracked
 LOST_FULL_FRAME_AFTER = 3    # lost frames before relocalization searches the whole frame
-
-
-def _sync(device: str) -> None:
-    """Wait for queued GPU work, so the timings say which step took the time."""
-    import torch
-    if device == "mps":
-        torch.mps.synchronize()
-    elif device.startswith("cuda"):
-        torch.cuda.synchronize()
 
 
 def _pick(masks: np.ndarray, point, strict: bool = False) -> int | None:
@@ -72,6 +73,38 @@ def _pick(masks: np.ndarray, point, strict: bool = False) -> int | None:
     x, y = min(int(point[0] * w), w - 1), min(int(point[1] * h), h - 1)
     inside = [i for i, m in enumerate(masks) if m[y, x]]
     return inside[0] if inside else (None if strict else 0)
+
+
+class LiveDepthFit(DepthFitMemoryMethod):
+    """Exp 12's ``depthfit2_fixed_5`` fed by live models instead of a clip's cache.
+
+    Offline, an update job reads DA-V2 depth for its frame from the clip cache and uses
+    the clip's SAM 3 mask. Live, ``live_inputs(frame, mask)`` runs on the models thread and
+    returns the object’s SAM 3 mask on that frame (the instance that best overlaps the
+    tracked region) and the selected depth model's depth. The live per-frame mask is the
+    dilated previous outline, so without this the extension would mesh the background
+    ring around the object. Depthfit refits each update depth's scale and shift against
+    the mesh, so metric DepthPro2 depth needs no frame-0 alignment.
+    """
+
+    def __init__(self, live_inputs, **kw):
+        super().__init__("fixed_5", seam=True, **kw)
+        self._live_inputs = live_inputs
+        self._job_depth: dict[int, object] = {}
+        self.job_ms: dict = {}
+
+    def initialize(self, init: InitData) -> None:
+        init.frame_depth = lambda source, t: self._job_depth.pop(t)
+        super().initialize(init)
+
+    def _build_depth_keyframe(self, frame_index, frame, mask, pose, mesh_snapshot):
+        t0 = time.perf_counter()
+        mask, depth = self._live_inputs(frame, mask)
+        self._job_depth[frame_index] = depth
+        t1 = time.perf_counter()
+        result = super()._build_depth_keyframe(frame_index, frame, mask, pose, mesh_snapshot)
+        self.job_ms = {"models": (t1 - t0) * 1e3, "fit_mesh": (time.perf_counter() - t1) * 1e3}
+        return result
 
 
 class _FrameCounter(dict):
@@ -98,6 +131,12 @@ DEFAULT_DEPTH = "depthpro2_b"
 PRE_MAX_AGE_S = 1.5          # a background-encoded frame older than this is not used to lock on
 ACTIVE_CLIENT_S = 2.0        # pre-encode only while frames arrive this recently
 N_FOCAL = 15                 # focal estimates kept for the running median
+TRACKERS = {
+    "depthfit": "Grow the surface (Exp 12 depthfit2)",
+    "anchor0": "Lock-on surface only (Exp 5 anchor0)",
+}
+DEFAULT_TRACKER = "depthfit"
+UPDATE_MIN_IOU = 0.3         # an update's SAM 3 mask must overlap the tracked region this much
 
 
 @dataclass
@@ -107,6 +146,7 @@ class Settings:
     show_points: bool = False    # draw tracked feature points
     opacity: float = 1.0         # 1 = texture only, lower blends the original pixels back
     depth_model: str = DEFAULT_DEPTH
+    tracker: str = DEFAULT_TRACKER   # used from the next lock-on
 
 
 @dataclass
@@ -122,6 +162,9 @@ class Status:
     n_inliers: int = 0
     focal_px: float = 0.0
     depth_models: dict = field(default_factory=lambda: dict(DEPTH_MODELS))
+    trackers: dict = field(default_factory=lambda: dict(TRACKERS))
+    tracker: str = ""            # tracker of the current lock-on
+    surface: dict = field(default_factory=dict)   # depthfit: faces, extensions, last update
 
     def as_dict(self) -> dict:
         return {k: getattr(self, k) for k in self.__dataclass_fields__}
@@ -132,8 +175,7 @@ class _Encoded:
     """One frame with its SAM 3 image embedding and depth (no prompt needed for either)."""
     t: float                     # time.monotonic() when the frame arrived
     frame: np.ndarray
-    vision: object               # SAM 3 vision encoder output
-    sizes: list
+    vision: int                  # id of the SAM 3 image embedding kept in the model process
     depth: object                # DepthResult
     depth_name: str
     encode_ms: float
@@ -148,8 +190,8 @@ class Engine:
         self._gl = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gl")
         self._torch = ThreadPoolExecutor(max_workers=1, thread_name_prefix="models")
         self._lock = threading.Lock()
-        self._sam3 = None
-        self._depth: dict[str, object] = {}
+        self._models: ModelProcess | None = None
+        self._depth: set[str] = set()      # depth models loaded in the model process
         self._method: MemoryMethod | None = None
         self._last_valid: np.ndarray | None = None
         self._lost_run = 0
@@ -167,18 +209,18 @@ class Engine:
 
     @property
     def ready(self) -> bool:
-        return self._sam3 is not None and self.settings.depth_model in self._depth
+        return self._models is not None and self.settings.depth_model in self._depth
 
     def _load_models(self) -> None:
         try:
-            import torch
-            from methods import Sam3Detector
-            self._torch_dev = self._device or ("mps" if torch.backends.mps.is_available() else "cpu")
             t = time.perf_counter()
-            self._sam3 = Sam3Detector(torch.device(self._torch_dev))
-            self._load_depth(self.settings.depth_model)
-            self._warm_up()
-            log.info("models loaded and warmed up in %.1f s", time.perf_counter() - t)
+            models = ModelProcess(self._device)
+            name = self.settings.depth_model
+            device = models.call("load", name)      # SAM 3 + depth model, warmed up
+            self._depth.add(name)
+            self._models = models
+            log.info("models loaded on %s and warmed up in %.1f s", device,
+                     time.perf_counter() - t)
             self._set(state="ready", message="Type what to wrap, hold the object still, "
                                              "then press Lock on.")
         except Exception as e:  # noqa: BLE001 - shown to the user
@@ -187,51 +229,22 @@ class Engine:
             return
         self._torch.submit(self._pre_encode_tick)
 
-    def _load_depth(self, name: str):
+    def _load_depth(self, name: str) -> None:
         if name not in self._depth:
-            from wrap3d.depth import DepthModel
-            self._depth[name] = DepthModel.load(name, device=self._torch_dev)
-        return self._depth[name]
-
-    def _warm_up(self) -> None:
-        """First calls on MPS are 2-3x slower (kernel compilation); pay that at startup."""
-        dummy = np.full((360, 640, 3), 128, np.uint8)
-        cv2.circle(dummy, (320, 180), 80, (200, 60, 60), -1)
-        enc = self._encode(dummy, time.monotonic())
-        self._decode(enc, "a red circle")
+            self._models.call("load_depth", name)
+            self._depth.add(name)
 
     def _encode(self, frame: np.ndarray, t: float) -> _Encoded:
-        import torch
-        from PIL import Image
-        model, proc = self._sam3.model, self._sam3.processor
-        t0 = time.perf_counter()
-        inp = proc(images=Image.fromarray(frame), return_tensors="pt")
-        dtype = next(model.parameters()).dtype
-        with torch.inference_mode():
-            vision = model.vision_encoder(inp["pixel_values"].to(self._torch_dev, dtype=dtype))
-        _sync(self._torch_dev)
-        t1 = time.perf_counter()
+        """SAM 3 image embedding + depth of ``frame`` (models thread only)."""
         name = self.settings.depth_model
-        depth = self._load_depth(name).predict(frame)
-        t2 = time.perf_counter()
-        self._note_focal(frame.shape[:2], depth.focal_px)
-        return _Encoded(t, frame, vision, inp["original_sizes"].tolist(), depth, name,
-                        (t1 - t0) * 1e3, (t2 - t1) * 1e3)
+        r = self._models.call("encode", frame, name)
+        self._depth.add(name)
+        self._note_focal(frame.shape[:2], r["depth"].focal_px)
+        return _Encoded(t, frame, r["id"], r["depth"], name, r["encode_ms"], r["depth_ms"])
 
     def _decode(self, enc: _Encoded, prompt: str) -> tuple[np.ndarray, np.ndarray, float]:
-        """SAM 3's text + mask decoder on a pre-encoded image: (masks, scores, ms)."""
-        import torch
-        model, proc = self._sam3.model, self._sam3.processor
-        t0 = time.perf_counter()
-        txt = proc(text=prompt, return_tensors="pt")
-        with torch.inference_mode():
-            out = model(vision_embeds=enc.vision,
-                        input_ids=txt["input_ids"].to(self._torch_dev),
-                        attention_mask=txt["attention_mask"].to(self._torch_dev))
-        r = proc.post_process_instance_segmentation(out, threshold=0.5, mask_threshold=0.5,
-                                                    target_sizes=enc.sizes)[0]
-        masks = r["masks"].cpu().numpy().astype(bool).reshape(-1, *enc.frame.shape[:2])
-        return masks, r["scores"].float().cpu().numpy(), (time.perf_counter() - t0) * 1e3
+        """SAM 3's text + mask decoder on an encoded frame: (masks, scores, ms)."""
+        return self._models.call("decode", enc.vision, prompt)
 
     def _note_focal(self, shape, focal) -> None:
         """Running median of per-frame focal estimates: one webcam keeps one focal length."""
@@ -258,6 +271,12 @@ class Engine:
             log.exception("background encode failed")
             time.sleep(0.5)
         self._torch.submit(self._pre_encode_tick)
+
+    def set_tracker(self, name: str) -> str | None:
+        if name not in TRACKERS:
+            return f"Unknown tracker {name!r}."
+        self.settings.tracker = name
+        return None
 
     def set_depth_model(self, name: str) -> str | None:
         if name not in DEPTH_MODELS:
@@ -363,7 +382,16 @@ class Engine:
                         placement=Placement.from_mask(mask), depth=depth,
                         clip_id="live", _frame_indices=_FrameCounter())
         t = time.perf_counter()
-        method = MemoryMethod("anchor0", depth_source=d["depth_source"], seed=0)
+        self._close_method()
+        tracker = self.settings.tracker
+        if tracker == "depthfit":
+            prompt = self.status.prompt
+            method = LiveDepthFit(lambda fr, m: self._torch.submit(
+                                      self._update_inputs, fr, m, prompt).result(),
+                                  depth_source=d["depth_source"], seed=0)
+            method.worker = ThreadWorker(max_pending=1)
+        else:
+            method = MemoryMethod("anchor0", depth_source=d["depth_source"], seed=0)
         method.initialize(init)
         out = method.update(frame, mask, 0.0)
         self._method = method
@@ -372,7 +400,10 @@ class Engine:
         self._last_valid = out.valid if out.valid.any() else mask
         n = len(d["masks"])
         d["ms"]["mesh"] = (time.perf_counter() - t) * 1e3
-        self._set(state="tracking", candidate=pick, n_candidates=n,
+        self._surface = {"faces": len(method._mesh.faces), "extensions": 0, "updates": 0,
+                         "last": None}
+        self._set(state="tracking", candidate=pick, n_candidates=n, tracker=tracker,
+                  surface=dict(self._surface) if tracker == "depthfit" else {},
                   message=(f"Tracking “{self.status.prompt}” (match {pick + 1} of {n}, "
                            f"score {d['scores'][pick]:.2f}).")
                   + (" Click the object, or press Next match, if it picked the wrong one."
@@ -381,14 +412,52 @@ class Engine:
     def reset(self) -> None:
         self._gl.submit(self._reset).result()
 
+    def _close_method(self) -> None:
+        worker = getattr(self._method, "worker", None)
+        if worker is not None:
+            worker.close(wait=False)   # a running job finishes; its result is dropped
+
+    def _update_inputs(self, frame: np.ndarray, mask: np.ndarray, prompt: str):
+        """For a depthfit update job, on the models thread: (object mask, depth)."""
+        enc = self._encode(frame, time.monotonic())
+        masks, _, _ = self._decode(enc, prompt)
+        if len(masks) == 0:
+            raise RuntimeError(f"SAM 3 found no {prompt!r} on the update frame")
+        inter = (masks & mask).reshape(len(masks), -1).sum(1)
+        union = (masks | mask).reshape(len(masks), -1).sum(1)
+        iou = inter / np.maximum(union, 1)
+        best = int(np.argmax(iou))
+        if iou[best] < UPDATE_MIN_IOU:
+            raise RuntimeError(f"no SAM 3 mask overlaps the tracked object (IoU {iou[best]:.2f})")
+        return masks[best], enc.depth
+
     def _reset(self) -> None:
+        self._close_method()
         self._method, self._last_valid, self._lock_data = None, None, None
         self._set(state="ready" if self.ready else self.status.state,
                   message="Type what to wrap, hold the object still, then press Lock on.",
-                  n_candidates=0, candidate=0, timings={}, n_points=0, n_inliers=0)
+                  n_candidates=0, candidate=0, timings={}, n_points=0, n_inliers=0,
+                  tracker="", surface={})
         self._pre = None
 
     # --- per frame ----------------------------------------------------------------
+
+    def _note_surface(self, method: LiveDepthFit, out) -> None:
+        sf = self._surface
+        for ev in out.events:
+            if ev.startswith("async_integrated:"):
+                sf["updates"] += 1
+            elif ev.startswith("surface_extended:"):
+                sf["extensions"] += 1
+        last = out.diagnostics.get("last_depth_keyframe")
+        if last is not None:
+            accepted = any(e.startswith("surface_extended:") for e in out.events)
+            sf["last"] = {"fitness": round(float(last.get("fitness", 0.0)), 2),
+                          "faces": int(last.get("extension_faces", 0)),
+                          "accepted": accepted,
+                          **{k: round(v) for k, v in method.job_ms.items()}}
+        sf["faces"] = len(method._mesh.faces)
+        self._set(surface=dict(sf))
 
     def submit(self, frame: np.ndarray) -> np.ndarray:
         return self._gl.submit(self._process, frame).result()
@@ -440,6 +509,8 @@ class Engine:
                 cv2.circle(image, (int(x), int(y)), 3,
                            (60, 220, 90) if pid in inl else (230, 60, 60), -1, cv2.LINE_AA)
         t2 = time.perf_counter()
+        if isinstance(method, LiveDepthFit):
+            self._note_surface(method, out)
         tm = diag.get("timings_ms", {})
         self._set(state="tracking", n_points=int(diag.get("n_tracks", 0)),
                   n_inliers=int(diag.get("n_inliers", 0)),

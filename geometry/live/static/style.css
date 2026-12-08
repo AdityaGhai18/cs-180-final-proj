@@ -138,3 +138,4 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 .stats .wide { grid-column: 1 / -1; }
 .stats dt { color: var(--muted); font-size: 11px; }
 .stats dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: 600; }
+.field > span small { color: var(--muted); font-size: 11px; font-weight: 400; }

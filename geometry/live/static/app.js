@@ -9,7 +9,7 @@
     empty: $("empty"), msg: $("msg"), fps: $("fps"), prompt: $("prompt"), next: $("next"),
     texture: $("texture"), scale: $("scale"), scaleVal: $("scale-val"), opacity: $("opacity"),
     opacityVal: $("opacity-val"), mirror: $("mirror"), points: $("points"), showPip: $("show-pip"),
-    width: $("width"), depthModel: $("depth-model"), demoField: $("demo-field"), demoClip: $("demo-clip"),
+    width: $("width"), depthModel: $("depth-model"), tracker: $("tracker"), demoField: $("demo-field"), demoClip: $("demo-clip"),
   };
   let source = null, stream = null, running = false, status = null, lastShown = 0, fpsEma = 0;
   let pending = false, errorShown = false, inUse = false;
@@ -163,6 +163,15 @@
     }
     syncTextures(st);
     syncDepthModels(st);
+    syncOptions(ui.tracker, st.trackers || {}, st.settings && st.settings.tracker);
+    const sf = st.surface || {};
+    if (sf.faces != null && ["tracking", "lost"].includes(st.state)) {
+      let txt = `${(sf.faces / 1000).toFixed(0)}k faces · ${sf.extensions}/${sf.updates} updates grew it`;
+      if (sf.last) txt += ` · last: fit ${sf.last.fitness}, +${(sf.last.faces / 1000).toFixed(1)}k, ${((sf.last.models + sf.last.fit_mesh) / 1000).toFixed(1)} s`;
+      $("s-surface").textContent = txt;
+    } else {
+      $("s-surface").textContent = st.tracker === "anchor0" ? "lock-on surface only" : "—";
+    }
   }
 
   function syncTextures(st) {
@@ -173,6 +182,15 @@
       for (const n of names) ui.texture.add(new Option(n, n));
     }
     if (st.settings && ui.texture.value !== st.settings.texture) ui.texture.value = st.settings.texture;
+  }
+
+  function syncOptions(sel, labels, value) {
+    const names = Object.keys(labels);
+    if (names.join("|") !== [...sel.options].map((o) => o.value).join("|")) {
+      sel.innerHTML = "";
+      for (const n of names) sel.add(new Option(labels[n], n));
+    }
+    if (value && document.activeElement !== sel) sel.value = value;
   }
 
   function syncDepthModels(st) {
@@ -235,6 +253,7 @@
     ui.opacityVal.textContent = `${Math.round(Number(ui.opacity.value) * 100)}%`;
     sendSettings({ opacity: Number(ui.opacity.value) });
   });
+  ui.tracker.addEventListener("change", () => sendSettings({ tracker: ui.tracker.value }));
   ui.depthModel.addEventListener("change", () => sendSettings({ depth_model: ui.depthModel.value }));
   ui.points.addEventListener("change", () => sendSettings({ show_points: ui.points.checked }));
   ui.mirror.addEventListener("change", applyMirror);
