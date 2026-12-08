@@ -85,11 +85,14 @@ from ..render import Open3DRaycastRenderer, RenderOutput
 from ..texture import triplanar_placement
 from .base import InitData, WrapOutput
 
-DepthSource = Literal["depthpro", "dav2_metric", "gt_depth", "gt_mesh"]
-DEPTH_SOURCES = ("depthpro", "dav2_metric", "gt_depth", "gt_mesh")
+DepthSource = Literal["depthpro", "depthpro2_s", "depthpro2_b", "dav2_metric", "gt_depth",
+                      "gt_mesh"]
+DEPTH_SOURCES = ("depthpro", "depthpro2_s", "depthpro2_b", "dav2_metric", "gt_depth", "gt_mesh")
 # model ids init.depth may carry for each model depth source (resolve_depth_model)
 EXPECTED_MODEL_IDS = {
     "depthpro": (MODEL_IDS["depthpro"],),
+    "depthpro2_s": (MODEL_IDS["depthpro2_s"],),
+    "depthpro2_b": (MODEL_IDS["depthpro2_b"],),
     "dav2_metric": (MODEL_IDS["dav2_metric_indoor_small"], MODEL_IDS["dav2_metric_outdoor_small"]),
 }
 RANSAC_PX = 3.0

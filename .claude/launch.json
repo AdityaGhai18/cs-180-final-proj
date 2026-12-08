@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "live-wrap",
+      "runtimeExecutable": ".venv/bin/python",
+      "runtimeArgs": ["geometry/live/server.py"],
+      "port": 8765
+    }
+  ]
+}

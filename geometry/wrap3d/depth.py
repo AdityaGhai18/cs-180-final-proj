@@ -1,4 +1,5 @@
-"""Monocular depth models: Depth Pro and Depth Anything V2 (relative + metric Small).
+"""Monocular depth models: Depth Pro, Depth Pro 2 (S, B) and Depth Anything V2 (relative +
+metric Small).
 
 Every prediction is a ``DepthResult`` with a type tag:
 
@@ -56,7 +57,7 @@ from .depth_align import apply_inverse_affine, fit_inverse_affine, fit_scale
 log = logging.getLogger("wrap3d.depth")
 
 ModelName = Literal["depthpro", "dav2_rel_small", "dav2_metric_indoor_small",
-                    "dav2_metric_outdoor_small"]
+                    "dav2_metric_outdoor_small", "depthpro2_s", "depthpro2_b"]
 DepthKind = Literal["metric_Z", "relative_inverse"]
 
 MODEL_IDS: dict[str, str] = {
@@ -64,12 +65,18 @@ MODEL_IDS: dict[str, str] = {
     "dav2_rel_small": "depth-anything/Depth-Anything-V2-Small-hf",
     "dav2_metric_indoor_small": "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf",
     "dav2_metric_outdoor_small": "depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf",
+    # Depth Pro 2 (apple/ml-depth-pro-2 package, not transformers); metric Z + focal length
+    "depthpro2_s": "apple/DepthPro2-S",
+    "depthpro2_b": "apple/DepthPro2-B",
 }
+DEPTHPRO2_FOCAL_REPO = "apple/DepthPro2-focal"
 DEPTH_KINDS: dict[str, DepthKind] = {
     "depthpro": "metric_Z",
     "dav2_rel_small": "relative_inverse",
     "dav2_metric_indoor_small": "metric_Z",
     "dav2_metric_outdoor_small": "metric_Z",
+    "depthpro2_s": "metric_Z",
+    "depthpro2_b": "metric_Z",
 }
 DEPTH_SOURCES = ("depthpro", "dav2_metric", "dav2_rel_small")
 DEPTH_CACHE = Path(__file__).parents[1] / "data" / "cache" / "depth"
@@ -169,6 +176,8 @@ class DepthModel:
         if allow_download is None:
             allow_download = os.environ.get(ALLOW_DOWNLOAD_ENV) == "1"
         local_only = not allow_download
+        if name.startswith("depthpro2"):
+            return cls._load_depthpro2(name, device, local_only)
         try:
             processor = AutoImageProcessor.from_pretrained(model_id, local_files_only=local_only)
             model = cls._from_pretrained(name, local_only)
@@ -194,6 +203,62 @@ class DepthModel:
         model.eval()
         log.info("loaded %s on device=%s dtype=%s", model_id, device, str(dtype).split(".")[-1])
         return cls(name, model, processor, device, dtype)
+
+    @classmethod
+    def _load_depthpro2(cls, name: ModelName, device: str, local_only: bool) -> "DepthModel":
+        """Depth Pro 2 (S or B) plus its shared focal-length head, from the local HF cache.
+
+        Runs in bfloat16 (as trained; float16 gives NaNs on MPS). Two compatibility shims:
+        the package imports PyAV for video I/O at module level, whose bundled FFmpeg clashes
+        with OpenCV's (duplicate libavdevice classes), so a stub ``av`` is used when PyAV is
+        absent (we never decode video through it); and the focal head's antialiased resize has
+        no MPS kernel in torch 2.6, so that one resize runs on the CPU.
+        """
+        import sys
+        import types
+        import torch
+        try:
+            import av  # noqa: F401
+        except ImportError:
+            sys.modules.setdefault("av", types.ModuleType("av"))
+        try:
+            from depth_pro_2 import DepthPro2
+            from depth_pro_2.network.fov import FOVEstimator
+        except ImportError as e:
+            raise RuntimeError("Depth Pro 2 needs the ml-depth-pro-2 package: pip install --no-deps "
+                               "git+https://github.com/apple-aiml-research/ml-depth-pro-2") from e
+        from huggingface_hub import hf_hub_download
+        from safetensors.torch import load_file
+
+        if not getattr(FOVEstimator, "_wrap3d_cpu_resize", False):
+            orig = FOVEstimator.resize
+
+            def resize(self, x):
+                if x.device.type == "mps":
+                    return orig(self, x.float().cpu()).to(x.device, x.dtype)
+                return orig(self, x)
+            FOVEstimator.resize = resize
+            FOVEstimator._wrap3d_cpu_resize = True
+
+        precision = torch.float32 if device == "cpu" else torch.bfloat16
+        try:
+            model = DepthPro2.from_pretrained(MODEL_IDS[name], precision=precision,
+                                              local_files_only=local_only)
+            fov_path = hf_hub_download(DEPTHPRO2_FOCAL_REPO, "model.safetensors",
+                                       local_files_only=local_only)
+        except Exception as e:  # noqa: BLE001 - missing cache files raise various errors
+            if not local_only:
+                raise
+            raise RuntimeError(
+                f"{MODEL_IDS[name]} or {DEPTHPRO2_FOCAL_REPO} is not in the local Hugging Face "
+                f"cache and downloads are off ({type(e).__name__}: {e}). Downloading needs the "
+                f"user's approval; then set {ALLOW_DOWNLOAD_ENV}=1 once.") from e
+        model.fov = FOVEstimator(precision)
+        model.fov.load_state_dict(load_file(fov_path))
+        model = model.to(device).eval()
+        log.info("loaded %s on device=%s dtype=%s", MODEL_IDS[name], device,
+                 str(precision).split(".")[-1])
+        return cls(name, model, None, device, precision)
 
     @staticmethod
     def _from_pretrained(name: str, local_only: bool):
@@ -223,6 +288,10 @@ class DepthModel:
         log.warning("%s: %s on %s/%s; falling back to cpu/float32", self.model_id, reason,
                     self.device, str(self.dtype).split(".")[-1])
         self.model = self.model.to(device="cpu", dtype=torch.float32)
+        if self.name.startswith("depthpro2"):
+            self.model.precision = torch.float32
+            if self.model.fov is not None:
+                self.model.fov.precision = torch.float32
         self.device, self.dtype = "cpu", torch.float32
 
     def predict(self, rgb: np.ndarray) -> DepthResult:
@@ -243,6 +312,8 @@ class DepthModel:
         return self._predict(rgb)
 
     def _predict(self, rgb: np.ndarray) -> DepthResult:
+        if self.name.startswith("depthpro2"):
+            return self._predict_depthpro2(rgb)
         import torch
         h, w = rgb.shape[:2]
         t0 = time.perf_counter()
@@ -265,6 +336,24 @@ class DepthModel:
             focal_px=float(focal) if focal is not None else None, device=self.device, ms=ms,
             fov_deg=float(fov_v) if fov_v is not None else None,
             dtype=str(self.dtype).split(".")[-1])
+
+
+    def _predict_depthpro2(self, rgb: np.ndarray) -> DepthResult:
+        import torch
+        from depth_pro_2.model import to_normalized_tensor
+        t0 = time.perf_counter()
+        dev = torch.device(self.device)
+        with torch.inference_mode():
+            out = self.model.infer(to_normalized_tensor(np.ascontiguousarray(rgb, np.uint8), dev))
+            depth = out["depth"].float().cpu().numpy().astype(np.float32)
+            focal = float(out["focallength_px"])
+        depth[~np.isfinite(depth)] = np.nan          # sky / infinitely far
+        ms = (time.perf_counter() - t0) * 1e3
+        h, w = rgb.shape[:2]
+        fov = math.degrees(2 * math.atan(w / (2 * focal))) if focal > 0 else None
+        return DepthResult(depth=depth, kind=self.kind, model_id=self.model_id, focal_px=focal,
+                           device=self.device, ms=ms, fov_deg=fov,
+                           dtype=str(self.dtype).split(".")[-1])
 
 
 _LOADED: dict[str, DepthModel] = {}
