@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live Texture Wrap</title>
+<style>
+:root{--bg:#f3f6f6;--panel:#fff;--fg:#142326;--mute:#546669;--line:#cbd6d7;--accent:#00707c;--on:#fff;--warn:#9a3412;--warnbg:#fdeadb;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1819;--panel:#172325;--fg:#e4eeee;--mute:#94a8aa;--line:#2c3d40;--accent:#4fc3cf;--on:#06262a;--warn:#fdba8c;--warnbg:#3a2114;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,sans-serif}
+main{max-width:1100px;margin:auto;padding:20px 16px 40px;display:grid;gap:14px}
+h1{font-size:24px;margin:0}
+p{margin:0}.mute{color:var(--mute)}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+input,button,select{font:inherit;color:var(--fg);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:8px 12px;min-height:40px}
+input[type=text]{flex:1 1 220px;min-width:0}
+button{cursor:pointer;font-weight:500}button.primary{background:var(--accent);color:var(--on);border-color:var(--accent)}
+button:disabled{opacity:.5;cursor:default}
+button[aria-pressed=true]{outline:2px solid var(--accent);outline-offset:1px}
+.stage{position:relative;background:#000;border-radius:8px;overflow:hidden;aspect-ratio:4/3;max-height:72vh;margin:auto;width:100%}
+canvas#view{width:100%;height:100%;display:block;object-fit:contain}
+.mirror canvas#view{transform:scaleX(-1)}
+#banner{position:absolute;left:50%;top:14px;transform:translateX(-50%);background:rgba(0,0,0,.7);color:#fff;padding:8px 16px;border-radius:20px;font-weight:600;white-space:nowrap}
+.stats{display:flex;flex-wrap:wrap;gap:6px 22px;font-variant-numeric:tabular-nums}
+.stats b{font-weight:600}
+.tex{display:flex;flex-wrap:wrap;gap:8px}
+.tex button{padding:0;width:56px;height:56px;overflow:hidden}
+.tex canvas{width:100%;height:100%;display:block}
+.note{background:var(--warnbg);color:var(--warn);padding:10px 14px;border-radius:6px}
+video{display:none}
+</style>
+</head>
+<body>
+<main>
+<h1>Live texture wrap</h1>
+<p class="mute">Type what to cover (short phrases work best: "shirt", "blue mug"), press Find and hold still while <span class="det">SAM 3</span> looks (about 1 s for EfficientSAM3, 3 s for SAM 3). EdgeTAM then follows it and the texture is drawn on its mask.</p>
+<div class="bar">
+  <button id="cam" class="primary" type="button">Start camera</button>
+  <input id="prompt" type="text" value="shirt" aria-label="What to cover" disabled>
+  <button id="find" type="button" disabled>Find</button>
+  <button id="stop" type="button" disabled>Stop</button>
+  <label class="mute"><input id="synced" type="checkbox" checked> Show the tracked frame (no lag)</label>
+  <label class="mute"><input id="mirror" type="checkbox" checked> Mirror</label>
+  <label class="mute" hidden><input id="extendOn" type="checkbox" checked> Extend to new surface</label>
+  <label class="mute" hidden><input id="curveOn" type="checkbox"> Curve with depth</label>
+  <label class="mute" id="depthLabel" hidden><input id="depthOn" type="checkbox" checked> Depth folds</label>
+  <button id="rec" type="button" disabled>Record</button>
+  <label class="mute" hidden>Wrap <select id="mode"><option value="exp12">Experiment 12</option></select></label>
+  <label class="mute" id="depthPick">First-frame depth <select id="depthModel"><option value="dav2">Depth Anything (fast)</option><option value="depthpro">Depth Pro (slower start)</option></select></label>
+</div>
+<p id="modeNote" class="note" hidden>3D-shell experiments start on the next Find. They treat the object as rigid (best for mugs, boxes, labelled bottles).</p>
+<p id="err" class="note" hidden></p>
+<div class="view">
+<div class="stage mirror" id="stage"><canvas id="view" width="640" height="480"></canvas><div id="banner" hidden></div></div>
+</div>
+<div class="stats" id="stats"><span><b id="fps">–</b> fps</span><span hidden>Tracker <b id="tms">–</b> ms</span><span hidden><span id="shapeName">Shape</span> <b id="mms">–</b> ms</span><span class="opt" hidden>Depth <b id="dms">–</b> ms</span><span class="opt" hidden>Pose <b id="pose">–</b></span><span hidden>Round trip <b id="rtt">–</b> ms</span><span hidden><span class="det">SAM 3</span> <b id="sms">–</b> ms</span><span class="opt" hidden>3D <b id="w3d">–</b></span><span id="found" class="mute"></span></div>
+<div class="bar"><span class="mute">Texture</span><div class="tex" id="tex"></div><label class="mute">Your own <input id="upload" type="file" accept="image/*"></label></div>
+<video id="video" playsinline muted></video>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const W=640,H=480,video=$('video'),view=$('view'),ctx=view.getContext('2d');
+const grab=new OffscreenCanvas(W,H),gctx=grab.getContext('2d');
+const work=new OffscreenCanvas(W,H),wctx=work.getContext('2d');
+const recordingCanvas=document.createElement('canvas');recordingCanvas.width=W;recordingCanvas.height=H;
+const recordingCtx=recordingCanvas.getContext('2d');
+const tiny=new OffscreenCanvas(64,48),tctx=tiny.getContext('2d',{willReadFrequently:true});
+const layer=new OffscreenCanvas(W,H),lctx=layer.getContext('2d');
+let uv=null,uvShape=null,uvKind='px',box0=null,texData=null,layerDirty=false,layer3d=null;
+let det='SAM 3',findAt=0,ws=null,busy=false,pending=null,state='idle',mask=null,box=null,maskFrame=null,texture=null,sent=0,stamps=[];
+
+// ---------- textures: drawn here so swapping is instant
+function make(fn){const c=document.createElement('canvas');c.width=c.height=256;fn(c.getContext('2d'));return c}
+const TEX={
+ stripes:make(g=>{for(let i=0;i<16;i++){g.fillStyle=i%2?'#f4f1de':'#e07a5f';g.fillRect(0,i*16,256,16)}}),
+ checker:make(g=>{for(let y=0;y<8;y++)for(let x=0;x<8;x++){g.fillStyle=(x+y)%2?'#111':'#f5f5f5';g.fillRect(x*32,y*32,32,32)}}),
+ dots:make(g=>{g.fillStyle='#ffd166';g.fillRect(0,0,256,256);g.fillStyle='#d62246';for(let y=0;y<8;y++)for(let x=0;x<8;x++){g.beginPath();g.arc(x*32+16+(y%2)*8,y*32+16,9,0,7);g.fill()}}),
+ plaid:make(g=>{g.fillStyle='#1d3557';g.fillRect(0,0,256,256);g.globalAlpha=.55;for(let i=0;i<256;i+=64){g.fillStyle='#e63946';g.fillRect(i,0,24,256);g.fillRect(0,i,256,24);g.fillStyle='#f1faee';g.fillRect(i+40,0,4,256);g.fillRect(0,i+40,256,4)}}),
+ rainbow:make(g=>{const gr=g.createLinearGradient(0,0,256,256);['#ff595e','#ffca3a','#8ac926','#1982c4','#6a4c93'].forEach((c,i)=>gr.addColorStop(i/4,c));g.fillStyle=gr;g.fillRect(0,0,256,256)}),
+ tint:make(g=>{g.fillStyle='#00b4d8';g.fillRect(0,0,256,256)}),
+ // every cell unique (number, column colour, row shade), wrapped once around the object, so
+ // you can see exactly which part of the surface is where as it turns
+ numbers:(()=>{const c=document.createElement('canvas');c.width=c.height=512;const g=c.getContext('2d');
+  for(let y=0;y<8;y++)for(let x=0;x<8;x++){g.fillStyle=`hsl(${x*45},70%,${32+y*6}%)`;g.fillRect(x*64,y*64,64,64);
+   g.fillStyle='#fff';g.font='bold 30px system-ui,sans-serif';g.textAlign='center';g.textBaseline='middle';g.fillText(String(y*8+x+1),x*64+32,y*64+33)}
+  g.strokeStyle='rgba(0,0,0,.6)';g.lineWidth=2;for(let i=0;i<=8;i++){g.beginPath();g.moveTo(i*64,0);g.lineTo(i*64,512);g.moveTo(0,i*64);g.lineTo(512,i*64);g.stroke()}
+  return c})(),
+};
+function texPixels(c){const s=Math.min(1,512/Math.max(c.width,c.height)),w=Math.max(1,Math.round(c.width*s)),h=Math.max(1,Math.round(c.height*s));const o=new OffscreenCanvas(w,h).getContext('2d');o.drawImage(c,0,0,w,h);return{w,h,d:o.getImageData(0,0,w,h).data}}
+// the 3D wrap textures on the server, so it gets a copy of the current texture
+function sendTexture(){if(!ws||ws.readyState!==1||!texture)return;const s=Math.min(1,512/Math.max(texture.width,texture.height)),c=document.createElement('canvas');c.width=Math.round(texture.width*s);c.height=Math.round(texture.height*s);c.getContext('2d').drawImage(texture,0,0,c.width,c.height);ws.send(JSON.stringify({type:'texture',tileable:tileable,png:c.toDataURL('image/png').split(',')[1]}))}
+// repeating patterns tile seamlessly; gradients and photos are wrapped once, like a label
+const TILEABLE=new Set(['stripes','checker','dots','plaid','tint']);let tileable=true;
+function pick(name,canvas){texture=canvas;tileable=TILEABLE.has(name);texData=texPixels(canvas);layerDirty=true;sendTexture();document.querySelectorAll('.tex button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.n===name))}
+for(const [n,c] of Object.entries(TEX)){const b=document.createElement('button');b.type='button';b.dataset.n=n;b.title=n;b.setAttribute('aria-label',n+' texture');const s=document.createElement('canvas');s.width=s.height=56;s.getContext('2d').drawImage(c,0,0,56,56);b.append(s);b.onclick=()=>pick(n,c);$('tex').append(b)}
+pick('numbers',TEX.numbers);
+$('upload').onchange=async e=>{const f=e.target.files[0];if(!f)return;const bmp=await createImageBitmap(f);const c=document.createElement('canvas');c.width=bmp.width;c.height=bmp.height;c.getContext('2d').drawImage(bmp,0,0);pick('',c)};
+
+// ---------- drawing: texture stretched over the mask's box, shaded by the frame's brightness
+function wrap(frame){
+ ctx.drawImage(frame,0,0,W,H);
+ if(!mask||!box||!texture)return;
+ if(!layer3d)return; // Never display the 2D hybrid as the 3D result.
+ const [x0,y0,x1,y1]=box;
+ // mean brightness inside the mask, from a 64x48 copy, so shading keeps the texture's own brightness
+ tctx.clearRect(0,0,64,48);tctx.drawImage(frame,0,0,64,48);const f=tctx.getImageData(0,0,64,48).data;
+ tctx.clearRect(0,0,64,48);tctx.drawImage(mask,0,0,64,48);const m=tctx.getImageData(0,0,64,48).data;
+ let s=0,n=0;for(let i=0;i<f.length;i+=4)if(m[i+3]>127){s+=.299*f[i]+.587*f[i+1]+.114*f[i+2];n++}
+ const gain=n?Math.min(4,180/Math.max(20,s/n)):1;
+ wctx.globalCompositeOperation='source-over';wctx.filter='none';wctx.clearRect(0,0,W,H);
+ if($('mode').value!=='box'&&layer3d)wctx.drawImage(layer3d,0,0,W,H);  // server-drawn 3D texture (--exp5, --sf3d)
+ else if($('mode').value!=='box'&&uv){if(layerDirty)buildLayer();wctx.drawImage(layer,0,0)}  // hybrid (also while a 3D shell is preparing)
+ else wctx.drawImage(texture,x0,y0,x1-x0,y1-y0);
+ wctx.globalCompositeOperation='multiply';wctx.filter=`grayscale(1) brightness(${gain})`;wctx.drawImage(frame,0,0,W,H);
+ wctx.filter='none';wctx.globalCompositeOperation='destination-in';wctx.drawImage(mask,0,0,W,H);
+ // keep only texture pixels (multiply fills transparent ones with the gray frame): untracked surface shows the video
+ if($('mode').value!=='box'){if(layer3d)wctx.drawImage(layer3d,0,0,W,H);else if(uv)wctx.drawImage(layer,0,0)}
+ ctx.drawImage(work,0,0);
+}
+// mesh mode: every pixel looks up its texture coordinate (where it was at Find) from the server's
+// low-res map, so the texture moves and bends with the surface. Rebuilt only when a new map arrives.
+function buildLayer(){
+ layerDirty=false;if(!uv||!box0||!texData||!box)return false;
+ const [gh,gw]=uvShape,S=W/gw,{w:tw,h:th,d}=texData,[bx0,by0,bx1,by1]=box0;
+ const sx=tw/Math.max(1,bx1-bx0),sy=th/Math.max(1,by1-by0);
+ const img=lctx.createImageData(W,H),o=img.data,tile=uvKind==='tile';
+ const xa=Math.max(0,box[0]-8|0),xb=Math.min(W,box[2]+8|0),ya=Math.max(0,box[1]-8|0),yb=Math.min(H,box[3]+8|0);
+ for(let y=ya;y<yb;y++){
+  let fy=(y+.5)/S-.5;if(fy<0)fy=0;let y0=fy|0;if(y0>gh-1)y0=gh-1;const y1=y0<gh-1?y0+1:y0,wy=fy-y0;
+  for(let x=xa;x<xb;x++){
+   let fx=(x+.5)/S-.5;if(fx<0)fx=0;let x0=fx|0;if(x0>gw-1)x0=gw-1;const x1=x0<gw-1?x0+1:x0,wx=fx-x0;
+   const a=(y0*gw+x0)*2,b=(y0*gw+x1)*2,c=(y1*gw+x0)*2,e=(y1*gw+x1)*2;
+   if(uv[a]===-32768||uv[b]===-32768||uv[c]===-32768||uv[e]===-32768)continue;  // not tracked surface: leave the video
+   const u=((uv[a]*(1-wx)+uv[b]*wx)*(1-wy)+(uv[c]*(1-wx)+uv[e]*wx)*wy)/(tile?1:8);
+   const v=((uv[a+1]*(1-wx)+uv[b+1]*wx)*(1-wy)+(uv[c+1]*(1-wx)+uv[e+1]*wx)*wy)/(tile?1:8);
+   let tx,ty;
+   if(tile){tx=(u/256-Math.floor(u/256))*tw;ty=(v/256-Math.floor(v/256))*th}  // cylinder: coords in texture tiles
+   else{tx=((u-bx0)*sx)%tw;if(tx<0)tx+=tw;ty=((v-by0)*sy)%th;if(ty<0)ty+=th}
+   const k=((ty|0)*tw+(tx|0))*4,q=(y*W+x)*4;o[q]=d[k];o[q+1]=d[k+1];o[q+2]=d[k+2];o[q+3]=255;
+  }
+ }
+ lctx.putImageData(img,0,0);return true;
+}
+function render(){
+ const synced=$('synced').checked&&maskFrame&&state==='tracking';
+ if(video.readyState>=2)wrap(synced?maskFrame:video);
+ if(recorder&&recorder.state==='recording'){
+  recordingCtx.save();
+  if($('mirror').checked){recordingCtx.translate(W,0);recordingCtx.scale(-1,1)}
+  recordingCtx.drawImage(view,0,0,W,H);recordingCtx.restore();
+ }
+ requestAnimationFrame(render);
+}
+
+// ---------- streaming: one frame in flight at a time, so nothing queues
+function banner(t){$('banner').hidden=!t;$('banner').textContent=t||''}
+async function sendFrame(){
+ if(busy||!ws||ws.readyState!==1||video.readyState<2)return;
+ busy=true;
+ gctx.drawImage(video,0,0,W,H);
+ const snap=await createImageBitmap(grab);
+ const blob=await grab.convertToBlob({type:'image/jpeg',quality:.8});
+ if(pending){ws.send(JSON.stringify({type:'find',prompt:pending}));pending=null}
+ sent=performance.now();
+ ws._last=snap;
+ ws.send(await blob.arrayBuffer());
+}
+async function onReply(ev){
+ const r=JSON.parse(ev.data),now=performance.now(),snap=ws._last;
+ if(r.type==='loading'){banner('Loading models…');return}
+ if(r.type==='error'){banner('');$('err').hidden=false;$('err').textContent=r.message;return}
+ if(r.type==='hello'){det=r.detector;document.querySelectorAll('.det').forEach(e=>e.textContent=det);return}
+ busy=false;
+ $('rtt').textContent=Math.round(now-sent);
+ if(r.mask){const bytes=Uint8Array.from(atob(r.mask),c=>c.charCodeAt(0));const bmp=await createImageBitmap(new Blob([bytes],{type:'image/png'}));
+  if(mask)mask.close();mask=bmp;box=r.box;
+  if(r.layer){const lb=Uint8Array.from(atob(r.layer),c=>c.charCodeAt(0));const lbmp=await createImageBitmap(new Blob([lb],{type:'image/png'}));if(layer3d)layer3d.close();layer3d=lbmp}
+  else if(layer3d){layer3d.close();layer3d=null}
+  if(r.uv){const b=Uint8Array.from(atob(r.uv),c=>c.charCodeAt(0));uv=new Int16Array(b.buffer);uvShape=r.uv_shape;uvKind=r.uv_kind||'px';if(r.type==='found')box0=r.box;layerDirty=true}if(maskFrame&&maskFrame!==snap)maskFrame.close();maskFrame=snap}
+ else if(snap&&snap!==maskFrame)snap.close();
+ if(r.type==='found'||r.type==='notfound'){const tot=Math.round(now-findAt);console.log('find',r.prompt,'click->mask',tot,'ms,',det,r.sam3_ms,'tracker start',r.start_ms,'server',r.server_ms);$('found').dataset.t=` Click to mask ${tot} ms (${det} ${r.sam3_ms}, tracker start ${r.start_ms}, server ${r.server_ms}).`}
+ if(r.type==='found'){state='tracking';banner('');$('sms').textContent=r.sam3_ms;$('found').textContent=`Found "${r.prompt}" (score ${r.score}${r.count>1?`, best of ${r.count}`:''}).`+$('found').dataset.t;$('stop').disabled=false}
+ if(r.type==='notfound'){state='idle';banner('');mask=null;box=null;uv=null;$('sms').textContent=r.sam3_ms;$('found').textContent=`${det} found no "${r.prompt}". Try a shorter or different phrase.`}
+ if(r.type==='track'){for(const [id,on] of [['dms',!!r.depth_ms],['pose',r.pose_ms!==undefined],['w3d',!!r.w3d]])$(id).parentElement.hidden=!on;$('tms').textContent=r.track_ms;$('mms').textContent=r.mesh_ms??'–';$('dms').textContent=r.depth_ms||'–';if('shape' in r)$('depthLabel').hidden=r.shape!=='torso';$('pose').textContent=r.pose_ms===undefined?'–':(r.pose_ok?`turned ${r.turn_deg}° (${r.pose_ms} ms)`:`not found (${r.pose_ms} ms)`);$('shapeName').textContent={cylinder:'Cylinder',torso:'Torso',none:'Surface'}[r.shape]||'Shape';if(r.w3d){const w=r.w3d;$('w3d').textContent=w.status==='building'?`preparing… ${w.elapsed}s (hold still)`:w.status==='aligning'?'lining up (hold the object roughly where it was at Find)':w.status==='ready'?`${w.method||'on'}${w.depth?` with ${w.depth}`:''} (${w.ms} ms/frame, ready after ${w.ready_s}s${w.coverage!==undefined?`, covers ${Math.round(w.coverage*100)}%`:''}${w.extended?`, grown ${w.extended}×`:''}${w.lost_frames?`, ${w.lost_frames} lost frames, re-found ${w.refound||0}×`:''})`:w.status==='lost'?'lost the object, re-finding… (hold it like a moment ago)':w.status}$('mms').textContent=r.mesh_ms??'–';stamps.push(now);while(stamps.length&&stamps[0]<now-1000)stamps.shift();$('fps').textContent=stamps.length;if(!box)$('found').textContent='Lost it. Press Find again.'}
+ if(r.type==='idle'){$('fps').textContent='–'}
+ sendFrame();
+}
+function connect(){
+ ws=new WebSocket(`ws://${location.host}/ws`);
+ ws.onopen=()=>{$('err').hidden=true;busy=false;sendTexture();sendExtend();sendCurve();sendMethod();sendDepth();sendFrame()};
+ ws.onmessage=onReply;
+ ws.onclose=()=>{state='idle';mask=null;box=null;uv=null;$('err').hidden=false;$('err').textContent='Lost the connection to the server. Reconnecting…';setTimeout(connect,1500)};
+}
+$('cam').onclick=async()=>{
+ try{video.srcObject=await navigator.mediaDevices.getUserMedia({video:{width:W,height:H,facingMode:'user'},audio:false});await video.play()}
+ catch(e){$('err').hidden=false;$('err').textContent='Could not open the camera: '+e.message;return}
+ $('cam').disabled=true;$('prompt').disabled=$('find').disabled=$('rec').disabled=false;connect();render();
+};
+$('find').onclick=()=>{const p=$('prompt').value.trim();if(!p)return;findAt=performance.now();pending=p;state='finding';mask=null;box=null;uv=null;$('fps').textContent='–';banner(`Hold still: looking for "${p}"…`);if(!busy)sendFrame()};
+$('prompt').onkeydown=e=>{if(e.key==='Enter')$('find').click()};
+$('stop').onclick=()=>{ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'stop'}));state='idle';mask=null;box=null;uv=null;$('found').textContent='';$('stop').disabled=true};
+let recorder=null,recordingStream=null,recordedChunks=[];
+$('rec').onclick=()=>{
+ if(recorder&&recorder.state==='recording'){recorder.stop();$('rec').disabled=true;$('rec').textContent='Saving…';return}
+ try{
+  if(!recordingCanvas.captureStream||!window.MediaRecorder)throw Error('This browser does not support video recording.');
+  const format=['video/mp4','video/webm;codecs=vp9','video/webm;codecs=vp8','video/webm'].find(t=>MediaRecorder.isTypeSupported(t));
+  if(!format)throw Error('No supported video format in this browser.');
+  recordingStream=recordingCanvas.captureStream(30);recordedChunks=[];
+  recorder=new MediaRecorder(recordingStream,{mimeType:format});
+  recorder.ondataavailable=e=>{if(e.data.size)recordedChunks.push(e.data)};
+  recorder.onerror=e=>{$('err').hidden=false;$('err').textContent='Recording error: '+(e.error?.message||'unknown error')};
+  recorder.onstop=async()=>{
+   const mime=recorder.mimeType.startsWith('video/mp4')?'video/mp4':'video/webm';
+   const blob=new Blob(recordedChunks,{type:mime});recordingStream.getTracks().forEach(t=>t.stop());
+   try{const response=await fetch('/recording',{method:'POST',headers:{'Content-Type':mime},body:blob});
+    if(!response.ok)throw Error(await response.text());const result=await response.json();
+    $('found').textContent='Saved to Desktop: '+result.filename;
+   }catch(e){$('err').hidden=false;$('err').textContent='Could not save recording: '+e.message}
+   recorder=null;recordedChunks=[];$('rec').disabled=false;$('rec').textContent='Record';$('rec').setAttribute('aria-pressed','false');
+  };
+  recorder.start(1000);$('rec').textContent='Stop recording';$('rec').setAttribute('aria-pressed','true');$('found').textContent='Recording…';
+ }catch(e){if(recordingStream)recordingStream.getTracks().forEach(t=>t.stop());recorder=null;$('err').hidden=false;$('err').textContent=e.message}
+};
+const sendExtend=()=>ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'extend',on:$('extendOn').checked}));
+$('extendOn').onchange=sendExtend;
+const sendMethod=()=>{ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'method',value:'exp12'}));$('modeNote').hidden=true};
+$('mode').onchange=sendMethod;
+const sendDepth=()=>ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'depthmodel',value:$('depthModel').value}));
+$('depthModel').onchange=()=>{sendDepth();$('found').textContent='Depth setting applies on the next Find.'};
+const sendCurve=()=>ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'curve',on:$('curveOn').checked}));
+$('curveOn').onchange=sendCurve;
+$('depthOn').onchange=e=>ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'depth',on:e.target.checked}));
+$('mirror').onchange=e=>$('stage').classList.toggle('mirror',e.target.checked);
+</script>
+</body>
+</html>

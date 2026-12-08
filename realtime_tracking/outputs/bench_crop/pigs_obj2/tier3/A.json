@@ -1,0 +1,45 @@
+{
+ "found": true,
+ "J&F": 0.6566043796302303,
+ "J": 0.6499499733179687,
+ "F": 0.663258785942492,
+ "fps": 0.3944807864174228,
+ "latency_p50_ms": 2541.863208334447,
+ "latency_p95_ms": 2546.5802205341547,
+ "startup_ms": 2250.256041999819,
+ "first_frame": 0,
+ "frames_shown": 3,
+ "frames_total": 79,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.04589296132326126,
+ "tex_jitter_gt": 0.1334690824151039,
+ "tex_jitter_excess": -0.08757612109184265,
+ "detector_calls": 3,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 0,
+   "J": 0.9726894970626164,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 1,
+   "J": 0.9771604228912893,
+   "finish_ms": 2547.1043330007888
+  },
+  {
+   "frame": 77,
+   "J": 0.0,
+   "finish_ms": 5069.955417001438
+  }
+ ],
+ "events": [],
+ "video": "pigs",
+ "object": 2,
+ "tier": 3,
+ "prompt": "a fully brown pig in the centre",
+ "method": "A",
+ "device": "mps",
+ "fps_clock": 30.0
+}

@@ -1,0 +1,65 @@
+{
+ "found": true,
+ "J&F": 0.9682238854890621,
+ "J": 0.9476187446872129,
+ "F": 0.9888290262909114,
+ "fps": 2.424003694646054,
+ "latency_p50_ms": 442.2802728344626,
+ "latency_p95_ms": 609.74309508368,
+ "startup_ms": 2709.853125000336,
+ "first_frame": 0,
+ "frames_shown": 7,
+ "frames_total": 66,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.29206767429908115,
+ "tex_jitter_gt": 0.29214927926659584,
+ "tex_jitter_excess": -8.160496751469237e-05,
+ "detector_calls": 2,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 0,
+   "J": 0.9587504522976722,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 1,
+   "J": 0.9625566420224183,
+   "finish_ms": 189.77716700010205
+  },
+  {
+   "frame": 6,
+   "J": 0.9382197323373794,
+   "finish_ms": 475.66787599953386
+  },
+  {
+   "frame": 15,
+   "J": 0.9667437156891072,
+   "finish_ms": 1094.417168000291
+  },
+  {
+   "frame": 33,
+   "J": 0.9428416877028489,
+   "finish_ms": 1622.3875430005137
+  },
+  {
+   "frame": 49,
+   "J": 0.9420499237498997,
+   "finish_ms": 2042.6501270012523
+  },
+  {
+   "frame": 62,
+   "J": 0.9221690590111643,
+   "finish_ms": 2475.243752001006
+  }
+ ],
+ "events": [],
+ "video": "dogs-jump",
+ "object": 2,
+ "tier": 2,
+ "prompt": "the dog on the right",
+ "method": "C",
+ "device": "mps",
+ "fps_clock": 30.0
+}

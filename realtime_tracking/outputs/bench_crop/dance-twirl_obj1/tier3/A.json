@@ -1,0 +1,42 @@
+{
+ "found": true,
+ "J&F": 0.46660686326728185,
+ "J": 0.4487526861627581,
+ "F": 0.4844610403718056,
+ "fps": 0.3916050770630037,
+ "latency_p50_ms": 2553.5930420001023,
+ "latency_p95_ms": 2553.5930420001023,
+ "startup_ms": 56587.3937510014,
+ "first_frame": 24,
+ "frames_shown": 2,
+ "frames_total": 90,
+ "wrong_instance": 0.0,
+ "tex_jitter": NaN,
+ "tex_jitter_gt": 0.1451660692691803,
+ "tex_jitter_excess": NaN,
+ "detector_calls": 26,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 24,
+   "J": 0.8975053723255162,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 25,
+   "J": 0.0,
+   "finish_ms": 2553.5930420001023
+  }
+ ],
+ "events": [
+  "object first found on frame 24"
+ ],
+ "video": "dance-twirl",
+ "object": 1,
+ "tier": 3,
+ "prompt": "a girl in a blue dress twirling",
+ "method": "A",
+ "device": "mps",
+ "fps_clock": 30.0
+}

@@ -1,0 +1,42 @@
+{
+ "found": true,
+ "J&F": 0.9545652725807698,
+ "J": 0.9091305451615396,
+ "F": 1.0,
+ "fps": 0.3919891399690557,
+ "latency_p50_ms": 2551.0910840002907,
+ "latency_p95_ms": 2551.0910840002907,
+ "startup_ms": 4500.863833000039,
+ "first_frame": 1,
+ "frames_shown": 2,
+ "frames_total": 52,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.18186555802822113,
+ "tex_jitter_gt": 0.19374583661556244,
+ "tex_jitter_excess": -0.011880278587341309,
+ "detector_calls": 3,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 1,
+   "J": 0.907447266465777,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 2,
+   "J": 0.9108138238573021,
+   "finish_ms": 2551.0910840002907
+  }
+ ],
+ "events": [
+  "object first found on frame 1"
+ ],
+ "video": "drift-chicane",
+ "object": 1,
+ "tier": 1,
+ "prompt": "the white sports car",
+ "method": "A",
+ "device": "mps",
+ "fps_clock": 30.0
+}

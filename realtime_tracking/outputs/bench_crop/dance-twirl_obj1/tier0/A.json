@@ -1,0 +1,45 @@
+{
+ "found": true,
+ "J&F": 0.8896651358786556,
+ "J": 0.9060904465070347,
+ "F": 0.8732398252502764,
+ "fps": 0.3923174886021893,
+ "latency_p50_ms": 2553.9266453326795,
+ "latency_p95_ms": 2563.513388932591,
+ "startup_ms": 2269.6812499999623,
+ "first_frame": 0,
+ "frames_shown": 3,
+ "frames_total": 90,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.17116453498601913,
+ "tex_jitter_gt": 0.17339392378926277,
+ "tex_jitter_excess": -0.002229388803243637,
+ "detector_calls": 3,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 0,
+   "J": 0.9034441398217957,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 1,
+   "J": 0.9244313395113732,
+   "finish_ms": 2543.274707999444
+  },
+  {
+   "frame": 77,
+   "J": 0.8903958601879355,
+   "finish_ms": 5097.911915999248
+  }
+ ],
+ "events": [],
+ "video": "dance-twirl",
+ "object": 1,
+ "tier": 0,
+ "prompt": "person",
+ "method": "A",
+ "device": "mps",
+ "fps_clock": 30.0
+}
