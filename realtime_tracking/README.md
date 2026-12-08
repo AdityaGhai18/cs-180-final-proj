@@ -86,6 +86,68 @@ Mean J&F over the 21 pairs where SAM 3 started on the right object, and median f
 - Per-run JSON (per-frame J, timings, events) is in `outputs/bench_crop/`; mask `.npz` files are not
   committed.
 
+## Live camera demo
+
+```bash
+python realtime_tracking/live/server.py      # loads SAM 3 + EdgeTAM crop@512 (~30 s), then open http://localhost:8765
+```
+
+Type a short phrase ("shirt"), press Find and hold still for ~3 s while SAM 3 looks; EdgeTAM then
+tracks it and the browser draws the chosen texture on the mask (texture swaps are instant, or upload
+your own image). The browser sends one frame at a time and waits for the mask, so the shown rate is
+the real tracking rate (~12-16 fps on the M-series Mac). "Show the tracked frame" displays the frame
+each mask was computed on (no misalignment); unticked, the mask is drawn on the live video and lags
+by one round trip. Server listens on localhost only. Flags: `--size 768`, `--no-crop`.
+
+**Faster find with EfficientSAM3** (distilled SAM 3; ~1 s per Find instead of ~2.5-5 s, smaller memory
+footprint). It needs Python 3.12, so it gets its own environment under `data/` (gitignored):
+
+```bash
+cd realtime_tracking/data
+git clone --depth 1 https://github.com/SimonZeng7108/efficientsam3.git efficientsam3_repo
+uv venv --python 3.12 es3_venv
+uv pip install --python es3_venv/bin/python torch==2.9.1 torchvision==0.24.1 timm==1.0.20 "numpy<2.3" \
+    ftfy==6.1.1 regex iopath huggingface_hub pillow opencv-python-headless einops psutil pycocotools \
+    scipy hydra-core omegaconf transformers==5.23.0 aiohttp==3.12.15
+mkdir es3_weights && curl -L -o es3_weights/efficientsam3_tinyvit.pt \
+    https://huggingface.co/Simon7108528/EfficientSAM3/resolve/main/efficientsam3_ft/efficientsam3_tinyvit.pt
+cd ../.. && realtime_tracking/data/es3_venv/bin/python realtime_tracking/live/server.py   # picks EfficientSAM3
+```
+
+On the first frames of our 24 benchmark prompts, EfficientSAM3-TinyViT found the right object 20/24
+times (SAM 3: 17/24) with slightly coarser masks; on 24 clothing tests it found 23/24 at score 0.3.
+`--detector sam3` forces SAM 3.
+
+### Texture wrapping (Wrap menu)
+
+| Option | What keeps the texture attached | Speed (M3 Pro) |
+|---|---|---|
+| **Hybrid** (default) | 2D only (`live/mesh_wrap.py`, `HybridWarp`): ~300 Shi-Tomasi points tracked with LK give one RANSAC homography for the overall motion; a 12 px mesh then corrects local bending (≤6 px/frame, smoothed). "Extend to new surface" gives newly visible areas coordinates continued from their neighbours; "Curve with depth" lays the texture out by surface length from one Depth Anything V2 Small pass at Find (tracking never uses depth). | ~8-17 ms/frame, ~15 fps overall |
+| Box | Texture stretched over the mask's box | free |
+| Exp 3 / 5 / 12 | Teammates' 3D shell (`live/exp5_live.py`, their code unmodified): depth at Find → shell → PnP; Exp 5 grows it with new depth (surface memory), Exp 12 (Aadi) fits each new depth frame's scale to the shell and fixes the edge seam. "Depth at Find": Depth Anything V2 Small (~20 ms) or Depth Pro (~13 s, hold still). Rigid objects only. | ~30-90 ms/frame, ~8 fps |
+
+Scored with the geometry branch's harness on DAVIS with TAP-Vid points (slip = texture drift in tiles,
+lower is better; coverage = share of the object textured): on front-facing people (lab-coat) the
+hybrid slips 0.032 with 100% coverage (homography alone 0.031 / 99%, the 2D mesh alone 0.047 / 100%,
+depth shell + PnP 0.032 / 85%). On the turning car (car-roundabout), coverage at the last frame:
+Exp 5 37%, Exp 12 99% (both with Depth Pro); with Depth Anything at Find, Exp 12 drops to 49%.
+New surface (an object turning away) is the open problem: every method either leaves it bare or
+invents coordinates.
+
+The 3D options need the geometry code and extra packages in the EfficientSAM3 environment:
+
+```bash
+cd realtime_tracking/data && mkdir geometry_ref && \
+    git -C ../.. archive origin/aadi/exp12-pnp-depthfit geometry/wrap3d | tar -x -C geometry_ref
+brew install libusb   # Open3D needs it on macOS
+uv pip install --python es3_venv/bin/python open3d==0.20.0 matplotlib
+```
+
+Experimental flags (off by default): `--shapes` (cylinder for bottles, turning torso template with
+MediaPipe Pose + per-frame depth for shirts; needs `mediapipe` and `data/models/pose_landmarker_full.task`),
+`--sf3d` (full mesh from Stable Fast 3D after Find, ~60 s; needs `data/sf3d_repo` and `data/sf3d_venv`).
+The page's Record button saves frames, masks and readings to `data/live_rec/` for offline replay.
+
 ## Notes
 
 - **Use short noun phrases.** SAM 3 found nothing for the dataset sentence "a white car crossing a

@@ -5,3 +5,4 @@ timm==1.0.31
 # Benchmark v2 detectors (YOLOE). ultralytics also auto-installs its CLIP fork on first use.
 ultralytics==8.4.222
 lap==0.5.14
+aiohttp==3.12.15  # live/server.py (camera demo)
