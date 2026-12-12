@@ -78,14 +78,40 @@ Limits: rigid objects only (a twirling dancer or a bike rider loses PnP with eit
 distance along the view ray is weakly constrained for far, flat-on objects (the car at ~13 m), so the
 stitch residual grows there; a re-anchor restarts the texture placement.
 
+## Clean texture at the edges (`live_texture.py`)
+
+The texture used to break into shards and streaks along the outline and on steep parts. Three causes,
+all fixed at draw time (geometry and tracking are unchanged):
+
+- **Flat per-triangle normals.** Triplanar picks its projection from the normal; on a mesh from noisy
+  depth, neighbouring triangles picked different projections (a mosaic of shards). The normals are now
+  averaged over ~5 px, and the blend is sharper (|n|^12), so each area shows one projection with a thin
+  seam instead of a grey mix of two.
+- **One texel per pixel.** Where the surface turns away, a pixel spans many texture cells and point
+  sampling aliased into noise. The texture is now mipmapped (trilinear + anisotropic on the GPU), from a
+  per-pixel footprint that ignores seams between merged pieces.
+- **The depth skirt.** Monocular depth blurs across the outline, so the mesh rim slopes back and is seen
+  nearly edge-on (streaks). Rim pixels within 8 px of the outline that are seen more than ~70 degrees off
+  face-on are dropped and the gap fill continues the surface from the interior. The outline gets a
+  1 px soft alpha edge.
+
+With the GL renderer this runs as one fragment shader (~3 ms on a large object) and the texture step is
+slightly faster than before (car-roundabout 13.8 vs 15.5 ms median; mug through the server 3.8 vs 4.3 ms);
+without GL a NumPy version is used (~10 ms on a large object). `bench_grow.py --legacy-texture` draws the
+old way for comparison.
+
 ## Tools
 
 ```bash
 .venv/bin/python realtime_tracking/live/bench_grow.py --method fastgrow --clip car-roundabout --texture numbers --save out/
 .venv/bin/python realtime_tracking/live/bench_grow.py --method exp12 --clip synthetic/asymmetric_turntable_seed0
 .venv/bin/python realtime_tracking/live/replay_client.py --clip tmt/dl_mugIII_s1 --prompt "a mug" --step 2 --idle 3
-.venv/bin/python -m pytest realtime_tracking/live/test_fast_grow.py
+.venv/bin/python -m pytest realtime_tracking/live/test_fast_grow.py realtime_tracking/live/test_live_texture.py
 ```
+
+To replay a clip without ground-truth masks offline, record the server's masks once
+(`replay_client.py ... --save-masks masks/`) and pass them to `bench_grow.py --masks masks/` (same
+`--step`). `--texture checker` matches the page's checker.
 
 `bench_grow.py` runs only the 3D part on a clip (DAVIS, `synthetic/<clip>` or `tmt/<clip>` under
 `geometry/data`); `replay_client.py` drives a running server over its WebSocket like the page does.

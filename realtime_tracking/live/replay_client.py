@@ -40,16 +40,23 @@ async def main():
     p.add_argument("--idle", type=float, default=0.0,
                    help="seconds of camera frames (the first frame, at ~15 fps) before Find, as a person would")
     p.add_argument("--save", default=None, help="folder for the composited frames (JPEG)")
+    p.add_argument("--save-masks", default=None,
+                   help="folder for the server's masks (PNG per frame), for bench_grow.py --masks")
+    p.add_argument("--texture", default="orange", choices=["orange", "checker"])
     args = p.parse_args()
     frames, _ = load_clip(args.clip, 1, args.width, args.step, args.limit)
     seq = []
     for k in range(args.loops):
         seq += frames if k % 2 == 0 else frames[::-1]
     tex = cv2.imread(str(ROOT / "data" / "textures" / "procedural_orange_peel.png"))
+    if args.texture == "checker":  # the page's checker: 8x8 squares of 32 px
+        yy, xx = np.mgrid[:256, :256] // 32
+        tex = np.where(((xx + yy) % 2 == 1)[..., None], 17, 245).astype(np.uint8).repeat(3, 2)
     ok, png = cv2.imencode(".png", tex)
     rows = []
-    if args.save:
-        Path(args.save).mkdir(parents=True, exist_ok=True)
+    for d in (args.save, args.save_masks):
+        if d:
+            Path(d).mkdir(parents=True, exist_ok=True)
     async with aiohttp.ClientSession() as s:
         t_conn = time.perf_counter()
         async with s.ws_connect(f"http://localhost:{args.port}/ws", max_msg_size=64 * 1024 * 1024) as ws:
@@ -85,6 +92,9 @@ async def main():
                 if r["type"] in ("found", "notfound"):
                     row.update(sam3_ms=r.get("sam3_ms"), score=r.get("score"))
                 rows.append(row)
+                if args.save_masks and "mask" in r:
+                    m = cv2.imdecode(np.frombuffer(base64.b64decode(r["mask"]), np.uint8), cv2.IMREAD_UNCHANGED)[..., 3]
+                    cv2.imwrite(f"{args.save_masks}/{i:05d}.png", m)
                 if args.save:
                     out = cv2.cvtColor(f, cv2.COLOR_RGB2BGR)
                     if "layer" in r:

@@ -26,6 +26,8 @@ What this does instead (``FastGrowMethod``), every frame after PnP:
 4. **Fill the thin gaps for display.** Pixels within ``FILL_PX`` of the model (the outline
    ring, and the new region in the ~0.1-0.2 s before its mesh lands) get object
    coordinates extrapolated to first order from the nearest model pixel.
+5. **Draw the texture cleanly** (``live_texture``): smoothed normals, mipmaps, and the
+   edge-on rim of the depth skirt redrawn by the gap fill; on the GPU with the GL renderer.
 
 With the GPU renderer (``wrap3d.gl.GLRenderer``) a merge is one buffer upload; with
 Open3D the ray-casting scene is rebuilt (tens of ms per merge at 100k+ faces).
@@ -47,6 +49,8 @@ from wrap3d.methods.base import InitData, WrapOutput
 from wrap3d.methods.memory import MemoryMethod, _keyframe_from_render
 from wrap3d.methods.pnp import PnPMethod, build_fixed_surface
 from wrap3d.texture import Placement, triplanar
+
+from live_texture import GLTriplanar, MipTexture, edge_on_outline, smooth_normals, triplanar_layer
 
 GROW_MIN_FRAC = 0.02        # launch a depth request when this share of the mask is uncovered
 GROW_MIN_PX = 150           # ... and at least this many pixels
@@ -419,9 +423,12 @@ class LiveFastGrow:
 
     variant = "fastgrow"
 
-    def __init__(self, depth, fill: bool = True):
+    def __init__(self, depth, fill: bool = True, clean_texture: bool = True):
         self.depth = depth
         self.fill = fill
+        self.clean_texture = clean_texture  # live_texture: smooth normals, mipmaps, no edge-on rim
+        self._mip, self._mip_src = None, None
+        self._gl_tex = None  # GLTriplanar once the GL renderer is up; False: NumPy layer
         self.lock = threading.Lock()
         self.renderer = None  # made on the first step, on the thread that steps (GL contexts are per thread)
         self.reset()
@@ -514,14 +521,48 @@ class LiveFastGrow:
         n_mask = max(int(mask.sum()), 1)
         self.timings["model_coverage"] = round(float((v & mask).sum()) / n_mask, 3)
         obj, nrm = out.obj_xyz, out.normals_obj
-        if self.fill:
-            obj, nrm = obj.copy(), nrm.copy()
-            v = v | fill_gaps(obj, nrm, v, mask, self.method.size)
-        self.timings["coverage"] = round(float((v & mask).sum()) / n_mask, 3)
-        layer = _triplanar_layer(texture, obj, nrm, v, out.tile_origin, out.tile_world)
+        if not self.clean_texture:
+            if self.fill:
+                obj, nrm = obj.copy(), nrm.copy()
+                v = v | fill_gaps(obj, nrm, v, mask, self.method.size)
+            self.timings["coverage"] = round(float((v & mask).sum()) / n_mask, 3)
+            layer = _triplanar_layer(texture, obj, nrm, v, out.tile_origin, out.tile_world)
+        else:
+            nrm = smooth_normals(nrm, v)
+            obj = obj.copy()
+            rim = edge_on_outline(nrm, v, mask, out.pose, self.method._K)
+            if rim.any():  # the depth skirt: continue the surface from the interior instead
+                v = v & ~rim
+                obj[rim] = np.nan
+                nrm[rim] = np.nan
+            if self.fill:
+                v = v | fill_gaps(obj, nrm, v, mask, self.method.size)
+            self.timings["coverage"] = round(float((v & mask).sum()) / n_mask, 3)
+            self.timings["rim_px"] = int(rim.sum())
+            layer = self._layer(texture, obj, nrm, v, out.tile_origin, out.tile_world, mask)
         self.timings.update(update_ms=round((t1 - t0) * 1e3, 1),
                             layer_ms=round((time.perf_counter() - t1) * 1e3, 1))
         return layer
+
+    def _layer(self, texture, obj, nrm, valid, origin, tile, mask) -> np.ndarray:
+        """The texture layer on the GPU when the renderer is the GL one (same thread and
+        context), else in NumPy."""
+        if self._gl_tex is None:
+            self._gl_tex = False
+            if type(self.renderer).__name__ == "GLRenderer":
+                try:
+                    self._gl_tex = GLTriplanar()
+                except Exception as e:  # noqa: BLE001 - fall back to the NumPy layer
+                    print(f"GPU texture layer unavailable ({type(e).__name__}: {e})", flush=True)
+        self.timings["texture_on"] = "GPU" if self._gl_tex else "CPU"
+        if self._gl_tex:
+            return self._gl_tex.layer(texture, obj, nrm, valid, origin, tile, mask)
+        return triplanar_layer(self._mip_for(texture), obj, nrm, valid, origin, tile, mask)
+
+    def _mip_for(self, texture: np.ndarray) -> MipTexture:
+        if self._mip is None or self._mip_src is not texture:  # the page sent a new texture
+            self._mip, self._mip_src = MipTexture(texture), texture
+        return self._mip
 
     def close(self):
         self.reset()

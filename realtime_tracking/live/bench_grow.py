@@ -97,21 +97,37 @@ def main():
     p.add_argument("--width", type=int, default=None, help="resize frames to this width")
     p.add_argument("--depth", default="depthpro2_s", help="fastgrow depth model")
     p.add_argument("--frames", type=int, default=0)
-    p.add_argument("--texture", default="orange", choices=["orange", "numbers"])
+    p.add_argument("--step", type=int, default=1, help="use every n-th frame of the clip")
+    p.add_argument("--masks", default=None,
+                   help="folder of mask PNGs per used frame (replay_client.py --save-masks), e.g. for tmt clips")
+    p.add_argument("--texture", default="orange", choices=["orange", "numbers", "checker"])
     p.add_argument("--save", default=None, help="folder for textured frames (PNG)")
     p.add_argument("--out", default=None)
+    p.add_argument("--legacy-texture", action="store_true",
+                   help="fastgrow: the old point-sampled triplanar with flat normals (for comparison)")
     args = p.parse_args()
 
-    frames, masks = load_clip(args.clip, args.obj, args.width)
+    frames, masks = load_clip(args.clip, args.obj, args.width, args.step)
+    if args.masks:  # masks recorded from the server (frame i of this run = mask i)
+        got = [cv2.imread(f"{args.masks}/{i:05d}.png", cv2.IMREAD_GRAYSCALE) for i in range(len(frames))]
+        n = next((i for i, m in enumerate(got) if m is None), len(got))
+        frames, masks = frames[:n], [m > 127 for m in got[:n]]
+        first = next(i for i, m in enumerate(masks) if m.sum() >= 400)
+        frames, masks = frames[first:], masks[first:]
     if args.frames:
         frames, masks = frames[:args.frames], masks[:args.frames]
     if args.texture == "numbers":
         from wrap3d.texture import numbered_grid
         tex = numbered_grid()
+    elif args.texture == "checker":  # the page's checker: 8x8 squares of 32 px
+        yy, xx = np.mgrid[:256, :256] // 32
+        tex = np.where(((xx + yy) % 2 == 1)[..., None], 17, 245).astype(np.uint8).repeat(3, 2)
     else:
         tex = cv2.cvtColor(cv2.imread(str(ROOT / "data" / "textures" / "procedural_orange_peel.png")),
                            cv2.COLOR_BGR2RGB)
     w = make_wrapper(args.method, args.depth)
+    if args.legacy_texture:
+        w.clean_texture = False
     if args.save:
         Path(args.save).mkdir(parents=True, exist_ok=True)
 
