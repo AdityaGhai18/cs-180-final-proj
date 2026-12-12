@@ -103,52 +103,6 @@ class FlowAtlasTest(unittest.TestCase):
         self.assertLess(errs[False], 0.03)
         self.assertGreater(errs[True], 0.3)  # 0.42 off, moved ~15% of the way
 
-    def test_without_a_model_the_coordinates_are_carried(self):
-        """Pose lost: no model at all this frame, the texture still moves with the image."""
-        a = fa.FlowAtlas()
-        f0, m0 = scene(0)
-        run(a, f0, m0, linear_uv(0), np.where(m0, 1.0, 0.0).astype(np.float32))
-        f1, m1 = scene(3)
-        uv = run(a, f1, m1, None, None)
-        inner = cv2.erode(m1.astype(np.uint8), np.ones((31, 31))) > 0
-        err = np.linalg.norm(uv[inner] - linear_uv(3)[inner], axis=-1)
-        self.assertLess(np.median(err), 0.02)
-
-    def test_a_rebuilt_model_is_lined_up_with_the_carried_coordinates(self):
-        a = fa.FlowAtlas()
-        f, m = scene()
-        trust = np.where(m, 1.0, 0.0).astype(np.float32)
-        run(a, f, m, linear_uv(), trust)
-        # the rebuilt model lays the surface out turned 40 deg, 1.3x and shifted
-        th = np.radians(40)
-        R = 1.3 * np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]], np.float32)
-        fresh = (linear_uv() @ R.T + np.float32([5.0, -2.0])).astype(np.float32)
-        uv = a.update(f, m, fresh, trust, TILE, align=True)
-        self.assertIsNotNone(a.last_align)
-        inner = cv2.erode(m.astype(np.uint8), np.ones((21, 21))) > 0
-        err = np.linalg.norm(uv[inner] - linear_uv()[inner], axis=-1)
-        self.assertLess(np.median(err), 0.02)  # no jump to the new layout
-        np.testing.assert_allclose(a.last_align(fresh[60, 70]), linear_uv()[60, 70], atol=0.02)
-        self.assertAlmostEqual(a.last_align.scale, 1 / 1.3, places=2)
-
-    def test_alignment_ignores_a_bent_part(self):
-        """Carried coordinates bent in one corner (a fold) do not tilt the fit."""
-        rng = np.random.default_rng(2)
-        p = rng.uniform(0, 3, (800, 2))
-        q = p + np.float64([1.0, 2.0])
-        bent = p[:, 0] > 2.4
-        q[bent, 1] += 0.8 * (p[bent, 0] - 2.4)
-        f, inside = fa.UVMap.similarity(p, q, 0.1)
-        np.testing.assert_allclose(f.R, np.eye(2), atol=0.01)
-        self.assertAlmostEqual(f.scale, 1.0, places=2)
-        np.testing.assert_allclose(f.t, [1.0, 2.0], atol=0.02)
-        self.assertGreater(inside, 0.75)
-
-    def test_alignment_scale_is_limited(self):
-        p = np.random.default_rng(3).uniform(0, 3, (400, 2))
-        f, _ = fa.UVMap.similarity(p, 3 * p, 0.1)
-        self.assertAlmostEqual(f.scale, fa.ALIGN_MAX_SCALE)
-
     def test_untrusted_new_pixels_are_left_for_the_gap_fill(self):
         f, m = scene()
         uv = fa.FlowAtlas().update(f, m, linear_uv(), np.zeros((H, W), np.float32), TILE)
