@@ -119,9 +119,10 @@ const TEX={
  // every cell unique (number, column colour, row shade), wrapped once around the object, so
  // you can see exactly which part of the surface is where as it turns
  numbers:(()=>{const c=document.createElement('canvas');c.width=c.height=512;const g=c.getContext('2d');
-  for(let y=0;y<8;y++)for(let x=0;x<8;x++){g.fillStyle=`hsl(${x*45},70%,${32+y*6}%)`;g.fillRect(x*64,y*64,64,64);
-   g.fillStyle='#fff';g.font='bold 30px system-ui,sans-serif';g.textAlign='center';g.textBaseline='middle';g.fillText(String(y*8+x+1),x*64+32,y*64+33)}
-  g.strokeStyle='rgba(0,0,0,.6)';g.lineWidth=2;for(let i=0;i<=8;i++){g.beginPath();g.moveTo(i*64,0);g.lineTo(i*64,512);g.moveTo(0,i*64);g.lineTo(512,i*64);g.stroke()}
+  // 4x4 big cells (was 8x8): like the other patterns, fine detail flickers and shows every wrapping error
+  for(let y=0;y<4;y++)for(let x=0;x<4;x++){g.fillStyle=`hsl(${x*90},70%,${32+y*12}%)`;g.fillRect(x*128,y*128,128,128);
+   g.fillStyle='#fff';g.font='bold 64px system-ui,sans-serif';g.textAlign='center';g.textBaseline='middle';g.fillText(String(y*4+x+1),x*128+64,y*128+68)}
+  g.strokeStyle='rgba(0,0,0,.6)';g.lineWidth=4;for(let i=0;i<=4;i++){g.beginPath();g.moveTo(i*128,0);g.lineTo(i*128,512);g.moveTo(0,i*128);g.lineTo(512,i*128);g.stroke()}
   return c})(),
 };
 function texPixels(c){const s=Math.min(1,512/Math.max(c.width,c.height)),w=Math.max(1,Math.round(c.width*s)),h=Math.max(1,Math.round(c.height*s));const o=new OffscreenCanvas(w,h).getContext('2d');o.drawImage(c,0,0,w,h);return{w,h,d:o.getImageData(0,0,w,h).data}}

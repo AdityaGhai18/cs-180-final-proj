@@ -101,7 +101,7 @@ outline; the triplanar seams are gone. Cost: ~3-5 ms a frame for the per-pixel l
 (mug through the server: 12 vs 11 ms for the 3D step, 11.6 vs 11.9 fps). `bench_grow.py --mapping
 triplanar` draws the old mapping for comparison.
 
-**Pattern size.** The built-in patterns are big and simple (stripes 8 bands, checker 4x4 per tile), and
+**Pattern size.** The built-in patterns are big and simple (stripes 8 bands, checker 4x4 per tile, numbered grid 4x4 cells wrapped once), and
 the 3D texture repeats 3 times across the object instead of 4: about 2.7x bigger than before. Fine
 detail flickered and made every small wrapping error stand out.
 
