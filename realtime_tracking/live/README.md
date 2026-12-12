@@ -101,6 +101,19 @@ outline; the triplanar seams are gone. Cost: ~3-5 ms a frame for the per-pixel l
 (mug through the server: 12 vs 11 ms for the 3D step, 11.6 vs 11.9 fps). `bench_grow.py --mapping
 triplanar` draws the old mapping for comparison.
 
+**Pattern size.** The built-in patterns are big and simple (stripes 8 bands, checker 4x4 per tile), and
+the 3D texture repeats 3 times across the object instead of 4: about 2.7x bigger than before. Fine
+detail flickered and made every small wrapping error stand out.
+
+**Known limit: a patchwork band after a long turn.** Turning an object far past its first view can leave
+a band of overlapping, mismatched strips. The cause is tracking, not the texture: when the depth model
+gets an object's shape too flat (the synthetic turntable is placed at ~2.7 m instead of 0.6 m but keeps
+its front-to-back relief, so it is ~4x too flat), turning it barely changes its outline, and the tracker
+measures only ~40% of the real turn (25 vs 60 degrees by the end). Each grown piece is then attached at
+the wrong angle and they cross. Coordinates by 3D direction around the object's centre, rebuilding
+surface from better views, and carving surface that disagrees with fresh depth were all tried; none
+helps while the geometry itself is misplaced.
+
 ## Clean texture at the edges (`live_texture.py`)
 
 The texture used to break into shards and streaks along the outline and on steep parts. Three causes,

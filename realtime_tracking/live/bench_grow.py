@@ -121,8 +121,8 @@ def main():
     if args.texture == "numbers":
         from wrap3d.texture import numbered_grid
         tex = numbered_grid()
-    elif args.texture == "checker":  # the page's checker: 8x8 squares of 32 px
-        yy, xx = np.mgrid[:256, :256] // 32
+    elif args.texture == "checker":  # the page's checker: 4x4 squares of 64 px
+        yy, xx = np.mgrid[:256, :256] // 64
         tex = np.where(((xx + yy) % 2 == 1)[..., None], 17, 245).astype(np.uint8).repeat(3, 2)
     else:
         tex = cv2.cvtColor(cv2.imread(str(ROOT / "data" / "textures" / "procedural_orange_peel.png")),

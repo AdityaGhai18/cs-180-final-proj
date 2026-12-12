@@ -87,7 +87,7 @@ REANCHOR_MIN_PX = 400
 SMOOTH_SIGMA_PX = 2.0       # depth smoothing inside the mask before meshing (per-pixel depth
                             # noise becomes face-normal noise, which streaks the triplanar blend)
 PIECE_SEAM_FRAC = 0.05      # a grown piece's seam mismatch fades out over this x model size
-TILE_REPEATS = 4            # texture tiles across the object's robust size
+TILE_REPEATS = 3            # texture tiles across the object's robust size (fewer = bigger pattern)
 
 
 def fit_affine(src: np.ndarray, dst: np.ndarray, iters: int = 4, trim: float = 0.8,

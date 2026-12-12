@@ -49,8 +49,8 @@ async def main():
     for k in range(args.loops):
         seq += frames if k % 2 == 0 else frames[::-1]
     tex = cv2.imread(str(ROOT / "data" / "textures" / "procedural_orange_peel.png"))
-    if args.texture == "checker":  # the page's checker: 8x8 squares of 32 px
-        yy, xx = np.mgrid[:256, :256] // 32
+    if args.texture == "checker":  # the page's checker: 4x4 squares of 64 px
+        yy, xx = np.mgrid[:256, :256] // 64
         tex = np.where(((xx + yy) % 2 == 1)[..., None], 17, 245).astype(np.uint8).repeat(3, 2)
     ok, png = cv2.imencode(".png", tex)
     rows = []
