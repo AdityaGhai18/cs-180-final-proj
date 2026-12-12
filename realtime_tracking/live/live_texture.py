@@ -152,12 +152,13 @@ def _pow(x: np.ndarray, k: int) -> np.ndarray:
     return out
 
 
-def triplanar_layer(mip: MipTexture, obj: np.ndarray, nrm: np.ndarray, valid: np.ndarray,
+def triplanar_layer(mip: MipTexture, obj: np.ndarray, nrm: np.ndarray | None, valid: np.ndarray,
                     origin, tile: float, mask: np.ndarray | None = None,
                     k: int = TRIPLANAR_K, bias: float = MIP_BIAS,
                     feather: float = FEATHER_PX) -> np.ndarray:
     """RGBA uint8 layer: mip-mapped triplanar texture at the valid pixels, transparent
-    elsewhere, with a ``feather``-px soft edge along the outline of ``mask``."""
+    elsewhere, with a ``feather``-px soft edge along the outline of ``mask``. With ``nrm``
+    None, ``obj`` holds surface coordinates (u, v, 0) and the texture is looked up at (u, v)."""
     layer = np.zeros(valid.shape + (4,), np.uint8)
     if not valid.any():
         return layer
@@ -170,9 +171,13 @@ def triplanar_layer(mip: MipTexture, obj: np.ndarray, nrm: np.ndarray, valid: np
     # one mip level per pixel from the 3D step: the dominant plane sees the surface nearly
     # face-on, so its projected step is about the same
     lod = np.log2(np.maximum(footprint(q)[ys, xs] * mip.size, 1e-6)) + bias
-    w = _pow(np.abs(np.nan_to_num(nrm[sl][ys, xs])).astype(np.float32), k)
-    w[w <= MIN_PLANE_WEIGHT * w.max(1, keepdims=True)] = 0  # an invisible share: not sampled
-    w /= np.maximum(w.sum(1, keepdims=True), 1e-12)
+    if nrm is None:  # surface coordinates (u, v, 0): one plane
+        w = np.zeros((len(ys), 3), np.float32)
+        w[:, 2] = 1.0
+    else:
+        w = _pow(np.abs(np.nan_to_num(nrm[sl][ys, xs])).astype(np.float32), k)
+        w[w <= MIN_PLANE_WEIGHT * w.max(1, keepdims=True)] = 0  # an invisible share: not sampled
+        w /= np.maximum(w.sum(1, keepdims=True), 1e-12)
     rgb = np.zeros((len(ys), 3), np.float32)
     for i, (a, b) in enumerate(((1, 2), (0, 2), (0, 1))):  # x-, y-, z-facing planes
         use = np.flatnonzero(w[:, i] > MIN_PLANE_WEIGHT)
@@ -208,6 +213,7 @@ uniform sampler2D qv;    // xyz = texture coordinates in tiles, w = 1 where vali
 uniform sampler2D nrm;   // xyz = smoothed object normal, w = alpha
 uniform float sharp;
 uniform float min_w;
+uniform int planar;      // 1: qv.xy are surface coordinates, no triplanar blend
 uniform ivec2 size;
 out vec4 o;
 const float FAR = 1e18;
@@ -226,6 +232,10 @@ void main() {
     vec3 gx = step_(p, ivec2(1, 0), c.xyz);
     vec3 gy = step_(p, ivec2(0, 1), c.xyz);
     vec4 nn = texelFetch(nrm, p, 0);
+    if (planar == 1) {
+        o = vec4(clamp(textureGrad(tex, c.xy, gx.xy, gy.xy).rgb, 0.0, 1.0), nn.w);
+        return;
+    }
     vec3 w = pow(abs(nn.xyz), vec3(sharp));
     w /= max(w.x + w.y + w.z, 1e-12);
     w *= step(min_w * max(w.x, max(w.y, w.z)), w);
@@ -304,7 +314,7 @@ class GLTriplanar:
         q[..., 3] = v
         q[~v] = 0.0
         n = np.empty((h, w, 4), np.float32)
-        n[..., :3] = np.nan_to_num(nrm[sl])
+        n[..., :3] = 0.0 if nrm is None else np.nan_to_num(nrm[sl])
         if feather > 0 and mask is not None:
             dist = cv2.distanceTransform(np.pad(mask[sl], 1).astype(np.uint8), cv2.DIST_L2, 3)[1:-1, 1:-1]
             n[..., 3] = np.clip((dist - 0.5) / feather, 0.25, 1.0)
@@ -317,6 +327,7 @@ class GLTriplanar:
         self.q_tex.use(1)
         self.n_tex.use(2)
         self.prog["sharp"].value = float(k)
+        self.prog["planar"].value = int(nrm is None)
         self.prog["min_w"].value = float(MIN_PLANE_WEIGHT)
         self.prog["size"].value = (W, H)
         self.fbo.use()

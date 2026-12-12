@@ -26,8 +26,14 @@ What this does instead (``FastGrowMethod``), every frame after PnP:
 4. **Fill the thin gaps for display.** Pixels within ``FILL_PX`` of the model (the outline
    ring, and the new region in the ~0.1-0.2 s before its mesh lands) get object
    coordinates extrapolated to first order from the nearest model pixel.
-5. **Draw the texture cleanly** (``live_texture``): smoothed normals, mipmaps, and the
-   edge-on rim of the depth skirt redrawn by the gap fill; on the GPU with the GL renderer.
+5. **Wrap the texture along the surface** (``surface_uv``): every vertex has 2D coordinates
+   measured along the surface (the first surface flattened conformally; each grown piece
+   flattened the same way and placed on the old coordinates where they overlap), so the
+   pattern follows the object's shape instead of being projected through it. Growth skips
+   surface seen nearly edge-on (``GROW_MIN_COS``): it just came round the outline and its
+   depth is the worst; it is added a few frames later, facing the camera more.
+6. **Draw the texture cleanly** (``live_texture``): mipmaps, and the edge-on rim of the
+   depth skirt redrawn by the gap fill; on the GPU with the GL renderer.
 
 With the GPU renderer (``wrap3d.gl.GLRenderer``) a merge is one buffer upload; with
 Open3D the ray-casting scene is rebuilt (tens of ms per merge at 100k+ faces).
@@ -51,6 +57,7 @@ from wrap3d.methods.pnp import PnPMethod, build_fixed_surface
 from wrap3d.texture import Placement, triplanar
 
 from live_texture import GLTriplanar, MipTexture, edge_on_outline, smooth_normals, triplanar_layer
+from surface_uv import face_uv, fade_from_seam, fit_rigid_2d, grid_uv, pixel_uv, rescale_to_area
 
 GROW_MIN_FRAC = 0.02        # launch a depth request when this share of the mask is uncovered
 GROW_MIN_PX = 150           # ... and at least this many pixels
@@ -67,6 +74,8 @@ SCALE_RANGE = (0.25, 4.0)   # reject a depth map whose scale against the model i
 MAX_FIT_RES_FRAC = 0.25     # ... or whose fit residual on the seam band (median) exceeds this x size
 DEPTH_BAND_FRAC = 0.35      # new pixels must lie within the model's depth range +- this x size
 GROW_STRIDE = 2
+GROW_MIN_COS = 0.3          # grow only surface facing the camera within ~72 degrees
+GROW_BACKOFF_S = 0.4        # after a request found only edge-on surface, wait this long
 MAX_MODEL_FACES = 600_000
 FILL_PX = 12
 FILL_MAX_STEP_FRAC = 0.05   # cap on how far the gap fill extrapolates (x model size)
@@ -77,6 +86,7 @@ REANCHOR_AFTER_S = 0.6      # lost this long with the object still in view: rebu
 REANCHOR_MIN_PX = 400
 SMOOTH_SIGMA_PX = 2.0       # depth smoothing inside the mask before meshing (per-pixel depth
                             # noise becomes face-normal noise, which streaks the triplanar blend)
+PIECE_SEAM_FRAC = 0.05      # a grown piece's seam mismatch fades out over this x model size
 TILE_REPEATS = 4            # texture tiles across the object's robust size
 
 
@@ -204,6 +214,28 @@ def stitch_depth(z_new: np.ndarray, z_model: np.ndarray, hit: np.ndarray, mask: 
     return z, region, info
 
 
+def facing_cos(z: np.ndarray, K: Intrinsics, where: np.ndarray, blur_px: float = 1.5) -> np.ndarray:
+    """|cos| of the angle between each pixel's viewing ray and the surface normal of depth
+    ``z`` (from finite differences of the back-projected points); 0 outside ``where``."""
+    out = np.zeros(z.shape, np.float32)
+    if not where.any():
+        return out
+    rows, cols = np.flatnonzero(where.any(1)), np.flatnonzero(where.any(0))
+    y0, y1 = max(rows[0] - 2, 0), min(rows[-1] + 3, z.shape[0])
+    x0, x1 = max(cols[0] - 2, 0), min(cols[-1] + 3, z.shape[1])
+    zc = np.nan_to_num(z[y0:y1, x0:x1].astype(np.float32))
+    if blur_px > 0:
+        zc = cv2.GaussianBlur(zc, (0, 0), blur_px)
+    yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+    P = np.dstack([(xx - K.cx) / K.fx * zc, (yy - K.cy) / K.fy * zc, zc])
+    dx = cv2.Sobel(P, cv2.CV_32F, 1, 0, ksize=3)
+    dy = cv2.Sobel(P, cv2.CV_32F, 0, 1, ksize=3)
+    n = np.cross(dx, dy)
+    c = np.abs((n * P).sum(-1)) / np.maximum(np.linalg.norm(n, axis=-1) * np.linalg.norm(P, axis=-1), 1e-12)
+    out[y0:y1, x0:x1] = np.where(where[y0:y1, x0:x1], c, 0)
+    return out
+
+
 def new_surface_mesh(z: np.ndarray, region: np.ndarray, K: Intrinsics, pose: np.ndarray,
                      room: int, stride: int = GROW_STRIDE) -> Mesh | None:
     """Mesh ``region`` of camera depth ``z`` and move it into object coordinates."""
@@ -221,11 +253,11 @@ def new_surface_mesh(z: np.ndarray, region: np.ndarray, K: Intrinsics, pose: np.
     return None
 
 
-def fill_gaps(obj: np.ndarray, nrm: np.ndarray, valid: np.ndarray, mask: np.ndarray,
+def fill_gaps(obj: np.ndarray, nrm: np.ndarray | None, valid: np.ndarray, mask: np.ndarray,
               size: float, px: int = FILL_PX) -> np.ndarray:
-    """Give mask pixels within ``px`` of a valid pixel first-order extrapolated object
-    coordinates (and the nearest normal). Edits ``obj``/``nrm`` in place; returns the
-    filled pixels."""
+    """Give mask pixels within ``px`` of a valid pixel first-order extrapolated coordinates
+    ``obj`` (any number of channels; object or surface coordinates) and the nearest normal.
+    Edits ``obj``/``nrm`` in place; returns the filled pixels."""
     gap = mask & ~valid
     if not gap.any() or not valid.any():
         return np.zeros_like(valid)
@@ -262,8 +294,9 @@ def fill_gaps(obj: np.ndarray, nrm: np.ndarray, valid: np.ndarray, mask: np.ndar
     n = np.linalg.norm(step, axis=1, keepdims=True)
     step *= np.minimum(1.0, cap / np.maximum(n, 1e-12))
     o[fy, fx] = o[sy, sx] + step
-    nr = nrm[y0:y1, x0:x1]
-    nr[fy, fx] = nr[sy, sx]
+    if nrm is not None:
+        nr = nrm[y0:y1, x0:x1]
+        nr[fy, fx] = nr[sy, sx]
     out = np.zeros_like(valid)
     out[y0:y1, x0:x1] = fill
     return out
@@ -284,6 +317,8 @@ class FastGrowMethod(MemoryMethod):
 
     def _model(self, init: InitData):
         z = np.asarray(init.depth.depth, np.float64)
+        # (the first surface keeps its edge-on rim: without it the texture stops short of the
+        # outline and loses the curve that makes it look wrapped)
         return build_fixed_surface(init, depth=z), z, {"depth_source": init.depth.model_id}
 
     def initialize(self, init: InitData) -> None:
@@ -299,10 +334,63 @@ class FastGrowMethod(MemoryMethod):
         # background-depth vertices along the outline, which makes the tiles far too big
         self._tile_origin = np.median(v, axis=0)
         self._tile_world = self.size / TILE_REPEATS
+        # surface coordinates (``surface_uv``): the frame-0 surface flattened, one unit = one
+        # unit of length along the surface; x, y of frame 0 fix its rotation and position
+        t0 = time.perf_counter()
+        m = self._mesh
+        uv = grid_uv(v, m.faces, m.attributes["pixel"], v[:, :2])
+        uv = rescale_to_area(uv, v, m.faces, center=np.median(v[:, :2], axis=0))
+        m.attributes["wrap_uv"] = uv
+        self._uv_origin = np.array([*np.median(uv, axis=0), 0.0])
+        self.stats["uv_init_ms"] = round((time.perf_counter() - t0) * 1e3)
 
     def _render_output(self, r, mask, T, diag) -> WrapOutput:
         self._last_r = r
-        return PnPMethod._render_output(self, r, mask, T, diag)  # no secondary uv: unused live
+        out = PnPMethod._render_output(self, r, mask, T, diag)  # no secondary uv: unused live
+        fuv = self._face_uvs()
+        if fuv is not None:
+            out.aux["wrap_uv"] = pixel_uv(fuv, r.tri_id, r.bary, out.valid)
+        return out
+
+    def _face_uvs(self):
+        """Per-face corner surface coordinates of the current mesh (rebuilt when it changes)."""
+        m = self._mesh
+        if "wrap_uv" not in m.attributes:
+            return None
+        if getattr(self, "_fuv_mesh", None) is not m:
+            self._fuv, self._fuv_mesh = face_uv(m.attributes["wrap_uv"], m.faces), m
+        return self._fuv
+
+    def _piece_uv(self, ext: Mesh, uv_model: np.ndarray, pose: np.ndarray) -> np.ndarray:
+        """Surface coordinates of a new piece. Flattened on its own like the first surface
+        (conformal, from the view that saw it, one unit = one unit of surface), then placed on
+        the old surface's coordinates by the rotation + shift that best matches them on the
+        vertices the two share (the piece overlaps the old surface by 2 px), and the leftover
+        mismatch faded out from the seam. (Solving the piece with the seam pinned extends a
+        conformal map from a thin strip, which is unstable: the texture blew up away from it.)"""
+        px = np.rint(ext.attributes["pixel"]).astype(int)
+        H, W = uv_model.shape[:2]
+        inside = (px[:, 0] >= 0) & (px[:, 0] < W) & (px[:, 1] >= 0) & (px[:, 1] < H)
+        on_old = np.zeros(len(px), bool)
+        on_old[inside] = np.isfinite(uv_model[px[inside, 1], px[inside, 0]]).all(-1)
+        anchors = np.flatnonzero(on_old)
+        anchor_uv = uv_model[px[anchors, 1], px[anchors, 0]].astype(np.float64)
+        cam = transform(pose, ext.vertices)
+        uv = grid_uv(ext.vertices, ext.faces, ext.attributes["pixel"], cam[:, :2])
+        uv = rescale_to_area(uv, ext.vertices, ext.faces)
+        if len(anchors) >= 3:
+            R, t = fit_rigid_2d(uv[anchors], anchor_uv)
+            uv = uv @ R.T + t
+            uv += fade_from_seam(anchor_uv - uv[anchors], ext.vertices[anchors], ext.vertices,
+                                 PIECE_SEAM_FRAC * self.size)
+        else:  # touches nothing: keep its shape, centred where the old surface's trend puts it
+            old_v, old_uv = self._mesh.vertices, self._mesh.attributes["wrap_uv"]
+            ok = np.isfinite(old_uv).all(1)
+            A = np.column_stack([old_v[ok], np.ones(ok.sum())])
+            coef, *_ = np.linalg.lstsq(A, old_uv[ok], rcond=None)
+            c = np.append(ext.vertices.mean(0), 1.0) @ coef
+            uv += c - uv.mean(0)
+        return uv
 
     # --- growth -------------------------------------------------------------------
 
@@ -319,8 +407,22 @@ class FastGrowMethod(MemoryMethod):
             z, region, info = stitch_depth(z_new, key["z_model"], key["hit"], key["mask"], self.size)
             ext = None
             if z is not None and region.any():
+                # surface seen nearly edge-on (it just came round the outline) has the worst
+                # depth: leave it to a later frame, when it faces the camera more
+                facing = facing_cos(z, self._K, region) >= GROW_MIN_COS
+                info["oblique_px"] = int((region & ~facing).sum())
+                region = region & facing
+                if region.sum() < MIN_COMPONENT_PX:
+                    region[:] = False
+                    info["skip"] = "edge-on"
+                    self._last_request = time.perf_counter() + GROW_BACKOFF_S - GROW_MIN_INTERVAL_S
+            if z is not None and region.any():
                 room = MAX_MODEL_FACES - len(self._mesh.faces)
                 ext = new_surface_mesh(z, region, self._K, key["pose"], room)
+            if ext is not None and "wrap_uv" in self._mesh.attributes:
+                t1 = time.perf_counter()
+                ext.attributes["wrap_uv"] = self._piece_uv(ext, key["uv_model"], key["pose"])
+                self.stats["last_uv_ms"] = round((time.perf_counter() - t1) * 1e3)
             if ext is not None:
                 self._mesh = Mesh.merged([self._mesh, ext])
                 self.stats["grows"] += 1
@@ -380,6 +482,8 @@ class FastGrowMethod(MemoryMethod):
         key = {"owner": self, "index": index, "pose": np.asarray(out.pose, float).copy(), "mask": mask.copy(),
                "z_model": np.where(r.hit, r.depth, np.nan).astype(np.float32), "hit": r.hit.copy(),
                "frame": frame}
+        if "wrap_uv" in self._mesh.attributes:
+            key["uv_model"] = pixel_uv(self._face_uvs(), r.tri_id, r.bary, r.hit)
         if self.depth.submit(key, frame):
             self._last_request = now
             self.stats["grow_requests"] += 1
@@ -423,9 +527,13 @@ class LiveFastGrow:
 
     variant = "fastgrow"
 
-    def __init__(self, depth, fill: bool = True, clean_texture: bool = True):
+    def __init__(self, depth, fill: bool = True, clean_texture: bool = True,
+                 mapping: str = "surface"):
         self.depth = depth
         self.fill = fill
+        # "surface": texture coordinates measured along the surface (``surface_uv``), so the
+        # texture wraps around the object; "triplanar": object position seen along 3 axes
+        self.mapping = mapping
         self.clean_texture = clean_texture  # live_texture: smooth normals, mipmaps, no edge-on rim
         self._mip, self._mip_src = None, None
         self._gl_tex = None  # GLTriplanar once the GL renderer is up; False: NumPy layer
@@ -502,7 +610,7 @@ class LiveFastGrow:
         st = self.method.stats
         self.timings.update(faces=len(self.method._mesh.faces), extended=st["grows"],
                             grow_requests=st["grow_requests"], rejected=st["grow_rejected"],
-                            **{k: v for k, v in st.items() if k.startswith("last_")})
+                            **{k: v for k, v in st.items() if k.startswith("last_") or k == "uv_init_ms"})
         if out.lost or not out.valid.any():
             d = out.diagnostics
             self.timings["lost_frames"] = self.timings.get("lost_frames", 0) + 1
@@ -529,17 +637,25 @@ class LiveFastGrow:
             layer = _triplanar_layer(texture, obj, nrm, v, out.tile_origin, out.tile_world)
         else:
             nrm = smooth_normals(nrm, v)
-            obj = obj.copy()
+            surface = self.mapping == "surface" and "wrap_uv" in out.aux
+            if surface:  # (u, v, 0): the same layer code then samples one plane
+                uv = out.aux["wrap_uv"]
+                obj = np.dstack([uv, np.zeros(uv.shape[:2], np.float32)]).astype(np.float64)
+                origin = self.method._uv_origin
+            else:
+                obj, origin = obj.copy(), out.tile_origin
             rim = edge_on_outline(nrm, v, mask, out.pose, self.method._K)
             if rim.any():  # the depth skirt: continue the surface from the interior instead
                 v = v & ~rim
                 obj[rim] = np.nan
                 nrm[rim] = np.nan
             if self.fill:
-                v = v | fill_gaps(obj, nrm, v, mask, self.method.size)
+                v = v | fill_gaps(obj, None if surface else nrm, v, mask, self.method.size)
             self.timings["coverage"] = round(float((v & mask).sum()) / n_mask, 3)
             self.timings["rim_px"] = int(rim.sum())
-            layer = self._layer(texture, obj, nrm, v, out.tile_origin, out.tile_world, mask)
+            self.timings["mapping"] = "surface" if surface else "triplanar"
+            layer = self._layer(texture, obj, None if surface else nrm, v, origin,
+                                out.tile_world, mask)
         self.timings.update(update_ms=round((t1 - t0) * 1e3, 1),
                             layer_ms=round((time.perf_counter() - t1) * 1e3, 1))
         return layer

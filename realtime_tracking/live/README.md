@@ -78,12 +78,35 @@ Limits: rigid objects only (a twirling dancer or a bike rider loses PnP with eit
 distance along the view ray is weakly constrained for far, flat-on objects (the car at ~13 m), so the
 stitch residual grows there; a re-anchor restarts the texture placement.
 
+## Texture that wraps around the object (`surface_uv.py`)
+
+The 3D texture used to be triplanar: the pattern at each point came from one of three axis-aligned
+projections of its 3D position. On a surface facing the camera that is a straight projection, so the
+checker kept the same square size right up to the outline, as if projected onto the object rather than
+printed on it. Now every vertex has texture coordinates measured along the surface:
+
+- **First surface:** flattened with a least-squares conformal map (squares stay square on the surface),
+  scaled so one texture unit is one unit of surface, oriented like the frame at Find. Large meshes are
+  solved on a coarser grid and interpolated by 3D position within each cell (~40 ms at Find for a
+  56k-vertex car); interpolating by pixel position squashed the texture on steep sides like a projection.
+- **Grown pieces:** each is flattened the same way, then rotated and shifted onto the old coordinates where
+  it overlaps the old surface, and the leftover mismatch is faded out from the seam (~1-2 ms a piece).
+- **Growth waits for a usable view:** new surface first appears at the outline, seen almost edge-on, where
+  depth is worst (every grown piece on the synthetic turntable was >70 degrees off face-on, and 10-30% of
+  each folded over). Pixels more than ~72 degrees off face-on are left for a later frame; the gap fill
+  covers them meanwhile (turntable coverage 96% instead of 100%).
+
+On the turning car and the turntable the checker now curves over the body and compresses toward the
+outline; the triplanar seams are gone. Cost: ~3-5 ms a frame for the per-pixel lookup on a large object
+(mug through the server: 12 vs 11 ms for the 3D step, 11.6 vs 11.9 fps). `bench_grow.py --mapping
+triplanar` draws the old mapping for comparison.
+
 ## Clean texture at the edges (`live_texture.py`)
 
 The texture used to break into shards and streaks along the outline and on steep parts. Three causes,
 all fixed at draw time (geometry and tracking are unchanged):
 
-- **Flat per-triangle normals.** Triplanar picks its projection from the normal; on a mesh from noisy
+- **Flat per-triangle normals** (triplanar mapping only). Triplanar picks its projection from the normal; on a mesh from noisy
   depth, neighbouring triangles picked different projections (a mosaic of shards). The normals are now
   averaged over ~5 px, and the blend is sharper (|n|^12), so each area shows one projection with a thin
   seam instead of a grey mix of two.
@@ -106,7 +129,7 @@ old way for comparison.
 .venv/bin/python realtime_tracking/live/bench_grow.py --method fastgrow --clip car-roundabout --texture numbers --save out/
 .venv/bin/python realtime_tracking/live/bench_grow.py --method exp12 --clip synthetic/asymmetric_turntable_seed0
 .venv/bin/python realtime_tracking/live/replay_client.py --clip tmt/dl_mugIII_s1 --prompt "a mug" --step 2 --idle 3
-.venv/bin/python -m pytest realtime_tracking/live/test_fast_grow.py realtime_tracking/live/test_live_texture.py
+.venv/bin/python -m pytest realtime_tracking/live/test_fast_grow.py realtime_tracking/live/test_live_texture.py realtime_tracking/live/test_surface_uv.py
 ```
 
 To replay a clip without ground-truth masks offline, record the server's masks once

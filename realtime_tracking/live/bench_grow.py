@@ -103,6 +103,8 @@ def main():
     p.add_argument("--texture", default="orange", choices=["orange", "numbers", "checker"])
     p.add_argument("--save", default=None, help="folder for textured frames (PNG)")
     p.add_argument("--out", default=None)
+    p.add_argument("--mapping", default=None, choices=["surface", "triplanar"],
+                   help="fastgrow: texture coordinates along the surface (default) or triplanar")
     p.add_argument("--legacy-texture", action="store_true",
                    help="fastgrow: the old point-sampled triplanar with flat normals (for comparison)")
     args = p.parse_args()
@@ -128,6 +130,8 @@ def main():
     w = make_wrapper(args.method, args.depth)
     if args.legacy_texture:
         w.clean_texture = False
+    if args.mapping:
+        w.mapping = args.mapping
     if args.save:
         Path(args.save).mkdir(parents=True, exist_ok=True)
 
