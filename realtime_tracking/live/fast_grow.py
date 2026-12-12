@@ -61,6 +61,7 @@ from wrap3d.methods.pnp import PnPMethod, build_fixed_surface
 from wrap3d.texture import Placement, triplanar
 
 from live_texture import GLTriplanar, MipTexture, edge_on_outline, smooth_normals, triplanar_layer
+from flow_atlas import FlowAtlas, facing_trust
 from surface_uv import face_uv, fade_from_seam, fit_rigid_2d, grid_uv, pixel_uv, rescale_to_area
 
 GROW_MIN_FRAC = 0.02        # launch a depth request when this share of the mask is uncovered
@@ -534,8 +535,11 @@ class LiveFastGrow:
 
     def __init__(self, depth, fill: bool = True, clean_texture: bool = True,
                  mapping: str = "surface", hfov_deg: float | None = DEFAULT_HFOV_DEG,
-                 focal_px: float | None = None):
+                 focal_px: float | None = None, atlas: bool = True):
         self.depth = depth
+        # ``flow_atlas``: coordinates carried by optical flow, pulled toward the model where it
+        # is trustworthy (surface mapping only)
+        self.atlas = FlowAtlas() if atlas else None
         # The camera's focal length, which turns depth into 3D. Depth Pro guesses one per
         # frame, but a wrong guess stretches the object front-to-back by guess/true (2x on
         # the synthetic clips), and a too-deep model makes every turn look smaller to the
@@ -552,11 +556,20 @@ class LiveFastGrow:
         self.renderer = None  # made on the first step, on the thread that steps (GL contexts are per thread)
         self.reset()
 
+    def set_atlas(self, on: bool) -> None:
+        """Turn the flow atlas on/off (takes effect on the next frame)."""
+        if on and self.atlas is None:
+            self.atlas = FlowAtlas()
+        elif not on:
+            self.atlas = None
+
     def reset(self):
         m = getattr(self, "method", None)
         if m is not None:
             m.close()
         self.status, self.method, self.started, self.timings = "off", None, None, {}
+        if getattr(self, "atlas", None) is not None:
+            self.atlas.reset()
         self.indices: dict[float, int] = {}
         self.i = 0
         self.lost_since = None
@@ -634,6 +647,9 @@ class LiveFastGrow:
         if out.lost or not out.valid.any():
             d = out.diagnostics
             self.timings["lost_frames"] = self.timings.get("lost_frames", 0) + 1
+            atlas = self.atlas
+            if atlas is not None:
+                atlas.reset()  # nothing shown this frame: the flow chain starts again
             self.timings["coverage"] = 0.0
             self.timings.update(lost_tracks=d.get("n_tracks"), lost_inliers=d.get("n_inliers"),
                                 lost_reloc=(d.get("relocalization") or {}).get("reason"))
@@ -669,8 +685,19 @@ class LiveFastGrow:
                 v = v & ~rim
                 obj[rim] = np.nan
                 nrm[rim] = np.nan
+            atlas = self.atlas if surface else None  # read once: the server may switch it meanwhile
+            if atlas is not None:
+                ta = time.perf_counter()
+                model_uv = np.where(v[..., None], obj[..., :2], np.nan)
+                trust = facing_trust(nrm, out.pose, self.method._K) * v
+                uv = atlas.update(frame, mask, model_uv, trust, out.tile_world)
+                v = np.isfinite(uv).all(-1)
+                obj = np.dstack([uv, np.zeros(uv.shape[:2], np.float32)]).astype(np.float64)
+                self.timings["atlas_ms"] = round((time.perf_counter() - ta) * 1e3, 1)
             if self.fill:
                 v = v | fill_gaps(obj, None if surface else nrm, v, mask, self.method.size)
+            if atlas is not None:
+                atlas.keep(np.where(v[..., None], obj[..., :2], np.nan))
             self.timings["coverage"] = round(float((v & mask).sum()) / n_mask, 3)
             self.timings["rim_px"] = int(rim.sum())
             self.timings["mapping"] = "surface" if surface else "triplanar"

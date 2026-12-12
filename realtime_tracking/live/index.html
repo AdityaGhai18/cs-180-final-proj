@@ -84,6 +84,8 @@ video{display:none}
   <option value="70">70°</option><option value="80">80° (wide webcam)</option>
   <option value="auto">Auto (depth model's guess)</option></select></label>
  <p class="mute timing">The 3D shape depends on this: a wrong value stretches or flattens the object and makes turns look smaller or bigger. Applies on the next Find.</p>
+ <label class="mute fov"><span><input type="checkbox" id="atlas" checked> Follow the image's motion</span></label>
+ <p class="mute timing">Moves the pattern with the video itself where the 3D shape is unreliable (thin parts like a cap's bill, the outline), so it bends with the object and doesn't shatter.</p>
  <p class="mute timing" id="timing"></p>
  <span hidden><span id="shapeName"></span><b id="mms"></b><b id="dms"></b><b id="pose"></b><b id="sms"></b><b id="w3d"></b></span>
 </details>
@@ -226,7 +228,7 @@ async function onReply(ev){
 }
 function connect(){
  ws=new WebSocket(`ws://${location.host}/ws`);
- ws.onopen=()=>{$('err').hidden=true;busy=false;sendTexture();sendExtend();sendCurve();sendMethod();sendDepth();sendFov();sendFrame()};
+ ws.onopen=()=>{$('err').hidden=true;busy=false;sendTexture();sendExtend();sendCurve();sendMethod();sendDepth();sendFov();sendAtlas();sendFrame()};
  ws.onmessage=onReply;
  ws.onclose=()=>{state='idle';mask=null;box=null;uv=null;$('err').hidden=false;$('err').textContent='Lost the connection to the server. Reconnecting…';setTimeout(connect,1500)};
 }
@@ -286,6 +288,8 @@ const sendMethod=()=>{ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'metho
 $('mode').onchange=()=>{sendMethod();$('modeNote').hidden=state!=='tracking'};
 const sendDepth=()=>ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'depthmodel',value:$('depthModel').value}));
 $('depthModel').onchange=()=>{sendDepth();$('found').textContent='Depth setting applies on the next Find.'};
+const sendAtlas=()=>ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'atlas',on:$('atlas').checked}));
+$('atlas').onchange=sendAtlas;
 const sendFov=()=>ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'fov',value:$('fov').value}));
 $('fov').onchange=()=>{sendFov();if(state==='tracking')$('found').textContent='Camera field of view applies on the next Find.'};
 const sendCurve=()=>ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'curve',on:$('curveOn').checked}));

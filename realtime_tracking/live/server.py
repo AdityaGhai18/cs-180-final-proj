@@ -346,6 +346,10 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                 else:
                     print(f"recorded {rec_i if rec else 0} frames to {rec}", flush=True)
                     rec = None
+            elif cmd.get("type") == "atlas":  # carry texture coordinates along the optical flow
+                for w in engine.wraps.values():
+                    if hasattr(w, "set_atlas"):
+                        w.set_atlas(bool(cmd.get("on", True)))
             elif cmd.get("type") == "fov":  # camera's horizontal field of view in degrees, or "auto" (next Find)
                 v = cmd.get("value")
                 hfov = None if v == "auto" else float(v)

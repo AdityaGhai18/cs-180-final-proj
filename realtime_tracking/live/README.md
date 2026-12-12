@@ -125,6 +125,27 @@ With the true focal the checker stays one pattern all the way round; a thin seam
 still looks stretched or turns too little/too much on your camera, try 50 or 70-80 degrees.
 `bench_grow.py --fov clip|auto|<degrees>` picks it for a replay (`clip`: the clip's own K when it has one).
 
+**Following the image's motion (`flow_atlas.py`).** On a hand-held cap the depth model gets the thin bill
+and the outline wrong: separate grown pieces overlap there, so the checker did not run along the bill
+and shattered at the edges as the cap turned. Layered Neural Atlases (Kasten et al. 2021) solve this
+class of problem by fitting, per video, a map from every pixel to a flat canvas that the video's own
+motion keeps consistent. That fit takes hours, so the demo uses a live stand-in:
+
+- Last frame's texture coordinates are carried to this frame with dense optical flow (DIS, smoothed over
+  the object). Where the 3D model is unreliable, the pattern moves exactly as the image does, so it can't
+  jump or shatter. Each region of these carried coordinates relaxes toward a smooth (quadratic) map,
+  which keeps bends and removes twists from small flow errors, a cheap stand-in for the atlas's
+  smoothness terms.
+- Where the model can be trusted (facing the camera, locally smooth, not at the outline), coordinates are
+  pulled toward the model's along-the-surface coordinates. A pixel the model has already confirmed is
+  pulled slowly (15% a frame, so pose jitter doesn't show). A pixel whose coordinates are still a guess
+  from the gap fill snaps to the model at once (surface turning into view on a turntable).
+
+On the cap recording, motion-compensated flicker fell from 39 to 28 (grey levels, 0-255) and the
+checker now follows the bill; under the bill, where the cap was first seen edge-on, it is still messy.
+The step costs ~10 ms a frame. **Details -> Follow the image's motion** on the page (and
+`bench_grow.py --no-atlas`) turns it off for comparison.
+
 **Distance.** Moving the object up to ~2x closer is tracked within 1% of its true size (simulated by
 zooming into a frame), and the pattern grows with it. To look into a case where it does not, press
 **Record** on the page: besides the video on the Desktop, the server now saves the camera frames and masks
