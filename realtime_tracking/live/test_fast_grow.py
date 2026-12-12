@@ -171,6 +171,43 @@ class AsyncDepthTest(unittest.TestCase):
             d.predict(np.zeros((2, 2, 3), np.uint8))
 
 
+class ObjectCropTest(unittest.TestCase):
+    """Depth on a zoomed-in crop around a small object, mapped back to the frame."""
+
+    def setUp(self):
+        self.mask = np.zeros((H, W), bool)
+        self.mask[50:70, 60:80] = True   # 20 px: the crop zooms in
+        self.frame = np.random.default_rng(0).integers(0, 255, (H, W, 3), dtype=np.uint8)
+
+    def test_big_objects_use_the_whole_frame(self):
+        m = np.zeros((H, W), bool)
+        m[10:110, 10:150] = True
+        self.assertIsNone(fg.object_crop(self.frame, m))
+
+    def test_crop_pixels_map_back_to_frame_pixels(self):
+        img, A, sc = fg.object_crop(self.frame, self.mask)
+        self.assertEqual(img.shape, (fg.CROP_PX, fg.CROP_PX, 3))
+        self.assertAlmostEqual(sc, fg.CROP_PX / (19 * fg.OBJECT_CROP), places=3)
+        # "depth" that equals the frame x coordinate of each crop pixel, from a model whose
+        # focal guess is the crop's own focal (no rescale)
+        u = np.arange(fg.CROP_PX, dtype=np.float32)
+        xs = (u - A[0, 2]) / sc
+        res = DepthResult(depth=np.tile(xs, (fg.CROP_PX, 1)), kind="metric_Z", model_id="fake",
+                          focal_px=K.fx * sc, device="cpu", ms=0.0)
+        z = fg.uncrop_depth(res, A, sc, K).depth
+        np.testing.assert_allclose(z[60, 60:80], np.arange(60, 80), atol=0.05)
+        self.assertTrue(np.isnan(z[5, 5]))  # outside the crop
+
+    def test_depth_follows_the_crop_focal(self):
+        """A model that guessed half the crop's focal had its depth halved: it is doubled back."""
+        img, A, sc = fg.object_crop(self.frame, self.mask)
+        res = DepthResult(depth=np.full((fg.CROP_PX, fg.CROP_PX), 1.0, np.float32), kind="metric_Z",
+                          model_id="fake", focal_px=K.fx * sc / 2, device="cpu", ms=0.0)
+        d = fg.uncrop_depth(res, A, sc, K)
+        self.assertAlmostEqual(float(d.depth[60, 70]), 2.0, places=4)
+        self.assertEqual(d.focal_px, K.fx)
+
+
 class CameraFocalTest(unittest.TestCase):
     """The camera's focal turns depth into 3D: a wrong one stretches the object front-to-back
     (Depth Pro's guess was 2x too long on the synthetic clips), so a given field of view wins

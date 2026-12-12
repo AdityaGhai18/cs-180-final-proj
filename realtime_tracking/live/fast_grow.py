@@ -115,6 +115,43 @@ def fit_affine(src: np.ndarray, dst: np.ndarray, iters: int = 4, trim: float = 0
     return float(a), float(b), float(np.median(np.abs(a * src + b - dst)))
 
 
+OBJECT_CROP = 2.5   # depth runs on a square crop this many times the object's size, zoomed in ...
+CROP_PX = 512       # ... to this many pixels. A small object (a mug 70 px across) is too small in
+                    # the whole frame for the depth model to see its shape: on the full frame a mug
+                    # came out as a tilted board, once 2x too far; zoomed in, round and consistent.
+                    # A tighter crop (1.5x) loses the surroundings the model judges depth from.
+
+
+def object_crop(frame: np.ndarray, mask: np.ndarray, zoom: float = OBJECT_CROP, out: int = CROP_PX):
+    """(crop image, 2x3 affine taking frame pixels to crop pixels, scale), or None when the
+    object is already big in the frame (nothing to gain)."""
+    ys, xs = np.nonzero(mask)
+    if len(ys) == 0:
+        return None
+    side = max(np.ptp(ys), np.ptp(xs), 1) * zoom
+    if side >= 0.8 * max(frame.shape[:2]):
+        return None
+    sc = out / side
+    x0 = (xs.min() + xs.max()) / 2 - side / 2
+    y0 = (ys.min() + ys.max()) / 2 - side / 2
+    A = np.float32([[sc, 0, -x0 * sc], [0, sc, -y0 * sc]])
+    img = cv2.warpAffine(frame, A, (out, out), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+    return img, A, float(sc)
+
+
+def uncrop_depth(res: DepthResult, A: np.ndarray, sc: float, K: Intrinsics) -> DepthResult:
+    """Depth predicted on an ``object_crop`` as full-frame depth for ``K`` (NaN outside the
+    crop). The crop is the same camera zoomed in: focal K.fx * sc."""
+    h, w = np.asarray(res.depth).shape[:2]
+    Kc = Intrinsics(K.fx * sc, K.fy * sc, K.cx * sc + float(A[0, 2]), K.cy * sc + float(A[1, 2]), w, h,
+                    source=K.source)
+    d = match_depth_to_K(res, Kc)
+    z = cv2.warpAffine(np.asarray(d.depth, np.float32), A, (K.width, K.height),
+                       flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_CONSTANT,
+                       borderValue=float("nan"))
+    return dataclasses.replace(d, depth=z, focal_px=float(K.fx), note=d.note + f"; object crop x{sc:.2f}")
+
+
 def smooth_depth(z: np.ndarray, mask: np.ndarray, sigma: float = SMOOTH_SIGMA_PX) -> np.ndarray:
     """Gaussian smoothing of ``z`` that only averages finite pixels inside ``mask``."""
     ok = mask & np.isfinite(z) & (z > 0)
@@ -319,6 +356,7 @@ class FastGrowMethod(MemoryMethod):
         self.depth = depth
         self.stats = {"grow_requests": 0, "grows": 0, "grow_rejected": 0, "faces_added": 0}
         self._last_request = -1e9
+        self.crop_depth = False  # LiveFastGrow turns on depth on a zoomed-in crop
         self._kf_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="keyframe")
         self._kf_jobs: list = []
         self._last_r = None
@@ -411,7 +449,10 @@ class FastGrowMethod(MemoryMethod):
                 out.events.append(f"depth_error:{type(res).__name__}")
                 continue
             t0 = time.perf_counter()
-            z_new = np.asarray(match_depth_to_K(res, self._K).depth, np.float32)
+            if key.get("crop") is not None:
+                z_new = np.asarray(uncrop_depth(res, *key["crop"], self._K).depth, np.float32)
+            else:
+                z_new = np.asarray(match_depth_to_K(res, self._K).depth, np.float32)
             z, region, info = stitch_depth(z_new, key["z_model"], key["hit"], key["mask"], self.size)
             ext = None
             if z is not None and region.any():
@@ -492,7 +533,9 @@ class FastGrowMethod(MemoryMethod):
                "frame": frame}
         if "wrap_uv" in self._mesh.attributes:
             key["uv_model"] = pixel_uv(self._face_uvs(), r.tri_id, r.bary, r.hit)
-        if self.depth.submit(key, frame):
+        crop = object_crop(frame, mask) if self.crop_depth else None
+        key["crop"] = crop[1:] if crop else None
+        if self.depth.submit(key, crop[0] if crop else frame):
             self._last_request = now
             self.stats["grow_requests"] += 1
 
@@ -537,8 +580,9 @@ class LiveFastGrow:
 
     def __init__(self, depth, fill: bool = True, clean_texture: bool = True,
                  mapping: str = "surface", hfov_deg: float | None = DEFAULT_HFOV_DEG,
-                 focal_px: float | None = None, atlas: bool = True):
+                 focal_px: float | None = None, atlas: bool = True, crop_depth: bool = True):
         self.depth = depth
+        self.crop_depth = crop_depth  # depth on a zoomed-in crop around the object (``object_crop``)
         # ``flow_atlas``: coordinates carried by optical flow, pulled toward the model where it
         # is trustworthy (surface mapping only)
         self.atlas = FlowAtlas() if atlas else None
@@ -608,9 +652,12 @@ class LiveFastGrow:
 
     def _init(self) -> None:
         t0 = time.perf_counter()
-        d: DepthResult = self.depth.predict(self.frame0)
+        crop = object_crop(self.frame0, self.mask0) if self.crop_depth else None
+        d: DepthResult = self.depth.predict(crop[0] if crop else self.frame0)
         h, w = self.mask0.shape
         guess = float(d.focal_px) if d.focal_px and np.isfinite(d.focal_px) and d.focal_px > 0 else None
+        if guess and crop:
+            guess /= crop[2]  # the crop is zoomed in: the model's focal guess for the whole frame
         if self.focal_px:
             focal, source = float(self.focal_px), "given"
         elif self.hfov_deg or guess is None:
@@ -619,11 +666,13 @@ class LiveFastGrow:
         else:
             focal, source = guess, d.model_id
         K = Intrinsics(focal, focal, (w - 1) / 2, (h - 1) / 2, w, h, source=source)
-        d = match_depth_to_K(d, K)  # depth that assumes this focal (scales with it)
+        # depth that assumes this focal (scales with it)
+        d = uncrop_depth(d, crop[1], crop[2], K) if crop else match_depth_to_K(d, K)
         d = dataclasses.replace(d, depth=smooth_depth(np.asarray(d.depth, np.float32), self.mask0))
         if self.renderer is None:
             self.renderer = _renderer()
         self.method = FastGrowMethod(self.depth, renderer=self.renderer)
+        self.method.crop_depth = self.crop_depth
         self.indices[0.0] = 0
         self.method.initialize(InitData(frame=self.frame0, mask=self.mask0, timestamp=0.0, K=K,
                                         placement=Placement.from_mask(self.mask0), depth=d,
@@ -632,6 +681,7 @@ class LiveFastGrow:
         self.timings.update(method="Fast grow", depth=d.model_id.split("/")[-1],
                             depth_ms=round(d.ms), init_ms=round((time.perf_counter() - t0) * 1e3),
                             renderer=type(self.renderer).__name__,
+                            depth_zoom=round(crop[2] * w / CROP_PX, 1) if crop else 1.0,
                             fov=round(float(np.degrees(2 * np.arctan(w / 2 / focal))), 1),
                             fov_guess=round(float(np.degrees(2 * np.arctan(w / 2 / guess))), 1) if guess else None)
 

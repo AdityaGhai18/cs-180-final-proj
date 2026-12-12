@@ -176,6 +176,18 @@ coordinate map's two stretch directions, 0 for square checker squares):
 Where the pose stays lost for long (the cap folded and turning), the carried pattern still squashes
 into stripes until the next rebuild.
 
+**Small objects: depth on a zoomed-in crop.** A mug ~70 px across in a 640 px frame is too small
+for the depth model to see its shape. On the whole frame it came out as a tilted flat board, and on one
+Find frame it was put 2x too far, behind the hand holding it, with its edges bleeding into the wall:
+a deep wedge 5x too big, which distorted the texture until the model was rebuilt. Depth now runs on a
+square crop 2.5x the object's size, resized to 512 px, for the first model and every growth request.
+The crop is the same camera zoomed in (focal x zoom), so the depth maps back exactly. On the mug,
+distance was consistent (0.51-0.62 m on every frame instead of 0.51-1.18) and the false left-to-right
+tilt dropped 2-5x, and the texture wraps it like a printed label. A tighter 1.5x crop was worse: the
+model needs some surroundings to judge depth. Objects already bigger than ~80% of the frame use the
+whole frame. The synthetic turntables track the same (mean rotation error 1.6 vs 1.4 deg, 3.0 vs 3.0).
+`bench_grow.py --no-crop` turns it off.
+
 **Distance.** Moving the object up to ~2x closer is tracked within 1% of its true size (simulated by
 zooming into a frame), and the pattern grows with it. To look into a case where it does not, press
 **Record** on the page: besides the video on the Desktop, the server now saves the camera frames and masks

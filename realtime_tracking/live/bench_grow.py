@@ -83,7 +83,8 @@ def clip_focal(name: str) -> float | None:
     return float(json.loads(path.read_text())["fx"]) if path.exists() else None
 
 
-def make_wrapper(method: str, depth: str, fov: str = "clip", clip: str = "", atlas: bool = True):
+def make_wrapper(method: str, depth: str, fov: str = "clip", clip: str = "", atlas: bool = True,
+                 crop_depth: bool = True):
     if method == "exp12":
         from coreml_exp12 import CoreMLExp12
         from wrap3d.depth import DepthModel
@@ -101,7 +102,8 @@ def make_wrapper(method: str, depth: str, fov: str = "clip", clip: str = "", atl
     from depth_service import AsyncDepth, InProcessDepth
     focal = clip_focal(clip) if fov == "clip" else None
     hfov = None if fov == "auto" else (float(fov) if fov not in ("clip",) else 60.0)
-    return LiveFastGrow(AsyncDepth(InProcessDepth(depth)), focal_px=focal, hfov_deg=hfov, atlas=atlas)
+    return LiveFastGrow(AsyncDepth(InProcessDepth(depth)), focal_px=focal, hfov_deg=hfov, atlas=atlas,
+                        crop_depth=crop_depth)
 
 
 def main():
@@ -112,6 +114,8 @@ def main():
                    "one, else 60 deg), 'auto' (Depth Pro's guess) or a horizontal field of view in degrees")
     p.add_argument("--no-atlas", action="store_true", help="texture from the 3D model alone, without "
                    "carrying coordinates along the optical flow (flow_atlas.py)")
+    p.add_argument("--no-crop", action="store_true", help="depth on the whole frame instead of a "
+                   "zoomed-in crop around the object")
     p.add_argument("--obj", type=int, default=1)
     p.add_argument("--fps", type=float, default=12.0)
     p.add_argument("--width", type=int, default=None, help="resize frames to this width")
@@ -147,7 +151,8 @@ def main():
     else:
         tex = cv2.cvtColor(cv2.imread(str(ROOT / "data" / "textures" / "procedural_orange_peel.png")),
                            cv2.COLOR_BGR2RGB)
-    w = make_wrapper(args.method, args.depth, args.fov, args.clip, atlas=not args.no_atlas)
+    w = make_wrapper(args.method, args.depth, args.fov, args.clip, atlas=not args.no_atlas,
+                     crop_depth=not args.no_crop)
     if args.legacy_texture:
         w.clean_texture = False
     if args.mapping:
