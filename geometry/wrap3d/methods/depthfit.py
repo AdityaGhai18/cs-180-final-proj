@@ -41,7 +41,7 @@ import numpy as np
 from ..camera import rotation_angle_deg
 from ..mesh import Mesh, mesh_from_depth
 from ..pointcloud import estimate_normals, masked_cloud, voxel_downsample
-from ..render import Open3DRaycastRenderer
+from ..gl import make_renderer
 from ..camera import invert_pose, transform
 from .memory import (EXTENSION_MAX_NORMAL_RADIUS_FRAC, UPDATE_DEPTH_SOURCE, DepthKeyframeResult,
                      MemoryMethod, UpdateDepthAlignment, _identity_fitness,
@@ -146,7 +146,7 @@ class DepthFitMemoryMethod(MemoryMethod):
         raw = np.asarray(self._init.frame_depth(UPDATE_DEPTH_SOURCE, frame_index).depth, float)
         if raw.shape != mask.shape:
             raise ValueError(f"{self._init.clip_id}: update depth shape {raw.shape} != {mask.shape}")
-        renderer = Open3DRaycastRenderer(cache_size=2)
+        renderer = make_renderer(cache_size=2)
         rendered = renderer.render(mesh_snapshot, pose, self._K)
         # Exp 5 uses the snapshot's bounding-box diagonal, which one outlier extension
         # vertex (a mask-edge pixel on the background) inflates for every later job; with

@@ -39,8 +39,9 @@ def iou(a: np.ndarray, b: np.ndarray) -> float:
 class Sam3Detector:
     def __init__(self, device: torch.device):
         self.device = device
-        self.model, self.processor = load_sam3(device)
-        if device.type in ("mps", "cuda"):
+        half = device.type in ("mps", "cuda")
+        self.model, self.processor = load_sam3(device, torch.float16 if half else None)
+        if half:
             # 16-bit halves memory. In 32-bit on an 18 GB Mac, per-call time grew 4 s -> 40 s as the
             # system started swapping; 16-bit stays at ~2.3 s with the same masks.
             self.model.half()

@@ -34,7 +34,7 @@ video{display:none}
 <body>
 <main>
 <h1>Live texture wrap</h1>
-<p class="mute">Type what to cover (short phrases work best: "shirt", "blue mug"), press Find and hold still while <span class="det">SAM 3</span> looks (about 1 s for EfficientSAM3, 3 s for SAM 3). EdgeTAM then follows it and the texture is drawn on its mask.</p>
+<p class="mute">Type what to cover (short phrases work best: "shirt", "blue mug"), press Find and hold still for a moment while <span class="det">SAM 3</span> looks (it pre-reads the camera, so this takes well under a second). EdgeTAM then follows it, and a 3D shell carries the texture; turn the object slowly and new sides get covered within a few frames.</p>
 <div class="bar">
   <button id="cam" class="primary" type="button">Start camera</button>
   <input id="prompt" type="text" value="shirt" aria-label="What to cover" disabled>
@@ -46,10 +46,10 @@ video{display:none}
   <label class="mute" hidden><input id="curveOn" type="checkbox"> Curve with depth</label>
   <label class="mute" id="depthLabel" hidden><input id="depthOn" type="checkbox" checked> Depth folds</label>
   <button id="rec" type="button" disabled>Record</button>
-  <label class="mute" hidden>Wrap <select id="mode"><option value="exp12">Experiment 12</option></select></label>
-  <label class="mute" id="depthPick">First-frame depth <select id="depthModel"><option value="dav2">Depth Anything (fast)</option><option value="depthpro">Depth Pro (slower start)</option></select></label>
+  <label class="mute" id="modeLabel" hidden>Wrap <select id="mode"><option value="fastgrow">Fast grow</option></select></label>
+  <label class="mute" id="depthPick" hidden>First-frame depth <select id="depthModel"><option value="dav2">Depth Anything (fast)</option><option value="depthpro">Depth Pro (slower start)</option></select></label>
 </div>
-<p id="modeNote" class="note" hidden>3D-shell experiments start on the next Find. They treat the object as rigid (best for mugs, boxes, labelled bottles).</p>
+<p id="modeNote" class="note" hidden>The wrap choice applies from the next Find. They treat the object as rigid (best for mugs, boxes, labelled bottles).</p>
 <p id="err" class="note" hidden></p>
 <div class="view">
 <div class="stage mirror" id="stage"><canvas id="view" width="640" height="480"></canvas><div id="banner" hidden></div></div>
@@ -168,9 +168,11 @@ async function sendFrame(){
 }
 async function onReply(ev){
  const r=JSON.parse(ev.data),now=performance.now(),snap=ws._last;
- if(r.type==='loading'){banner('Loading models…');return}
+ if(r.type==='loading'){banner(`Loading models… ${r.elapsed??''} s  ·  `+Object.entries(r.progress||{}).map(([k,v])=>`${k}: ${v}`).join('  ·  '));return}
  if(r.type==='error'){banner('');$('err').hidden=false;$('err').textContent=r.message;return}
- if(r.type==='hello'){det=r.detector;document.querySelectorAll('.det').forEach(e=>e.textContent=det);return}
+ if(r.type==='hello'){det=r.detector;document.querySelectorAll('.det').forEach(e=>e.textContent=det);banner('');
+  if(r.wraps){const sel=$('mode'),cur=sel.value;sel.innerHTML='';for(const [k,v] of Object.entries(r.wraps)){const o=document.createElement('option');o.value=k;o.textContent=v;sel.append(o)}sel.value=r.wraps[cur]?cur:r.wrap;$('modeLabel').hidden=Object.keys(r.wraps).length<2;$('depthPick').hidden=sel.value!=='exp12';sendMethod()}
+  $('found').textContent=`Models ready in ${r.boot_s} s.`;return}
  busy=false;
  $('rtt').textContent=Math.round(now-sent);
  if(r.mask){const bytes=Uint8Array.from(atob(r.mask),c=>c.charCodeAt(0));const bmp=await createImageBitmap(new Blob([bytes],{type:'image/png'}));
@@ -182,7 +184,7 @@ async function onReply(ev){
  if(r.type==='found'||r.type==='notfound'){const tot=Math.round(now-findAt);console.log('find',r.prompt,'click->mask',tot,'ms,',det,r.sam3_ms,'tracker start',r.start_ms,'server',r.server_ms);$('found').dataset.t=` Click to mask ${tot} ms (${det} ${r.sam3_ms}, tracker start ${r.start_ms}, server ${r.server_ms}).`}
  if(r.type==='found'){state='tracking';banner('');$('sms').textContent=r.sam3_ms;$('found').textContent=`Found "${r.prompt}" (score ${r.score}${r.count>1?`, best of ${r.count}`:''}).`+$('found').dataset.t;$('stop').disabled=false}
  if(r.type==='notfound'){state='idle';banner('');mask=null;box=null;uv=null;$('sms').textContent=r.sam3_ms;$('found').textContent=`${det} found no "${r.prompt}". Try a shorter or different phrase.`}
- if(r.type==='track'){for(const [id,on] of [['dms',!!r.depth_ms],['pose',r.pose_ms!==undefined],['w3d',!!r.w3d]])$(id).parentElement.hidden=!on;$('tms').textContent=r.track_ms;$('mms').textContent=r.mesh_ms??'–';$('dms').textContent=r.depth_ms||'–';if('shape' in r)$('depthLabel').hidden=r.shape!=='torso';$('pose').textContent=r.pose_ms===undefined?'–':(r.pose_ok?`turned ${r.turn_deg}° (${r.pose_ms} ms)`:`not found (${r.pose_ms} ms)`);$('shapeName').textContent={cylinder:'Cylinder',torso:'Torso',none:'Surface'}[r.shape]||'Shape';if(r.w3d){const w=r.w3d;$('w3d').textContent=w.status==='building'?`preparing… ${w.elapsed}s (hold still)`:w.status==='aligning'?'lining up (hold the object roughly where it was at Find)':w.status==='ready'?`${w.method||'on'}${w.depth?` with ${w.depth}`:''} (${w.ms} ms/frame, ready after ${w.ready_s}s${w.coverage!==undefined?`, covers ${Math.round(w.coverage*100)}%`:''}${w.extended?`, grown ${w.extended}×`:''}${w.lost_frames?`, ${w.lost_frames} lost frames, re-found ${w.refound||0}×`:''})`:w.status==='lost'?'lost the object, re-finding… (hold it like a moment ago)':w.status}$('mms').textContent=r.mesh_ms??'–';stamps.push(now);while(stamps.length&&stamps[0]<now-1000)stamps.shift();$('fps').textContent=stamps.length;if(!box)$('found').textContent='Lost it. Press Find again.'}
+ if(r.type==='track'){for(const [id,on] of [['dms',!!r.depth_ms],['pose',r.pose_ms!==undefined],['w3d',!!r.w3d]])$(id).parentElement.hidden=!on;$('tms').textContent=r.track_ms;$('mms').textContent=r.mesh_ms??'–';$('dms').textContent=r.depth_ms||'–';if('shape' in r)$('depthLabel').hidden=r.shape!=='torso';$('pose').textContent=r.pose_ms===undefined?'–':(r.pose_ok?`turned ${r.turn_deg}° (${r.pose_ms} ms)`:`not found (${r.pose_ms} ms)`);$('shapeName').textContent={cylinder:'Cylinder',torso:'Torso',none:'Surface'}[r.shape]||'Shape';if(r.w3d){const w=r.w3d;$('w3d').textContent=w.status==='building'?`preparing… ${w.elapsed}s (hold still)`:w.status==='aligning'?'lining up (hold the object roughly where it was at Find)':w.status==='ready'?`${w.method||'on'}${w.depth?` with ${w.depth}`:''} (${w.ms} ms/frame, ready after ${w.ready_s}s${w.coverage!==undefined?`, covers ${Math.round(w.coverage*100)}%`:''}${w.extended?`, grown ${w.extended}×`:''}${w.faces?`, ${Math.round(w.faces/1000)}k faces`:''}${w.reanchored?`, re-anchored ${w.reanchored}×`:''}${w.lost_frames?`, ${w.lost_frames} lost frames, re-found ${w.refound||0}×`:''})`:w.status==='lost'?'lost the object, re-finding… (hold it like a moment ago)':w.status}$('mms').textContent=r.mesh_ms??'–';stamps.push(now);while(stamps.length&&stamps[0]<now-1000)stamps.shift();$('fps').textContent=stamps.length;if(!box)$('found').textContent='Lost it. Press Find again.'}
  if(r.type==='idle'){$('fps').textContent='–'}
  sendFrame();
 }
@@ -225,8 +227,8 @@ $('rec').onclick=()=>{
 };
 const sendExtend=()=>ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'extend',on:$('extendOn').checked}));
 $('extendOn').onchange=sendExtend;
-const sendMethod=()=>{ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'method',value:'exp12'}));$('modeNote').hidden=true};
-$('mode').onchange=sendMethod;
+const sendMethod=()=>{ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'method',value:$('mode').value}));$('depthPick').hidden=$('mode').value!=='exp12'};
+$('mode').onchange=()=>{sendMethod();$('modeNote').hidden=state!=='tracking'};
 const sendDepth=()=>ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'depthmodel',value:$('depthModel').value}));
 $('depthModel').onchange=()=>{sendDepth();$('found').textContent='Depth setting applies on the next Find.'};
 const sendCurve=()=>ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'curve',on:$('curveOn').checked}));

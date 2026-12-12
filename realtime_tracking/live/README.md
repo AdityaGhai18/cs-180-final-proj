@@ -5,27 +5,104 @@ On an Apple-silicon Mac, from the repository root:
 ```bash
 uv venv --python 3.12 .venv-demo
 uv pip install --python .venv-demo/bin/python -r realtime_tracking/live/requirements-demo.txt
+uv pip install --python .venv-demo/bin/python --no-deps \
+  "git+https://github.com/apple-aiml-research/ml-depth-pro-2@aa389cbb0b74341664ed663a0966c859905cd6c0" pillow-heif
 brew install libusb  # required by Open3D on macOS
 ```
 
-The models are downloaded separately and are not committed. Request access to `facebook/sam3` on Hugging Face before logging in:
+(The repo's `.venv` works too if it has these packages.) The models are downloaded separately and are
+not committed. Request access to `facebook/sam3` on Hugging Face before logging in:
 
 ```bash
 .venv-demo/bin/hf auth login
 .venv-demo/bin/hf download facebook/sam3
 .venv-demo/bin/hf download yonigozlan/EdgeTAM-hf
-.venv-demo/bin/hf download apple/DepthPro-hf
-.venv-demo/bin/hf download apple/coreml-depth-anything-v2-small \
-  --local-dir realtime_tracking/data \
-  --include 'DepthAnythingV2SmallF16.mlpackage/*'
+.venv-demo/bin/hf download apple/DepthPro2-S
+.venv-demo/bin/hf download apple/DepthPro2-focal
 ```
 
-Depth Pro is only required for its optional first-frame mode. The Core ML model is Apple's Apache-2.0 [Depth Anything V2 Small](https://huggingface.co/apple/coreml-depth-anything-v2-small). The server loads models from local storage only. To place the Core ML package elsewhere, set `DEPTH_COREML_MODEL` to its path.
+DepthPro2 weights are for research use only (non-commercial licence). Then:
 
 ```bash
 KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 .venv-demo/bin/python realtime_tracking/live/server.py
 ```
 
-Open http://localhost:8766, start the camera, choose a first-frame depth mode and press Find. SAM 3 segments once; EdgeTAM tracks a 512px crop. Experiment 12 runs 3D PnP and triplanar texturing, with Core ML depth updates at least five processed frames apart. The Depth Anything option uses spread 0.15; the Depth Pro option calibrates subsequent Core ML depth to the first frame. There is no 2D wrapping fallback. First-frame depth choice takes effect on the next Find. Record saves the displayed textured video to the Desktop.
+Open http://localhost:8766 (models load as soon as the server starts; the page shows their progress),
+start the camera, type what to cover and press Find. Turn the object slowly: new sides get geometry and
+texture within a few frames. Record saves the displayed textured video to the Desktop.
 
-The optional Depth Pro initial pass takes longer: keep the object still until 3D is ready. The camera and backend run locally. A clean installation and camera access should be tested on each machine.
+## What happens
+
+| Step | When | How | Time (M4 Pro) |
+|---|---|---|---|
+| Load models | at server start, in parallel | SAM 3 (16-bit) and DepthPro2-S each in a child process (`models_proc.py`), EdgeTAM here; each warmed up at camera size | 4.2-4.8 s to ready (warm disk cache; 10-17 s cold or with another demo holding GPU memory) |
+| SAM 3 image encoding | while waiting for Find | the newest camera frame, back to back, in the SAM 3 child | ~1.2 s each, hidden |
+| Find | on click | SAM 3 text + mask decoder on the newest encoded frame, EdgeTAM starts | ~0.3-0.4 s (1.5 s with no encoded frame yet) |
+| 3D shell | first frame after Find | DepthPro2-S metric depth + focal length, mesh, PnP features | ~0.25-0.5 s |
+| Track | every frame | EdgeTAM crop @ 512 (mask) + LK/PnP pose + GPU mesh render + triplanar texture | ~55 + ~11 ms |
+| Grow | when >= 2% of the mask is untextured | DepthPro2-S on that frame (child process, tracking continues), stitched onto the model at the seam, meshed, merged | ~0.12 s depth + ~15 ms stitch, lands 2 frames later |
+
+About 11-12 fps end to end (75 ms round trip, median), EdgeTAM being most of it.
+
+## Surface growth (`fast_grow.py`)
+
+Experiment 12 (`coreml_exp12.py`) grows the shell every 5 frames with ICP-aligned depth behind a
+fitness gate; on turning objects the gate rejected almost every update, so new sides stayed bare
+(coverage fell to ~50% on car-roundabout). Fast grow instead:
+
+1. asks for depth only when part of the mask is untextured, and never waits for it;
+2. maps the new depth onto the model's depth with a robust scale (+ shift when better) fitted where they
+   overlap, then spreads the leftover difference at the seam into the new region, so the new piece meets
+   the old surface without a step (no ICP: PnP owns the pose);
+3. meshes the new pixels at stride 2 in object coordinates and merges them; the triplanar texture is a
+   function of object position, so the new piece is textured at once, continuous with the old one;
+4. fills thin gaps (the outline, and new surface in the ~0.15 s before its mesh lands) by extrapolating
+   object coordinates from the nearest textured pixel;
+5. keeps relocalization keyframes every ~10 degrees of turn, and if PnP stays lost for 0.6 s while the
+   object is in view, rebuilds the shell from the current frame (the texture re-anchors instead of
+   staying off).
+
+Replays with ground-truth masks and 12 fps pacing (`bench_grow.py`), share of the mask textured:
+
+| Clip | Exp 12 (mean / last 10 frames) | Fast grow | 3D ms/frame median (Exp 12 / fast grow) |
+|---|---|---|---|
+| car-roundabout (turning car) | 0.87 / 0.57 | 1.00 / 1.00 | 58 / 34 |
+| car-shadow | 0.70 / 0.55 | 1.00 / 1.00 | 35 / 28 |
+| synthetic turntable (spinning blob) | 0.72 / 0.42 | 1.00 / 1.00 (mesh alone 0.93-0.97) | 37 / 30 |
+
+Live through the server (`replay_client.py`, SAM 3 + EdgeTAM masks), a hand-held mug turning
+(`tmt/dl_mugIII_s1`, 520 frames): 98% coverage on average, one PnP loss as the mug turned, re-anchored
+after 13 frames.
+
+Limits: rigid objects only (a twirling dancer or a bike rider loses PnP with either method); PnP's
+distance along the view ray is weakly constrained for far, flat-on objects (the car at ~13 m), so the
+stitch residual grows there; a re-anchor restarts the texture placement.
+
+## Tools
+
+```bash
+.venv/bin/python realtime_tracking/live/bench_grow.py --method fastgrow --clip car-roundabout --texture numbers --save out/
+.venv/bin/python realtime_tracking/live/bench_grow.py --method exp12 --clip synthetic/asymmetric_turntable_seed0
+.venv/bin/python realtime_tracking/live/replay_client.py --clip tmt/dl_mugIII_s1 --prompt "a mug" --step 2 --idle 3
+.venv/bin/python -m pytest realtime_tracking/live/test_fast_grow.py
+```
+
+`bench_grow.py` runs only the 3D part on a clip (DAVIS, `synthetic/<clip>` or `tmt/<clip>` under
+`geometry/data`); `replay_client.py` drives a running server over its WebSocket like the page does.
+
+Server flags: `--depth-model depthpro2_b` (slightly better depth, ~0.13 s), `--wrap exp12` (needs
+`coremltools` and the Core ML model below), `--detector efficientsam3` (see the parent README).
+
+## Experiment 12 with Core ML depth (optional)
+
+Selectable in the page's Wrap menu when `coremltools` is installed and the model is present:
+
+```bash
+.venv-demo/bin/hf download apple/coreml-depth-anything-v2-small \
+  --local-dir realtime_tracking/data \
+  --include 'DepthAnythingV2SmallF16.mlpackage/*'
+```
+
+The Core ML model is Apple's Apache-2.0 Depth Anything V2 Small; `DEPTH_COREML_MODEL` points elsewhere.
+Its "Depth Pro" first-frame option starts Depth Pro in a new process on every Find (~6 s on an M4 Pro,
+~13 s on an M3 Pro; keep the object still).

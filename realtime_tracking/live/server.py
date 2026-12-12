@@ -1,11 +1,16 @@
-"""Live camera demo: describe an object, SAM 3 (or EfficientSAM3) finds it, EdgeTAM (crop @ 512) follows it, the
-browser wraps a texture on the mask.
+"""Live camera demo: describe an object, SAM 3 (or EfficientSAM3) finds it, EdgeTAM (crop @ 512) follows it,
+and a 3D shell (PnP + depth) carries a triplanar texture that grows onto newly seen sides.
 
-    python realtime_tracking/live/server.py          # then open http://localhost:8765
+    python realtime_tracking/live/server.py          # then open http://localhost:8766
+
+Models load as soon as the server starts, in parallel: SAM 3 and the depth model (DepthPro2-S by
+default) each in a child process (``models_proc.py``), EdgeTAM in this process. The page shows the
+progress and is usable when the slowest one is ready.
 
 The browser sends one JPEG at a time and waits for the answer, so frames never queue up: the
-displayed rate is exactly how fast this Mac can track. All GPU work runs on one worker thread
-(MPS is not safe to drive from several threads).
+displayed rate is exactly how fast this Mac can track. EdgeTAM and the 3D wrap run on one worker
+thread (MPS is not safe to drive from several threads of a process); depth for surface growth
+runs in its child process while tracking continues (``fast_grow.py``).
 """
 
 from __future__ import annotations
@@ -40,23 +45,92 @@ from tracking.methods import EdgeTamTracker, Sam3Detector  # noqa: E402
 from mesh_wrap import HybridWarp, encode_uv  # noqa: E402
 from shape_wrap import CylinderWrap, shape_for  # noqa: E402
 from torso_wrap import DepthModel, ShoulderYaw, TorsoWrap  # noqa: E402
+from depth_service import AsyncDepth, ChildDepth  # noqa: E402
+from fast_grow import LiveFastGrow  # noqa: E402
+from models_proc import ModelProcess  # noqa: E402
 
 KEEP_RECENT = 16  # EdgeTAM uses the last 7 tracked frames; older ones are dropped so memory stays flat
+WRAPS = {"fastgrow": "Fast grow (DepthPro2)", "exp12": "Experiment 12 (Core ML depth)"}
+
+
+PRE_ENCODE_EVERY_S = 0.25  # while waiting for Find, encode the newest frame this often (back to back in practice)
+PRE_ENCODE_MAX_AGE_S = 2.5  # Find uses a pre-encoded frame at most this old
+
+
+class ChildDetector:
+    """SAM 3 / EfficientSAM3 in its child process.
+
+    While nothing is tracked, ``pre_encode`` keeps SAM 3's image encoding of a recent frame
+    ready (in the child, on a thread of its own here), so Find only runs the text and mask
+    decoder on it: ~0.3 s plus whatever is left of the encode in flight, instead of a whole
+    ~1.4 s detection. The Find mask then belongs to that (slightly older) frame, which is
+    the one tracking starts from."""
+
+    def __init__(self, proc: ModelProcess):
+        self.proc = proc
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pre-encode")
+        self.latest = None    # (encoding id, frame, time)
+        self.inflight = None  # Future of the encode in flight
+
+    @property
+    def split(self) -> bool:
+        return bool(self.proc.info.get("split"))
+
+    def pre_encode(self, frame) -> None:
+        if not self.split or (self.inflight is not None and not self.inflight.done()):
+            return
+        if self.latest is not None and time.time() - self.latest[2] < PRE_ENCODE_EVERY_S:
+            return
+        self.inflight = self.pool.submit(self._encode, frame.copy())
+
+    def _encode(self, frame):
+        r = self.proc.call("encode", frame)
+        self.latest = (r["id"], frame, time.time())
+
+    def detect(self, frame, prompt):
+        """(masks, scores, seconds, the frame they belong to)."""
+        if self.split:
+            if self.inflight is not None:
+                try:
+                    self.inflight.result()
+                except Exception as e:  # noqa: BLE001 - fall back to a full detection
+                    print(f"pre-encode failed: {e}", flush=True)
+            latest, self.latest = self.latest, None
+            if latest is not None and time.time() - latest[2] <= PRE_ENCODE_MAX_AGE_S:
+                masks, scores, secs = self.proc.call("decode", latest[0], prompt)
+                return masks, scores, secs, latest[1]
+        masks, scores, secs = self.proc.call("detect", frame, prompt)
+        return masks, scores, secs, frame
+
+
+def exp12_available() -> bool:
+    try:
+        import coremltools  # noqa: F401
+        from coreml_exp12 import MODEL
+        return MODEL.exists()
+    except Exception:  # noqa: BLE001 - optional path
+        return False
 
 
 class Engine:
     def __init__(self, size: int, crop: bool, detector: str, wrap3d: bool = False, shapes: bool = False,
-                 exp5: bool = False, depthpro: bool = False):
+                 exp5: bool = False, depthpro: bool = False, depth_model: str = "depthpro2_s",
+                 wrap: str = "fastgrow", progress: dict | None = None):
+        t_boot = time.perf_counter()
+        self.progress = progress if progress is not None else {}
         self.device = choose_device()
         if detector == "auto":
             detector = "efficientsam3" if sys.version_info >= (3, 12) and (HERE.parent / "data" / "es3_weights").exists() else "sam3"
         self.detector_name = "EfficientSAM3" if detector == "efficientsam3" else "SAM 3"
-        print(f"loading {self.detector_name} and EdgeTAM@{size}{' crop' if crop else ''} on {self.device} ...", flush=True)
-        if detector == "efficientsam3":
-            from efficient_sam3 import EfficientSam3Detector
-            self.sam3 = EfficientSam3Detector(self.device)
-        else:
-            self.sam3 = Sam3Detector(self.device)
+        # the detector and the depth model load in their own processes while EdgeTAM loads here
+        self.progress.update({self.detector_name: "loading", "depth": "loading", "EdgeTAM": "loading"})
+        det_proc = ModelProcess("detector", detector)
+        self.depth_proc = ModelProcess("depth", depth_model)
+        self.depth3d = AsyncDepth(ChildDepth(self.depth_proc, depth_model))
+        print(f"loading {self.detector_name}, {depth_model} (child processes) and EdgeTAM@{size}"
+              f"{' crop' if crop else ''} on {self.device} ...", flush=True)
+        self.sam3 = ChildDetector(det_proc)
+        t = time.perf_counter()
         self.edgetam = EdgeTamTracker(self.device, size=size)
         self.tracker = CropTracker(self.edgetam) if crop else self.edgetam
         # front-facing default: homography for overall motion + mesh for local bending. Scored on
@@ -75,36 +149,51 @@ class Engine:
         self.shape = "none"  # "cylinder" when the prompt names a bottle, can, cup, ...
         self.label = False   # True for photos and gradients: wrap once instead of tiling
         self.texture = None  # RGB uint8, sent by the browser; the 3D wrap samples it here
-        self.live3d = None
-        # teammates' 3D-shell experiments (Exp 3 / 5 / 12), picked in the page's Wrap menu
-        self.method = "exp12"
-        if not wrap3d:
+        # 3D wraps, picked in the page's Wrap menu (from the next Find): fast grow (default) and,
+        # when coremltools and its model are installed, teammates' Core ML Experiment 12
+        self.wraps = {"fastgrow": LiveFastGrow(self.depth3d)}
+        if exp12_available():
             from coreml_exp12 import CoreMLExp12
-            self.live3d = CoreMLExp12()
+            self.wraps["exp12"] = CoreMLExp12()
         if wrap3d and (HERE.parent / "data" / "sf3d_venv").exists() and (HERE.parent / "data" / "geometry_ref").exists():
             from wrap3d_live import Live3D
-            self.live3d = Live3D()
+            self.wraps["sf3d"] = Live3D()
             print("3D wrap on: after Find, a full mesh is built in the background", flush=True)
+        self.method = wrap if wrap in self.wraps else "fastgrow"
         self.frame_idx = 0
         self.tracking = False
         self._warm_up()
+        self.progress["EdgeTAM"] = f"ready ({time.perf_counter() - t:.1f} s)"
+        for name, proc in ((self.detector_name, det_proc), ("depth", self.depth_proc)):
+            proc.ready.wait()
+            if proc.error:
+                self.progress[name] = f"failed: {proc.error}"
+                raise RuntimeError(f"{name} failed to load: {proc.error}")
+            self.progress[name] = f"ready ({proc.info['load_s']:.1f} s)"
+        self.depth3d.ready.wait()
+        self.boot_s = time.perf_counter() - t_boot
+        print(f"ready in {self.boot_s:.1f} s: {self.progress}", flush=True)
+
+    @property
+    def live3d(self):
+        return self.wraps.get(self.method)
 
     def _warm_up(self):
         frame = np.zeros((480, 640, 3), np.uint8)
         frame[160:320, 240:400] = 200
         with torch.inference_mode():
-            self.sam3.detect(frame, "square")
             m = np.zeros(frame.shape[:2], bool)
             m[160:320, 240:400] = True
             self.tracker.start(0, frame, mask=m)
             for i in range(1, 4):
                 self.tracker.step(i, frame)
-        print("ready", flush=True)
 
     def find(self, frame: np.ndarray, prompt: str) -> dict:
         """SAM 3 on this frame; the best-scoring instance starts a fresh track."""
         with torch.inference_mode():
-            masks, scores, secs = self.sam3.detect(frame, prompt)
+            t_det = time.perf_counter()
+            masks, scores, _, frame = self.sam3.detect(frame, prompt)
+            secs = time.perf_counter() - t_det  # including the wait for an encode in flight
             if len(masks) == 0:
                 self.tracking = False
                 return {"found": False, "sam3_ms": secs * 1000}
@@ -113,7 +202,7 @@ class Engine:
             mask, start_s = self.tracker.start(0, frame, mask=masks[i])
         # one algorithm for every object (the hybrid); the shape templates are opt-in experiments
         self.shape = shape_for(prompt) if self.shapes else "none"
-        if self.method == "exp12":
+        if self.method in self.wraps:
             pass
         elif self.shape in ("cylinder", "torso"):
             self.wrapper.start(frame, mask)
@@ -122,14 +211,13 @@ class Engine:
             depth = self.depth(frame, mask.shape) if self.curve else None
             self.depth_ms = (time.perf_counter() - t_d) * 1000
             self.mesh.start(frame, mask, depth)
-        if self.live3d is not None and (self.method in ("exp3", "exp5", "exp12") or not hasattr(self.live3d, "variant")):
-            if hasattr(self.live3d, "variant"):
-                self.live3d.variant = self.method
+        for name, w in self.wraps.items():
+            if name != self.method:
+                w.reset()
+        if self.live3d is not None:
             self.live3d.start(frame, mask)
-        elif self.live3d is not None:
-            self.live3d.reset()
         self.tracking = True
-        return {"uv": None if self.method == "exp12" else (self.wrapper.uv_map(self.label) if self.shape in ("cylinder", "torso") else self.mesh.uv_map()), "shape": self.shape, "found": True, "score": float(scores[i]), "count": int(len(masks)),
+        return {"uv": None if self.method in self.wraps else (self.wrapper.uv_map(self.label) if self.shape in ("cylinder", "torso") else self.mesh.uv_map()), "shape": self.shape, "found": True, "score": float(scores[i]), "count": int(len(masks)),
                 "sam3_ms": secs * 1000, "start_ms": start_s * 1000, "mask": mask}
 
     def step(self, frame: np.ndarray) -> dict:
@@ -142,7 +230,7 @@ class Engine:
         t1 = time.perf_counter()
         depth_ms = 0.0
         res_extra = {}
-        if self.method == "exp12":
+        if self.method in self.wraps:
             uv = None
         elif self.shape in ("cylinder", "torso"):
             self.wrapper.step(frame, mask)
@@ -224,17 +312,19 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
     loop = asyncio.get_running_loop()
     ws = web.WebSocketResponse(max_msg_size=8 * 1024 * 1024)
     await ws.prepare(request)
-    await ws.send_str(json.dumps({"type": "loading"}))
-    async with request.app["engine_lock"]:
-        if request.app["engine"] is None:
-            try:
-                request.app["engine"] = await loop.run_in_executor(pool, lambda: Engine(512, True, "sam3"))
-            except Exception as exc:
-                await ws.send_str(json.dumps({"type": "error", "message": str(exc)}))
-                await ws.close()
-                return ws
-    engine: Engine = request.app["engine"]
-    await ws.send_str(json.dumps({"type": "hello", "detector": engine.detector_name}))
+    fut = request.app["engine_future"]
+    while not fut.done():  # models load at server start; show their progress meanwhile
+        await ws.send_str(json.dumps({"type": "loading", "progress": request.app["progress"],
+                                      "elapsed": round(time.time() - request.app["t_start"], 1)}))
+        await asyncio.wait([fut], timeout=0.5)
+    if fut.exception() is not None:
+        await ws.send_str(json.dumps({"type": "error", "message": f"Models failed to load: {fut.exception()}"}))
+        await ws.close()
+        return ws
+    engine: Engine = fut.result()
+    await ws.send_str(json.dumps({"type": "hello", "detector": engine.detector_name, "boot_s": round(engine.boot_s, 1),
+                                  "progress": request.app["progress"], "wrap": engine.method,
+                                  "wraps": {k: WRAPS.get(k, k) for k in engine.wraps}}))
     prompt = None  # set by a "find" message; the next frame goes to SAM 3
     rec = None     # folder while recording: every frame (as sent) + mask + reply, for offline replay
     engine.tracking = False
@@ -245,8 +335,8 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                 prompt = cmd["prompt"].strip()
             elif cmd.get("type") == "stop":
                 prompt, engine.tracking = None, False
-                if engine.live3d is not None:
-                    engine.live3d.reset()
+                for w in engine.wraps.values():
+                    w.reset()
             elif cmd.get("type") == "record":
                 if cmd.get("on"):
                     rec = HERE.parent / "data" / "live_rec" / time.strftime("%Y%m%d-%H%M%S")
@@ -258,11 +348,12 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     rec = None
             elif cmd.get("type") == "curve":
                 engine.curve = bool(cmd.get("on"))
-            elif cmd.get("type") == "depthmodel":  # 3D options' depth at Find: dav2 | depthpro (next Find)
-                if engine.live3d is not None and hasattr(engine.live3d, "use_depth"):
-                    engine.live3d.use_depth(cmd.get("value", "dav2"))
-            elif cmd.get("type") == "method":  # Wrap menu: hybrid | box | exp3 | exp5 | exp12 (next Find)
-                engine.method = "exp12"
+            elif cmd.get("type") == "depthmodel":  # Exp 12's depth at Find: dav2 | depthpro (next Find)
+                if "exp12" in engine.wraps:
+                    engine.wraps["exp12"].use_depth(cmd.get("value", "dav2"))
+            elif cmd.get("type") == "method":  # Wrap menu: fastgrow | exp12 (next Find)
+                if cmd.get("value") in engine.wraps:
+                    engine.method = cmd["value"]
             elif cmd.get("type") == "extend":
                 engine.mesh.extend = bool(cmd.get("on"))
             elif cmd.get("type") == "depth":
@@ -292,6 +383,7 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
             prompt = None
         elif engine.tracking:
             res = await loop.run_in_executor(pool, engine.step, frame)
+            t_enc = time.perf_counter()
             reply = {"type": "track", "track_ms": round(res["track_ms"]), "mesh_ms": round(res["mesh_ms"]),
                      "shape": res.get("shape"), "depth_ms": round(res.get("depth_ms", 0)),
                      **{k: res[k] for k in ("pose_ms", "pose_ok", "turn_deg", "model") if k in res}}
@@ -303,7 +395,9 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     ok, buf = cv2.imencode(".png", cv2.cvtColor(res["layer"], cv2.COLOR_RGBA2BGRA),
                                            [cv2.IMWRITE_PNG_COMPRESSION, 1])
                     reply["layer"] = base64.b64encode(buf).decode()
+            reply["encode_ms"] = round((time.perf_counter() - t_enc) * 1000)
         else:
+            engine.sam3.pre_encode(frame)  # so the next Find only has to decode
             res, reply = {}, {"type": "idle"}
         if "mask" in res:
             reply["mask"], reply["box"] = encode_mask(res["mask"])
@@ -363,11 +457,22 @@ def main():
     p.add_argument("--sf3d", action="store_true", help="also build a full SF3D mesh after Find (slow, ~60 s)")
     p.add_argument("--detector", choices=["auto", "sam3", "efficientsam3"], default="auto",
                    help="auto = EfficientSAM3 when run from its Python 3.12 env with weights present, else SAM 3")
+    p.add_argument("--depth-model", default="depthpro2_s",
+                   help="fast grow's depth (metric + focal): depthpro2_s (~0.11 s), depthpro2_b (~0.13 s), "
+                        "dav2_metric_indoor_small (no focal: 60 degree guess)")
+    p.add_argument("--wrap", choices=list(WRAPS), default="fastgrow", help="3D wrap at start (the page can switch)")
     args = p.parse_args()
     app = web.Application(client_max_size=300 * 1024 * 1024)
-    app["engine"] = None
-    app["engine_lock"] = asyncio.Lock()
     app["pool"] = ThreadPoolExecutor(max_workers=1)
+    app["progress"] = {}
+    app["t_start"] = time.time()
+
+    async def boot(app):  # load the models now, not when the first page connects
+        loop = asyncio.get_running_loop()
+        app["engine_future"] = loop.run_in_executor(app["pool"], lambda: Engine(
+            args.size, not args.no_crop, args.detector, shapes=args.shapes, depth_model=args.depth_model,
+            wrap=args.wrap, progress=app["progress"]))
+    app.on_startup.append(boot)
     app.router.add_get("/", index)
     app.router.add_get("/ws", ws_handler)
     app.router.add_post("/recording", save_video)

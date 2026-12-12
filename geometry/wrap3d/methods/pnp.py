@@ -80,6 +80,7 @@ from ..depth import MODEL_IDS, rescale_depth_to_focal
 from ..features import LKTracker
 from ..groundtruth.mesh_projection import REL_TOL, depth_test
 from ..mesh import Mesh, attach_uv_ref, mesh_from_depth
+from ..gl import make_renderer
 from ..render import Open3DRaycastRenderer, RenderOutput
 from ..texture import triplanar_placement
 from .base import InitData, WrapOutput
@@ -228,7 +229,7 @@ class PnPMethod:
         self.holdout = holdout
         self.seed = seed
         self.tracker = tracker or LKTracker(max_corners=self.n_features[1])
-        self.renderer = renderer or Open3DRaycastRenderer()
+        self.renderer = renderer or make_renderer()
         self.redetect_frac = redetect_frac
 
     # --- initialization -----------------------------------------------------------
