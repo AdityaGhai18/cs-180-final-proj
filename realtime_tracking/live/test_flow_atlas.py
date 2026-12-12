@@ -85,6 +85,20 @@ class FlowAtlasTest(unittest.TestCase):
         err = np.linalg.norm(uv[inner] - linear_uv()[inner], axis=-1)
         self.assertLess(np.median(err), 0.02)
 
+    def test_a_still_object_stops_sliding_within_a_few_frames(self):
+        """After motion the drawn texture may lag the model; once the object is held still it
+        must settle in a few frames, not visibly glide into place (0.15 a frame took ~1 s)."""
+        a = fa.FlowAtlas()
+        f, m = scene()
+        trust = np.where(m, 1.0, 0.0).astype(np.float32)
+        run(a, f, m, linear_uv(), trust)
+        a.prev_uv = a.prev_uv + 0.2  # lagging a fifth of a tile
+        for _ in range(3):
+            uv = run(a, f, m, linear_uv(), trust)
+        inner = cv2.erode(m.astype(np.uint8), np.ones((21, 21))) > 0
+        err = np.linalg.norm(uv[inner] - linear_uv()[inner], axis=-1)
+        self.assertLess(np.median(err), 0.03)
+
     def test_unconfirmed_coordinates_snap_to_the_model(self):
         """Gap-filled coordinates (a guess) move to a now-trusted model at once; confirmed ones
         only follow it slowly (the model jitters with the pose)."""
@@ -101,7 +115,9 @@ class FlowAtlasTest(unittest.TestCase):
             uv = run(a, f, m, linear_uv(), trust)
             errs[confirmed] = np.median(np.linalg.norm(uv[inner] - linear_uv()[inner], axis=-1))
         self.assertLess(errs[False], 0.03)
-        self.assertGreater(errs[True], 0.3)  # 0.42 off, moved ~15% of the way
+        expect = 0.3 * np.sqrt(2) * (1 - fa.MODEL_WEIGHT)  # moved MODEL_WEIGHT of the way
+        self.assertGreater(errs[True], 0.5 * expect)
+        self.assertGreater(errs[True], 2 * errs[False])
 
     def test_without_a_model_the_coordinates_are_carried(self):
         """Pose lost: no model at all this frame, the texture still moves with the image."""

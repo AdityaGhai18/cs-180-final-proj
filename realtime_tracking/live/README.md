@@ -138,10 +138,13 @@ motion keeps consistent. That fit takes hours, so the demo uses a live stand-in:
   smoothness terms.
 - Where the model can be trusted (facing the camera, locally smooth, not at the outline), coordinates are
   pulled toward the model's along-the-surface coordinates. A pixel the model has already confirmed is
-  pulled slowly (15% a frame, so pose jitter doesn't show). A pixel whose coordinates are still a guess
-  from the gap fill snaps to the model at once (surface turning into view on a turntable).
+  pulled 70% of the way each frame. A pixel whose coordinates are still a guess from the gap fill
+  snaps to the model at once (surface turning into view on a turntable). The pull was 15% at first,
+  to hide pose jitter, but on a hand-held mug the texture then lagged the model while it moved and
+  visibly slid into place for about a second once it was held still (0.19 of a pattern repeat over
+  16 still frames; 0.03 at 70%, the same as the model alone). The model's jitter turned out small.
 
-On the cap recording, motion-compensated flicker fell from 39 to 28 (grey levels, 0-255) and the
+On the cap recording, motion-compensated flicker fell from 39 to 28 at the 15% pull (33 at 70%; grey levels, 0-255) and the
 checker now follows the bill; under the bill, where the cap was first seen edge-on, it is still messy.
 The step costs ~10 ms a frame. **Details -> Follow the image's motion** on the page (and
 `bench_grow.py --no-atlas`) turns it off for comparison.

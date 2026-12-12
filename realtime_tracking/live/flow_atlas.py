@@ -26,9 +26,11 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-MODEL_WEIGHT = 0.15   # confirmed pixels: this share of the gap to a trusted model closed per frame (low:
-                      # the model jitters with the pose; this follows it over ~1 s without the jitter).
-                      # Unconfirmed ones (gap-filled, or carried from such) snap to it at once.
+MODEL_WEIGHT = 0.7    # confirmed pixels: this share of the gap to a trusted model closed per frame.
+                      # (0.15 hid a little pose jitter, but after the object moved, the texture lagged
+                      # the model and then visibly slid into place for ~1 s once it was held still:
+                      # 0.19 tile of drift on a still mug vs 0.03 now.) Unconfirmed ones (gap-filled,
+                      # or carried from such) snap to it at once.
 FACING_LO, FACING_HI = 0.35, 0.7   # model trust ramps from 0 to 1 between these view cosines
 ROUGH_TILES = 0.08    # model coordinates this far (texture tiles) from their local mean: shards
 OUTLINE_PX = 8        # model trust ramps up over this many pixels in from the outline
