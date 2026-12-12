@@ -105,14 +105,30 @@ triplanar` draws the old mapping for comparison.
 the 3D texture repeats 3 times across the object instead of 4: about 2.7x bigger than before. Fine
 detail flickered and made every small wrapping error stand out.
 
-**Known limit: a patchwork band after a long turn.** Turning an object far past its first view can leave
-a band of overlapping, mismatched strips. The cause is tracking, not the texture: when the depth model
-gets an object's shape too flat (the synthetic turntable is placed at ~2.7 m instead of 0.6 m but keeps
-its front-to-back relief, so it is ~4x too flat), turning it barely changes its outline, and the tracker
-measures only ~40% of the real turn (25 vs 60 degrees by the end). Each grown piece is then attached at
-the wrong angle and they cross. Coordinates by 3D direction around the object's centre, rebuilding
-surface from better views, and carving surface that disagrees with fresh depth were all tried; none
-helps while the geometry itself is misplaced.
+**The camera's focal length decides the shape.** Depth is turned into 3D with the camera's focal length.
+Depth Pro guesses one per frame, but a wrong guess stretches the object front-to-back by guess/true, and a
+model that is too deep makes every turn look smaller to the tracker: new sides then get attached at the
+wrong angle and cross each other (the patchwork band after a long turn). On the synthetic clips the guess
+was ~2x too long (29-35 degrees of view instead of 56); on real footage it also ran narrow (car 31, mug
+52-55 degrees). So the demo now uses a field of view instead (default 60 degrees, a typical laptop webcam;
+**Details -> Camera field of view** on the page, applies at the next Find) and rescales Depth Pro's depth
+to it, for the first surface and for growth.
+
+| synthetic turntable, 60 degree turn | tracked turn | mean rotation error |
+|---|---|---|
+| asymmetric object, guessed focal | 25.9 deg | 18.6 deg |
+| asymmetric object, true focal | 60.4 deg | 1.5 deg |
+| cylinder, guessed focal | 10.3 deg | 19.4 deg |
+| cylinder, true focal | 66.6 deg | 3.0 deg |
+
+With the true focal the checker stays one pattern all the way round; a thin seam can remain. If the wrap
+still looks stretched or turns too little/too much on your camera, try 50 or 70-80 degrees.
+`bench_grow.py --fov clip|auto|<degrees>` picks it for a replay (`clip`: the clip's own K when it has one).
+
+**Distance.** Moving the object up to ~2x closer is tracked within 1% of its true size (simulated by
+zooming into a frame), and the pattern grows with it. To look into a case where it does not, press
+**Record** on the page: besides the video on the Desktop, the server now saves the camera frames and masks
+to `realtime_tracking/data/live_rec/<time>/`, which `bench_grow.py --clip live_rec/<time>` replays.
 
 ## Clean texture at the edges (`live_texture.py`)
 

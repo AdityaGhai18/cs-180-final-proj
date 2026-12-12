@@ -46,6 +46,13 @@ def _clip_files(name: str, obj: int):
         d = GEOMETRY_DATA / name
         return [(p, lambda p=p: cv2.imread(str(d / "mask" / p.name), cv2.IMREAD_GRAYSCALE) > 127)
                 for p in sorted((d / "rgb").glob("*.png"))]
+    if name.startswith("live_rec/"):  # the page's Record: camera frames + the server's masks
+        d = ROOT / "realtime_tracking" / "data" / name
+        files = sorted(d.glob("[0-9]*.jpg"))
+        has = [p.with_name(p.stem + "_mask.png").exists() for p in files]
+        start = has.index(True) if True in has else 0  # from Find on
+        return [(p, (lambda p=p: cv2.imread(str(p.with_name(p.stem + "_mask.png")), cv2.IMREAD_GRAYSCALE) > 127)
+                 if h else None) for p, h in zip(files[start:], has[start:])]
     if name.startswith("tmt/"):
         clip = name.split("/", 1)[1]
         return [(p, None) for p in sorted((GEOMETRY_DATA / "tmt" / clip / clip).glob("*.jpg"))]
@@ -69,7 +76,14 @@ def load_clip(name: str, obj: int = 1, width: int | None = None, step: int = 1, 
     return frames, masks
 
 
-def make_wrapper(method: str, depth: str):
+def clip_focal(name: str) -> float | None:
+    """The clip's true focal length (px) when it has one (synthetic clips' K.json)."""
+    import json
+    path = GEOMETRY_DATA / name / "K.json"
+    return float(json.loads(path.read_text())["fx"]) if path.exists() else None
+
+
+def make_wrapper(method: str, depth: str, fov: str = "clip", clip: str = ""):
     if method == "exp12":
         from coreml_exp12 import CoreMLExp12
         from wrap3d.depth import DepthModel
@@ -85,13 +99,17 @@ def make_wrapper(method: str, depth: str):
         return w
     from fast_grow import LiveFastGrow
     from depth_service import AsyncDepth, InProcessDepth
-    return LiveFastGrow(AsyncDepth(InProcessDepth(depth)))
+    focal = clip_focal(clip) if fov == "clip" else None
+    hfov = None if fov == "auto" else (float(fov) if fov not in ("clip",) else 60.0)
+    return LiveFastGrow(AsyncDepth(InProcessDepth(depth)), focal_px=focal, hfov_deg=hfov)
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--method", default="fastgrow", choices=["fastgrow", "exp12"])
     p.add_argument("--clip", default="car-roundabout")
+    p.add_argument("--fov", default="clip", help="camera focal: 'clip' (the clip's own K when it has "
+                   "one, else 60 deg), 'auto' (Depth Pro's guess) or a horizontal field of view in degrees")
     p.add_argument("--obj", type=int, default=1)
     p.add_argument("--fps", type=float, default=12.0)
     p.add_argument("--width", type=int, default=None, help="resize frames to this width")
@@ -127,7 +145,7 @@ def main():
     else:
         tex = cv2.cvtColor(cv2.imread(str(ROOT / "data" / "textures" / "procedural_orange_peel.png")),
                            cv2.COLOR_BGR2RGB)
-    w = make_wrapper(args.method, args.depth)
+    w = make_wrapper(args.method, args.depth, args.fov, args.clip)
     if args.legacy_texture:
         w.clean_texture = False
     if args.mapping:

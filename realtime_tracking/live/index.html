@@ -34,6 +34,8 @@ details.info[open]{width:260px}
 details.info dl{margin:0;padding:0 12px 10px;display:grid;grid-template-columns:auto 1fr;gap:4px 12px}
 details.info dt{color:var(--mute)}details.info dd{margin:0;font-weight:600;overflow-wrap:anywhere}
 details.info .timing{padding:0 12px 10px;font-size:13px}
+details.info .fov{display:grid;gap:4px;padding:0 12px 8px;font-size:13px}
+details.info select{min-height:32px;padding:4px 8px}
 @media (max-width:760px){.view{grid-template-columns:1fr}details.info[open]{width:auto}}
 .tex{display:flex;flex-wrap:wrap;gap:8px}
 .tex button{padding:0;width:56px;height:56px;overflow:hidden}
@@ -75,7 +77,13 @@ video{display:none}
   <dt>3D per frame</dt><dd id="dMs">–</dd>
   <dt>Round trip</dt><dd><span id="rtt">–</span> ms</dd>
   <dt>Tracker</dt><dd><span id="tms">–</span> ms</dd>
+  <dt>Camera view</dt><dd id="dFov">–</dd>
  </dl>
+ <label class="mute fov">Camera field of view <select id="fov">
+  <option value="50">50° (narrow webcam)</option><option value="60" selected>60° (typical laptop webcam)</option>
+  <option value="70">70°</option><option value="80">80° (wide webcam)</option>
+  <option value="auto">Auto (depth model's guess)</option></select></label>
+ <p class="mute timing">The 3D shape depends on this: a wrong value stretches or flattens the object and makes turns look smaller or bigger. Applies on the next Find.</p>
  <p class="mute timing" id="timing"></p>
  <span hidden><span id="shapeName"></span><b id="mms"></b><b id="dms"></b><b id="pose"></b><b id="sms"></b><b id="w3d"></b></span>
 </details>
@@ -218,7 +226,7 @@ async function onReply(ev){
 }
 function connect(){
  ws=new WebSocket(`ws://${location.host}/ws`);
- ws.onopen=()=>{$('err').hidden=true;busy=false;sendTexture();sendExtend();sendCurve();sendMethod();sendDepth();sendFrame()};
+ ws.onopen=()=>{$('err').hidden=true;busy=false;sendTexture();sendExtend();sendCurve();sendMethod();sendDepth();sendFov();sendFrame()};
  ws.onmessage=onReply;
  ws.onclose=()=>{state='idle';mask=null;box=null;uv=null;$('err').hidden=false;$('err').textContent='Lost the connection to the server. Reconnecting…';setTimeout(connect,1500)};
 }
@@ -242,14 +250,15 @@ function show3d(w){
  else if(w.status==='ready'&&Object.values(say).includes($('found').textContent))$('found').textContent='';
  if(w.method)set('dMethod',`${w.method}${w.depth?` with ${w.depth}`:''}`);
  if(w.status==='ready'){
-  set('dReady',`${w.ready_s} s`);set('dMs',`${w.ms} ms`);
+  set('dReady',`${w.ready_s} s`);
+  if(w.fov)set('dFov',`${w.fov}°${w.fov_guess?` (depth model guessed ${w.fov_guess}°)`:''}`);set('dMs',`${w.ms} ms`);
   set('dCover',w.coverage!==undefined?`${Math.round(w.coverage*100)}%`:null);
   set('dGrown',`${w.extended||0}×${w.faces?` (${Math.round(w.faces/1000)}k faces)`:''}${w.reanchored?`, re-anchored ${w.reanchored}×`:''}${w.lost_frames?`, ${w.lost_frames} lost frames`:''}`);
  }
 }
 let recorder=null,recordingStream=null,recordedChunks=[];
 $('rec').onclick=()=>{
- if(recorder&&recorder.state==='recording'){recorder.stop();$('rec').disabled=true;$('rec').textContent='Saving…';return}
+ if(recorder&&recorder.state==='recording'){ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'record',on:false}));recorder.stop();$('rec').disabled=true;$('rec').textContent='Saving…';return}
  try{
   if(!recordingCanvas.captureStream||!window.MediaRecorder)throw Error('This browser does not support video recording.');
   const format=['video/mp4','video/webm;codecs=vp9','video/webm;codecs=vp8','video/webm'].find(t=>MediaRecorder.isTypeSupported(t));
@@ -267,6 +276,7 @@ $('rec').onclick=()=>{
    }catch(e){$('err').hidden=false;$('err').textContent='Could not save recording: '+e.message}
    recorder=null;recordedChunks=[];$('rec').disabled=false;$('rec').textContent='Record';$('rec').setAttribute('aria-pressed','false');
   };
+  ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'record',on:true}));  // camera frames + masks, for replaying
   recorder.start(1000);$('rec').textContent='Stop recording';$('rec').setAttribute('aria-pressed','true');$('found').textContent='Recording…';
  }catch(e){if(recordingStream)recordingStream.getTracks().forEach(t=>t.stop());recorder=null;$('err').hidden=false;$('err').textContent=e.message}
 };
@@ -276,6 +286,8 @@ const sendMethod=()=>{ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'metho
 $('mode').onchange=()=>{sendMethod();$('modeNote').hidden=state!=='tracking'};
 const sendDepth=()=>ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'depthmodel',value:$('depthModel').value}));
 $('depthModel').onchange=()=>{sendDepth();$('found').textContent='Depth setting applies on the next Find.'};
+const sendFov=()=>ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'fov',value:$('fov').value}));
+$('fov').onchange=()=>{sendFov();if(state==='tracking')$('found').textContent='Camera field of view applies on the next Find.'};
 const sendCurve=()=>ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'curve',on:$('curveOn').checked}));
 $('curveOn').onchange=sendCurve;
 $('depthOn').onchange=e=>ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'depth',on:e.target.checked}));

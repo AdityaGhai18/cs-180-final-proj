@@ -346,6 +346,12 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                 else:
                     print(f"recorded {rec_i if rec else 0} frames to {rec}", flush=True)
                     rec = None
+            elif cmd.get("type") == "fov":  # camera's horizontal field of view in degrees, or "auto" (next Find)
+                v = cmd.get("value")
+                hfov = None if v == "auto" else float(v)
+                for w in engine.wraps.values():
+                    if hasattr(w, "hfov_deg"):
+                        w.hfov_deg = hfov
             elif cmd.get("type") == "curve":
                 engine.curve = bool(cmd.get("on"))
             elif cmd.get("type") == "depthmodel":  # Exp 12's depth at Find: dav2 | depthpro (next Find)

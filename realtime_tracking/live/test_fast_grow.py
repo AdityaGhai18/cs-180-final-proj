@@ -171,5 +171,41 @@ class AsyncDepthTest(unittest.TestCase):
             d.predict(np.zeros((2, 2, 3), np.uint8))
 
 
+class CameraFocalTest(unittest.TestCase):
+    """The camera's focal turns depth into 3D: a wrong one stretches the object front-to-back
+    (Depth Pro's guess was 2x too long on the synthetic clips), so a given field of view wins
+    over the guess and the depth is rescaled to it."""
+
+    def _init(self, **kw):
+        H, W = 48, 64
+        d = AsyncDepth(FakeBackend(delay=0))  # constant depth 2.0 that assumes focal 100
+        w = fg.LiveFastGrow(d, **kw)
+        mask = np.zeros((H, W), bool)
+        mask[8:40, 12:52] = True
+        w.start(np.zeros((H, W, 3), np.uint8), mask)
+        w._init()
+        K = w.method._K
+        z = float(np.median(np.asarray(w.method._mesh.vertices)[:, 2]))
+        d.close()
+        return K, z, w.timings
+
+    def test_field_of_view_beats_the_depth_models_guess(self):
+        K, z, t = self._init(hfov_deg=60.0)
+        f = 32 / np.tan(np.radians(30))
+        self.assertAlmostEqual(K.fx, f, places=3)
+        self.assertAlmostEqual(z, 2.0 * f / 100.0, places=2)  # depth scales with the focal it assumes
+        self.assertEqual(t["fov"], 60.0)
+        self.assertAlmostEqual(t["fov_guess"], np.degrees(2 * np.arctan(32 / 100.0)), places=0)
+
+    def test_auto_uses_the_guess(self):
+        K, z, _ = self._init(hfov_deg=None)
+        self.assertAlmostEqual(K.fx, 100.0)
+        self.assertAlmostEqual(z, 2.0, places=2)
+
+    def test_known_focal(self):
+        K, _, _ = self._init(focal_px=80.0)
+        self.assertAlmostEqual(K.fx, 80.0)
+
+
 if __name__ == "__main__":
     unittest.main()

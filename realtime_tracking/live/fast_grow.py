@@ -8,6 +8,10 @@ job scored 0.33-0.51, so nothing was ever added and coverage fell to 50%.
 
 What this does instead (``FastGrowMethod``), every frame after PnP:
 
+0. **(At Find) the camera's focal length** (``LiveFastGrow``): a given field of view, not Depth
+   Pro's per-frame guess; all depth is rescaled to it. A wrong focal stretches the shape
+   front-to-back, and the tracker then measures turns too small (see the README).
+
 1. **Ask for depth only when there is something to add.** ``uncovered`` = mask pixels the
    model does not reach (slivers along the outline opened away). When it is >= 2% of the
    mask, the frame goes to the depth thread (``depth_service.AsyncDepth``) together with
@@ -49,7 +53,7 @@ import cv2
 import numpy as np
 
 from wrap3d.camera import Intrinsics, invert_pose, rotation_angle_deg, transform
-from wrap3d.depth import DepthResult
+from wrap3d.depth import DepthResult, match_depth_to_K
 from wrap3d.mesh import Mesh, mesh_from_depth
 from wrap3d.methods.base import InitData, WrapOutput
 from wrap3d.methods.memory import MemoryMethod, _keyframe_from_render
@@ -87,6 +91,7 @@ REANCHOR_MIN_PX = 400
 SMOOTH_SIGMA_PX = 2.0       # depth smoothing inside the mask before meshing (per-pixel depth
                             # noise becomes face-normal noise, which streaks the triplanar blend)
 PIECE_SEAM_FRAC = 0.05      # a grown piece's seam mismatch fades out over this x model size
+DEFAULT_HFOV_DEG = 60.0     # camera's horizontal field of view when not told (a typical laptop webcam)
 TILE_REPEATS = 3            # texture tiles across the object's robust size (fewer = bigger pattern)
 
 
@@ -227,7 +232,7 @@ def facing_cos(z: np.ndarray, K: Intrinsics, where: np.ndarray, blur_px: float =
     if blur_px > 0:
         zc = cv2.GaussianBlur(zc, (0, 0), blur_px)
     yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
-    P = np.dstack([(xx - K.cx) / K.fx * zc, (yy - K.cy) / K.fy * zc, zc])
+    P = np.dstack([(xx - K.cx) / K.fx * zc, (yy - K.cy) / K.fy * zc, zc]).astype(np.float32)
     dx = cv2.Sobel(P, cv2.CV_32F, 1, 0, ksize=3)
     dy = cv2.Sobel(P, cv2.CV_32F, 0, 1, ksize=3)
     n = np.cross(dx, dy)
@@ -403,7 +408,7 @@ class FastGrowMethod(MemoryMethod):
                 out.events.append(f"depth_error:{type(res).__name__}")
                 continue
             t0 = time.perf_counter()
-            z_new = np.asarray(res.depth, np.float32)
+            z_new = np.asarray(match_depth_to_K(res, self._K).depth, np.float32)
             z, region, info = stitch_depth(z_new, key["z_model"], key["hit"], key["mask"], self.size)
             ext = None
             if z is not None and region.any():
@@ -528,8 +533,14 @@ class LiveFastGrow:
     variant = "fastgrow"
 
     def __init__(self, depth, fill: bool = True, clean_texture: bool = True,
-                 mapping: str = "surface"):
+                 mapping: str = "surface", hfov_deg: float | None = DEFAULT_HFOV_DEG,
+                 focal_px: float | None = None):
         self.depth = depth
+        # The camera's focal length, which turns depth into 3D. Depth Pro guesses one per
+        # frame, but a wrong guess stretches the object front-to-back by guess/true (2x on
+        # the synthetic clips), and a too-deep model makes every turn look smaller to the
+        # tracker. So: ``focal_px`` when known, else ``hfov_deg``, else (None) Depth Pro's guess.
+        self.focal_px, self.hfov_deg = focal_px, hfov_deg
         self.fill = fill
         # "surface": texture coordinates measured along the surface (``surface_uv``), so the
         # texture wraps around the object; "triplanar": object position seen along 3 axes
@@ -574,11 +585,18 @@ class LiveFastGrow:
     def _init(self) -> None:
         t0 = time.perf_counter()
         d: DepthResult = self.depth.predict(self.frame0)
-        d = dataclasses.replace(d, depth=smooth_depth(np.asarray(d.depth, np.float32), self.mask0))
         h, w = self.mask0.shape
-        focal = float(d.focal_px) if d.focal_px and np.isfinite(d.focal_px) and d.focal_px > 0 \
-            else w / 2 / np.tan(np.radians(30))
-        K = Intrinsics(focal, focal, (w - 1) / 2, (h - 1) / 2, w, h, source=d.model_id)
+        guess = float(d.focal_px) if d.focal_px and np.isfinite(d.focal_px) and d.focal_px > 0 else None
+        if self.focal_px:
+            focal, source = float(self.focal_px), "given"
+        elif self.hfov_deg or guess is None:
+            focal = float(w / 2 / np.tan(np.radians((self.hfov_deg or DEFAULT_HFOV_DEG) / 2)))
+            source = f"{self.hfov_deg or DEFAULT_HFOV_DEG:g} deg view"
+        else:
+            focal, source = guess, d.model_id
+        K = Intrinsics(focal, focal, (w - 1) / 2, (h - 1) / 2, w, h, source=source)
+        d = match_depth_to_K(d, K)  # depth that assumes this focal (scales with it)
+        d = dataclasses.replace(d, depth=smooth_depth(np.asarray(d.depth, np.float32), self.mask0))
         if self.renderer is None:
             self.renderer = _renderer()
         self.method = FastGrowMethod(self.depth, renderer=self.renderer)
@@ -589,7 +607,9 @@ class LiveFastGrow:
         self.method.update(self.frame0, self.mask0, 0.0)
         self.timings.update(method="Fast grow", depth=d.model_id.split("/")[-1],
                             depth_ms=round(d.ms), init_ms=round((time.perf_counter() - t0) * 1e3),
-                            renderer=type(self.renderer).__name__)
+                            renderer=type(self.renderer).__name__,
+                            fov=round(float(np.degrees(2 * np.arctan(w / 2 / focal))), 1),
+                            fov_guess=round(float(np.degrees(2 * np.arctan(w / 2 / guess))), 1) if guess else None)
 
     def step(self, frame: np.ndarray, mask: np.ndarray, texture: np.ndarray | None):
         if self.status == "building":
