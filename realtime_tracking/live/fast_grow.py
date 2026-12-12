@@ -87,7 +87,9 @@ FILL_MAX_STEP_FRAC = 0.05   # cap on how far the gap fill extrapolates (x model 
 KEYFRAME_MIN_DEG = 10.0     # a new relocalization keyframe when the view turned this much,
 KEYFRAME_IDLE_S = 1.0       # ... or this long since the last one and it turned >= KEYFRAME_IDLE_DEG
 KEYFRAME_IDLE_DEG = 4.0
-REANCHOR_AFTER_S = 0.6      # lost this long with the object still in view: rebuild the shell here
+REANCHOR_AFTER_S = 0.3      # lost this long with the object still in view: rebuild the shell here (the
+                            # texture carries through a rebuild, so sooner is better: less is carried
+                            # on flow alone; each rebuild pauses ~250 ms for depth)
 REANCHOR_MIN_PX = 400
 SMOOTH_SIGMA_PX = 2.0       # depth smoothing inside the mask before meshing (per-pixel depth
                             # noise becomes face-normal noise, which streaks the triplanar blend)
@@ -563,13 +565,19 @@ class LiveFastGrow:
         elif not on:
             self.atlas = None
 
-    def reset(self):
+    def reset(self, keep_atlas: bool = False):
         m = getattr(self, "method", None)
         if m is not None:
             m.close()
         self.status, self.method, self.started, self.timings = "off", None, None, {}
-        if getattr(self, "atlas", None) is not None:
-            self.atlas.reset()
+        if not keep_atlas:
+            if getattr(self, "atlas", None) is not None:
+                self.atlas.reset()
+            self._size_tiles = float(TILE_REPEATS)  # the object's size in texture tiles (gap-fill cap)
+        # the current model's surface coordinates -> the atlas's (texture tiles): set when a
+        # rebuilt model is lined up with the coordinates carried through the rebuild
+        self._uv_map = None
+        self._realign = False
         self.indices: dict[float, int] = {}
         self.i = 0
         self.lost_since = None
@@ -579,19 +587,22 @@ class LiveFastGrow:
         """Kept for the page's depth menu: the depth model is chosen at server start."""
         del name
 
-    def start(self, frame: np.ndarray, mask: np.ndarray) -> None:
-        self.reset()
+    def start(self, frame: np.ndarray, mask: np.ndarray, keep_atlas: bool = False) -> None:
+        self.reset(keep_atlas)
         self.frame0, self.mask0 = frame.copy(), mask.copy()
         self.status, self.started = "building", time.time()
 
     def _reanchor(self, frame: np.ndarray, mask: np.ndarray) -> None:
         """Rebuild the shell from this frame. The texture restarts here instead of staying
-        off for good; counters carry over."""
-        keep = {k: v for k, v in self.timings.items() if k in ("lost_frames", "refound")}
+        off for good; counters carry over. With the flow atlas on, the texture coordinates
+        carry through: the new model's layout is lined up with them on its first frame."""
+        keep = {k: v for k, v in self.timings.items() if k in ("lost_frames", "refound", "carried_frames", "realigned")}
         n = self.reanchored + 1
-        self.start(frame, mask)
+        atlas_live = self.atlas is not None and self.atlas.prev_uv is not None
+        self.start(frame, mask, keep_atlas=atlas_live)
         self._init()
         self.status = "ready"
+        self._realign = atlas_live
         self.reanchored = n
         self.timings.update(keep, reanchored=n)
 
@@ -630,6 +641,8 @@ class LiveFastGrow:
             self.timings["ready_s"] = round(time.time() - self.started, 2)
             self.status = "ready"
         if self.status != "ready" or texture is None or not mask.any():
+            if self.atlas is not None and self.status == "ready":
+                self.atlas.reset()  # nothing to carry across a gap in the frames
             return None
         self.i += 1
         t = self.i / 30
@@ -647,17 +660,18 @@ class LiveFastGrow:
         if out.lost or not out.valid.any():
             d = out.diagnostics
             self.timings["lost_frames"] = self.timings.get("lost_frames", 0) + 1
-            atlas = self.atlas
-            if atlas is not None:
-                atlas.reset()  # nothing shown this frame: the flow chain starts again
-            self.timings["coverage"] = 0.0
+            layer = None
+            if self.atlas is not None and self.mapping == "surface" and self.clean_texture:
+                layer = self._carried_layer(frame, mask, texture)  # keep the texture on the image's motion
+            else:
+                self.timings["coverage"] = 0.0
             self.timings.update(lost_tracks=d.get("n_tracks"), lost_inliers=d.get("n_inliers"),
                                 lost_reloc=(d.get("relocalization") or {}).get("reason"))
             now = time.perf_counter()
             self.lost_since = self.lost_since or now
             if now - self.lost_since >= REANCHOR_AFTER_S and mask.sum() >= REANCHOR_MIN_PX:
                 self._reanchor(frame, mask)  # the object is in view but PnP can't place it: start over here
-            return None
+            return layer
         if "relocalized" in out.events:
             self.timings["refound"] = self.timings.get("refound", 0) + 1
         self.lost_since = None
@@ -686,26 +700,57 @@ class LiveFastGrow:
                 obj[rim] = np.nan
                 nrm[rim] = np.nan
             atlas = self.atlas if surface else None  # read once: the server may switch it meanwhile
-            if atlas is not None:
+            tile, size = out.tile_world, self.method.size
+            if atlas is not None:  # the atlas works in texture tiles, whatever the model's layout
                 ta = time.perf_counter()
-                model_uv = np.where(v[..., None], obj[..., :2], np.nan)
+                tw = float(out.tile_world)
+                model_uv = np.where(v[..., None], (obj[..., :2] - np.asarray(origin, float)[:2]) / tw, np.nan)
+                model_uv = model_uv.astype(np.float32)
+                if self._uv_map is not None:
+                    model_uv = self._uv_map(model_uv)
                 trust = facing_trust(nrm, out.pose, self.method._K) * v
-                uv = atlas.update(frame, mask, model_uv, trust, out.tile_world)
+                uv = atlas.update(frame, mask, model_uv, trust, 1.0, align=self._realign)
+                if self._realign and atlas.last_align is not None:
+                    self._uv_map = atlas.last_align
+                    self._realign = False
+                    self.timings["realigned"] = self.timings.get("realigned", 0) + 1
                 v = np.isfinite(uv).all(-1)
                 obj = np.dstack([uv, np.zeros(uv.shape[:2], np.float32)]).astype(np.float64)
+                origin, tile = np.zeros(3), 1.0
+                scale = self._uv_map.scale if self._uv_map is not None else 1.0
+                self._size_tiles = size = float(self.method.size) / tw * scale
                 self.timings["atlas_ms"] = round((time.perf_counter() - ta) * 1e3, 1)
             if self.fill:
-                v = v | fill_gaps(obj, None if surface else nrm, v, mask, self.method.size)
+                v = v | fill_gaps(obj, None if surface else nrm, v, mask, size)
             if atlas is not None:
                 atlas.keep(np.where(v[..., None], obj[..., :2], np.nan))
             self.timings["coverage"] = round(float((v & mask).sum()) / n_mask, 3)
             self.timings["rim_px"] = int(rim.sum())
             self.timings["mapping"] = "surface" if surface else "triplanar"
-            layer = self._layer(texture, obj, None if surface else nrm, v, origin,
-                                out.tile_world, mask)
+            layer = self._layer(texture, obj, None if surface else nrm, v, origin, tile, mask)
         self.timings.update(update_ms=round((t1 - t0) * 1e3, 1),
                             layer_ms=round((time.perf_counter() - t1) * 1e3, 1))
         return layer
+
+    def _carried_layer(self, frame, mask, texture):
+        """The pose is lost: carry last frame's texture coordinates on the optical flow alone
+        (the object's mask is still tracked), so the texture stays on and moves, even folds,
+        with the object until the pose is found again or the model is rebuilt."""
+        atlas = self.atlas
+        if atlas is None or atlas.prev_uv is None:
+            self.timings["coverage"] = 0.0
+            return None
+        uv = atlas.update(frame, mask, None, None, 1.0)
+        v = np.isfinite(uv).all(-1)
+        obj = np.dstack([uv, np.zeros(uv.shape[:2], np.float32)]).astype(np.float64)
+        if self.fill and v.any():
+            v = v | fill_gaps(obj, None, v, mask, self._size_tiles)
+        atlas.keep(np.where(v[..., None], obj[..., :2], np.nan))
+        self.timings["coverage"] = round(float((v & mask).sum()) / max(int(mask.sum()), 1), 3)
+        self.timings["carried_frames"] = self.timings.get("carried_frames", 0) + 1
+        if not v.any():
+            return None
+        return self._layer(texture, obj, None, v, np.zeros(3), 1.0, mask)
 
     def _layer(self, texture, obj, nrm, valid, origin, tile, mask) -> np.ndarray:
         """The texture layer on the GPU when the renderer is the GL one (same thread and

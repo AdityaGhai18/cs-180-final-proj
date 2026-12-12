@@ -146,6 +146,36 @@ checker now follows the bill; under the bill, where the cap was first seen edge-
 The step costs ~10 ms a frame. **Details -> Follow the image's motion** on the page (and
 `bench_grow.py --no-atlas`) turns it off for comparison.
 
+**No more dropouts when the pose is lost.** The 3D pose comes from feature points tracked on the
+object (PnP needs 15 that agree). A black, folding cap has too few: on one recording the pose was lost
+for 38 of 118 frames, which blanked the texture, and every ~0.6 s of loss rebuilt the model from
+scratch in a new layout. The object's mask is still tracked through all of that, so now:
+
+- **Lost frames** draw the texture from coordinates carried on the optical flow alone, which relax
+  harder toward a smooth map since nothing else holds them. The pattern keeps moving, and folding,
+  with the object.
+- **A rebuild keeps the atlas.** On the rebuilt model's first frame its surface coordinates are lined
+  up with the carried ones by a rotation, uniform scale (at most 1.5x) and shift, fitted robustly over
+  their overlap. Then the carried pixels count as only half-confirmed, so the pull toward the clean
+  new model undoes, within a few frames, whatever the flow bent while the pose was lost. A smooth
+  (quadratic) map fits the overlap better, but it bends the clean model into the bent coordinates and
+  keeps the bend for good. Without the scale, the pattern jumped up to 2x in size: the depth model's
+  absolute scale varies between views of the cap.
+- **Rebuild after 0.3 s of loss instead of 0.6 s.** A rebuild no longer jumps the pattern, so sooner
+  is better: less time on flow alone. Each rebuild still pauses the video ~250 ms while depth runs.
+
+On that recording (offline replay of the recorded inputs; the stretch is the median log ratio of the
+coordinate map's two stretch directions, 0 for square checker squares):
+
+| | blank frames | stretch | flicker |
+|---|---|---|---|
+| 3D model alone (before) | 25 of 118 | 0.38-0.44 | 41-42 |
+| flow atlas, quadratic alignment | 0 | 1.28 | – |
+| flow atlas, as committed | 0 | 0.66 | 32 |
+
+Where the pose stays lost for long (the cap folded and turning), the carried pattern still squashes
+into stripes until the next rebuild.
+
 **Distance.** Moving the object up to ~2x closer is tracked within 1% of its true size (simulated by
 zooming into a frame), and the pattern grows with it. To look into a case where it does not, press
 **Record** on the page: besides the video on the Desktop, the server now saves the camera frames and masks
