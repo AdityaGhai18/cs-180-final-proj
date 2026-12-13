@@ -40,9 +40,16 @@ texture within a few frames. Record saves the displayed textured video to the De
 | Find | on click | SAM 3 text + mask decoder on the newest encoded frame, EdgeTAM starts | ~0.3-0.4 s (1.5 s with no encoded frame yet) |
 | 3D shell | first frame after Find | DepthPro2-S metric depth + focal length, mesh, PnP features | ~0.25-0.5 s |
 | Track | every frame | EdgeTAM crop @ 512 (mask) + LK/PnP pose + GPU mesh render + triplanar texture | ~55 + ~11 ms |
-| Grow | when >= 2% of the mask is untextured | DepthPro2-S on that frame (child process, tracking continues), stitched onto the model at the seam, meshed, merged | ~0.12 s depth + ~15 ms stitch, lands 2 frames later |
+| Grow | when >= 4% of the mask is untextured and the object turned >= 6 degrees since the last request (or >= 15% is untextured) | DepthPro2-S on that frame (child process, tracking continues), stitched onto the model at the seam, meshed, merged | ~0.12 s depth + ~15 ms stitch, lands 2 frames later |
 
 About 11-12 fps end to end (75 ms round trip, median), EdgeTAM being most of it.
+
+How often depth runs: once at Find, once at every re-anchor (the pose was lost for 0.3 s), and for
+growth as above, at most ~8 times a second. Growth used to fire whenever 2% of the mask was bare; on a
+hand-held mug that meant a request every other frame (55 in 12 s), most adding a sliver at the outline,
+40 pieces in all, and a seam in the pattern where each met the rest. New surface only comes into view by
+turning, so a request now also needs the object to have turned 6 degrees since the last one: 12 pieces
+on the same mug, the same coverage, and slightly less flicker and stretch on the mug and both caps.
 
 ## Surface growth (`fast_grow.py`)
 

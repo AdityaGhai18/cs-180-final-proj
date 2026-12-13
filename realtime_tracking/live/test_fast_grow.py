@@ -132,6 +132,23 @@ class FakeBackend:
                            model_id="fake", focal_px=100.0, device="cpu", ms=self.delay * 1e3)
 
 
+class WantsGrowthTest(unittest.TestCase):
+    def test_a_still_object_does_not_keep_asking_for_depth(self):
+        n = 20000
+        self.assertTrue(fg.wants_growth(int(0.05 * n), n, None))   # first request
+        self.assertFalse(fg.wants_growth(int(0.05 * n), n, 1.0))   # outline jitter, not turning
+        self.assertTrue(fg.wants_growth(int(0.05 * n), n, 10.0))   # turned new surface into view
+
+    def test_a_big_hole_is_filled_without_turning(self):
+        n = 20000
+        self.assertTrue(fg.wants_growth(int(0.3 * n), n, 0.0))
+
+    def test_specks_are_never_worth_a_request(self):
+        n = 20000
+        self.assertFalse(fg.wants_growth(int(0.01 * n), n, 30.0))
+        self.assertFalse(fg.wants_growth(100, 1000, 30.0))  # under the pixel minimum
+
+
 class AsyncDepthTest(unittest.TestCase):
     def test_one_request_at_a_time_and_poll(self):
         d = AsyncDepth(FakeBackend())

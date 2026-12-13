@@ -64,8 +64,13 @@ from live_texture import GLTriplanar, MipTexture, edge_on_outline, smooth_normal
 from flow_atlas import FlowAtlas, facing_trust
 from surface_uv import face_uv, fade_from_seam, fit_rigid_2d, grid_uv, pixel_uv, rescale_to_area
 
-GROW_MIN_FRAC = 0.02        # launch a depth request when this share of the mask is uncovered
+GROW_MIN_FRAC = 0.04        # launch a depth request when this share of the mask is uncovered
 GROW_MIN_PX = 150           # ... and at least this many pixels
+GROW_MIN_TURN_DEG = 6.0     # ... and the object turned this much since the last request (new surface
+                            # only comes into view by turning; a still object kept adding specks at the
+                            # outline, and a turning one a sliver every 2 frames: 40 pieces, and their
+                            # seams, on a mug in 12 s) ...
+GROW_BIG_FRAC = 0.15        # ... unless this much is uncovered (a jump, a re-found pose)
 GROW_MIN_INTERVAL_S = 0.12  # at most ~8 requests a second (the depth model shares the GPU)
 EDGE_ERODE_PX = 2           # mask-edge pixels mix object and background depth: not meshed
 SLIVER_OPEN_PX = 2          # uncovered strips thinner than ~2x this are left to the gap fill
@@ -206,6 +211,14 @@ def uncovered_region(mask: np.ndarray, covered: np.ndarray) -> np.ndarray:
     big = np.flatnonzero(stats[:, cv2.CC_STAT_AREA] >= MIN_COMPONENT_PX)
     big = big[big > 0]
     return np.isin(lab, big)
+
+
+def wants_growth(uncovered_px: int, mask_px: int, turned_deg: float | None) -> bool:
+    """Is enough of the object uncovered, and has it turned enough since the last depth request
+    (``turned_deg`` None: no request yet), to be worth asking depth for a new piece?"""
+    if uncovered_px < GROW_MIN_PX or uncovered_px < GROW_MIN_FRAC * mask_px:
+        return False
+    return turned_deg is None or turned_deg >= GROW_MIN_TURN_DEG or uncovered_px >= GROW_BIG_FRAC * mask_px
 
 
 def stitch_depth(z_new: np.ndarray, z_model: np.ndarray, hit: np.ndarray, mask: np.ndarray,
@@ -356,6 +369,7 @@ class FastGrowMethod(MemoryMethod):
         self.depth = depth
         self.stats = {"grow_requests": 0, "grows": 0, "grow_rejected": 0, "faces_added": 0}
         self._last_request = -1e9
+        self._last_request_pose = None
         self.crop_depth = False  # LiveFastGrow turns on depth on a zoomed-in crop
         self._kf_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="keyframe")
         self._kf_jobs: list = []
@@ -523,7 +537,11 @@ class FastGrowMethod(MemoryMethod):
         unc = uncovered_region(mask, out.valid)
         k = int(unc.sum())
         out.diagnostics["uncovered_frac"] = k / max(n, 1)
-        if k < GROW_MIN_PX or k < GROW_MIN_FRAC * n:
+        turned = None
+        if self._last_request_pose is not None:
+            turned = rotation_angle_deg(np.asarray(out.pose, float)[:3, :3] @ self._last_request_pose[:3, :3].T)
+            out.diagnostics["turned_since_grow_deg"] = round(float(turned), 1)
+        if not wants_growth(k, n, turned):
             return
         now = time.perf_counter()
         if now - self._last_request < GROW_MIN_INTERVAL_S or len(self._mesh.faces) >= MAX_MODEL_FACES:
@@ -537,6 +555,7 @@ class FastGrowMethod(MemoryMethod):
         key["crop"] = crop[1:] if crop else None
         if self.depth.submit(key, crop[0] if crop else frame):
             self._last_request = now
+            self._last_request_pose = np.asarray(out.pose, float).copy()
             self.stats["grow_requests"] += 1
 
     def update(self, frame: np.ndarray, mask: np.ndarray, timestamp: float) -> WrapOutput:
