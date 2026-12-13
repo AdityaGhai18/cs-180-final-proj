@@ -57,7 +57,7 @@ video{display:none}
 <main>
 <p class="eyebrow">CS 180 · Live demo</p>
 <h1>Live <em>texture</em> wrap</h1>
-<p class="mute">Type the object you want to cover, like "hat" or "mug", and press Find. Hold it still for a moment while the app finds it. The pattern then sticks to the object as you move it. Turn it slowly and the pattern spreads onto new sides as they come into view.</p>
+<p class="mute">Input the object you want to wrap, like "hat" or "mug", and press Find. Hold it still for a moment while the app finds it. The texture then sticks to the object as you move it. Turn it slowly and the texture extends onto new sides as they come into view.</p>
 <div class="bar">
   <button id="cam" class="primary" type="button">Start camera</button>
   <input id="prompt" type="text" value="hat" placeholder="hat, mug…" aria-label="What to cover" disabled>
@@ -141,7 +141,7 @@ function sendTexture(){if(!ws||ws.readyState!==1||!texture)return;const s=Math.m
 // repeating patterns tile seamlessly; gradients and photos are wrapped once, like a label
 const TILEABLE=new Set(['stripes','checker','dots','plaid','tint']);let tileable=true;
 function pick(name,canvas){texture=canvas;tileable=TILEABLE.has(name);texData=texPixels(canvas);layerDirty=true;sendTexture();document.querySelectorAll('.tex button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.n===name))}
-for(const [n,c] of Object.entries(TEX)){const b=document.createElement('button');b.type='button';b.dataset.n=n;b.title=n;b.setAttribute('aria-label',n+' texture');const s=document.createElement('canvas');s.width=s.height=56;s.getContext('2d').drawImage(c,0,0,56,56);b.append(s);b.onclick=()=>pick(n,c);$('tex').append(b)}
+for(const n of ['numbers','checker','dots','stripes','plaid','rainbow','tint']){const c=TEX[n];const b=document.createElement('button');b.type='button';b.dataset.n=n;b.title=n;b.setAttribute('aria-label',n+' texture');const s=document.createElement('canvas');s.width=s.height=56;s.getContext('2d').drawImage(c,0,0,56,56);b.append(s);b.onclick=()=>pick(n,c);$('tex').append(b)}
 pick('numbers',TEX.numbers);
 $('upload').onchange=async e=>{const f=e.target.files[0];if(!f)return;const bmp=await createImageBitmap(f);const c=document.createElement('canvas');c.width=bmp.width;c.height=bmp.height;c.getContext('2d').drawImage(bmp,0,0);pick('',c)};
 
