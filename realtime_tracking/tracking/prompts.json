@@ -1,0 +1,9 @@
+{
+  "_tiers": ["category", "attribute", "relation", "sentence (a Ref-DAVIS17 expression, the more sentence-like of the two)"],
+  "car-shadow":    {"object": 1, "prompts": ["car", "the white car", "the car crossing the road", "a white car crossing a signal"]},
+  "dogs-jump":     {"object": 2, "prompts": ["dog", "the white dog with grey patches", "the dog on the right", "a dog jumping for a snack going to the right"]},
+  "pigs":          {"object": 2, "prompts": ["pig", "the brown piglet", "the piglet in the middle", "a fully brown pig in the centre"]},
+  "dance-twirl":   {"object": 1, "prompts": ["person", "the girl in the blue dress", "the girl dancing in front of the crowd", "a girl in a blue dress twirling"]},
+  "bmx-trees":     {"object": 2, "prompts": ["person", "the man in the white shirt", "the person riding the bicycle", "a boy riding a bicycle"]},
+  "drift-chicane": {"object": 1, "prompts": ["car", "the white sports car", "the car on the race track", "a white sport car drifting at turns"]}
+}

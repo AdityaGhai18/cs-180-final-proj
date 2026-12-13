@@ -1,0 +1,57 @@
+{
+ "found": true,
+ "J&F": 0.0107113290797113,
+ "J": 0.0,
+ "F": 0.0214226581594226,
+ "fps": 3.1771224991009643,
+ "latency_p50_ms": 375.8856238341044,
+ "latency_p95_ms": 391.1111251845462,
+ "startup_ms": 9391.659751000589,
+ "first_frame": 3,
+ "frames_shown": 5,
+ "frames_total": 40,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.24893167801201344,
+ "tex_jitter_gt": 0.1267392197623849,
+ "tex_jitter_excess": 0.12219245824962854,
+ "detector_calls": 5,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 3,
+   "J": 0.0,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 4,
+   "J": 0.0,
+   "finish_ms": 148.32833299988124
+  },
+  {
+   "frame": 8,
+   "J": 0.0,
+   "finish_ms": 500.9242490004908
+  },
+  {
+   "frame": 19,
+   "J": 0.0,
+   "finish_ms": 884.1803320010513
+  },
+  {
+   "frame": 30,
+   "J": 0.0,
+   "finish_ms": 1259.0008730012414
+  }
+ ],
+ "events": [
+  "object first found on frame 3"
+ ],
+ "video": "car-shadow",
+ "object": 1,
+ "tier": 2,
+ "prompt": "the car crossing the road",
+ "method": "C",
+ "device": "mps",
+ "fps_clock": 30.0
+}

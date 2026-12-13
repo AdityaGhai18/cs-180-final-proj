@@ -1,0 +1,45 @@
+{
+ "found": true,
+ "J&F": 0.935238472578809,
+ "J": 0.8964860115512524,
+ "F": 0.9739909336063656,
+ "fps": 0.3933809460033879,
+ "latency_p50_ms": 2548.1318123331525,
+ "latency_p95_ms": 2550.5304809331788,
+ "startup_ms": 2262.830374999794,
+ "first_frame": 0,
+ "frames_shown": 3,
+ "frames_total": 80,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.19788887165486813,
+ "tex_jitter_gt": 0.19479095190763474,
+ "tex_jitter_excess": 0.003097919747233391,
+ "detector_calls": 3,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 0,
+   "J": 0.9137504418522446,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 1,
+   "J": 0.915110153256705,
+   "finish_ms": 2545.46662499979
+  },
+  {
+   "frame": 77,
+   "J": 0.8605974395448079,
+   "finish_ms": 5084.130332999848
+  }
+ ],
+ "events": [],
+ "video": "bmx-trees",
+ "object": 2,
+ "tier": 2,
+ "prompt": "the person riding the bicycle",
+ "method": "A",
+ "device": "mps",
+ "fps_clock": 30.0
+}

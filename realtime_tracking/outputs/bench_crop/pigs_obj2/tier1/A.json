@@ -1,0 +1,45 @@
+{
+ "found": true,
+ "J&F": 0.7254850245936847,
+ "J": 0.6526218595916824,
+ "F": 0.798348189595687,
+ "fps": 0.4002203446726214,
+ "latency_p50_ms": 2501.889353999559,
+ "latency_p95_ms": 2506.0672853992855,
+ "startup_ms": 2250.1576249997015,
+ "first_frame": 0,
+ "frames_shown": 3,
+ "frames_total": 79,
+ "wrong_instance": 0.3333333333333333,
+ "tex_jitter": 0.13124747946858406,
+ "tex_jitter_gt": 0.13273323327302933,
+ "tex_jitter_excess": -0.0014857538044452667,
+ "detector_calls": 3,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 0,
+   "J": 0.9747781276839393,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 1,
+   "J": 0.9795086672023878,
+   "finish_ms": 2506.531499999255
+  },
+  {
+   "frame": 76,
+   "J": 0.0035787838887200783,
+   "finish_ms": 4997.247207999862
+  }
+ ],
+ "events": [],
+ "video": "pigs",
+ "object": 2,
+ "tier": 1,
+ "prompt": "the brown piglet",
+ "method": "A",
+ "device": "mps",
+ "fps_clock": 30.0
+}

@@ -1,3 +1,5 @@
 # Downloaded Ref-DAVIS17 data (fetch with download_ref_davis.py)
 data/
 __pycache__/
+# Benchmark mask dumps (large; JSON results are kept)
+outputs/bench*/**/*.npz

@@ -1,0 +1,45 @@
+{
+ "found": true,
+ "J&F": 0.6409027162514713,
+ "J": 0.6194133747518592,
+ "F": 0.6623920577510835,
+ "fps": 0.3942914451451542,
+ "latency_p50_ms": 2549.6531045000665,
+ "latency_p95_ms": 2570.1163482498487,
+ "startup_ms": 2361.859749999894,
+ "first_frame": 0,
+ "frames_shown": 3,
+ "frames_total": 90,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.07852429151535034,
+ "tex_jitter_gt": 0.17686599865555763,
+ "tex_jitter_excess": -0.09834170714020729,
+ "detector_calls": 3,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 0,
+   "J": 0.9253373313343328,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 1,
+   "J": 0.9329027929212447,
+   "finish_ms": 2526.9161670003086
+  },
+  {
+   "frame": 76,
+   "J": 0.0,
+   "finish_ms": 5072.3900419998245
+  }
+ ],
+ "events": [],
+ "video": "dance-twirl",
+ "object": 1,
+ "tier": 1,
+ "prompt": "the girl in the blue dress",
+ "method": "A",
+ "device": "mps",
+ "fps_clock": 30.0
+}

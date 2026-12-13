@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live Texture Wrap</title>
+<style>
+/* themed like the project slides: deep navy, cyan and pink accents, Courier New headings */
+:root{--bg:#0e3751;--panel:#102d45;--fg:#f0f8f8;--mute:#b8d8e8;--line:#2a5672;--frame:#68b4c8;--accent:#5ad8e6;--pink:#fc709c;--on:#0e3751;--mono:"Courier New",Courier,monospace;color-scheme:dark}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 Arial,"Helvetica Neue",Helvetica,sans-serif}
+main{max-width:1100px;margin:auto;padding:28px 16px 40px;display:grid;gap:14px}
+.eyebrow{font:700 13px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--accent);display:flex;align-items:center;gap:10px}
+.eyebrow::before{content:"";width:10px;height:10px;background:var(--accent)}
+h1{font:700 34px/1.1 var(--mono);letter-spacing:.02em;margin:0}
+h1 em{font-style:normal;color:var(--pink)}
+p{margin:0}.mute{color:var(--mute)}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+input,button,select{font:inherit;color:var(--fg);background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:8px 12px;min-height:40px}
+input[type=text]{flex:1 1 220px;min-width:0}
+input[type=text]:focus,select:focus{outline:2px solid var(--accent);outline-offset:-1px}
+button{cursor:pointer;font:700 14px var(--mono);letter-spacing:.03em}
+button:hover:not(:disabled){border-color:var(--frame)}
+button.primary{background:var(--accent);color:var(--on);border-color:var(--accent)}
+button:disabled{opacity:.45;cursor:default}
+button[aria-pressed=true]{outline:2px solid var(--pink);outline-offset:2px}
+.stage{position:relative;background:#081f30;border:1px solid var(--frame);border-radius:2px;overflow:hidden;aspect-ratio:4/3;width:min(100%,calc(72vh * 4 / 3));margin:0 auto}
+canvas#view{width:100%;height:100%;display:block;object-fit:contain}
+.mirror canvas#view{transform:scaleX(-1)}
+#banner{position:absolute;left:50%;top:14px;transform:translateX(-50%);background:rgba(8,31,48,.85);color:var(--fg);border-left:3px solid var(--pink);padding:8px 16px;border-radius:2px;font-weight:700;white-space:nowrap}
+input[type=checkbox]{min-height:0;width:16px;height:16px;margin:0;padding:0;accent-color:var(--accent)}
+input[type=file]{padding:6px 8px}
+.bar label{display:inline-flex;align-items:center;gap:6px;min-height:40px}
+/* the Details column is always reserved, so opening it never resizes the video; the panel is
+   taken out of the flow and scrolls within the video's height instead of making the row taller */
+.view{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:12px;align-items:stretch}
+.side{position:relative;min-height:44px}
+.status{min-height:1.5em}
+details.info{position:absolute;top:0;left:0;right:0;max-height:100%;overflow-y:auto;background:var(--panel);border:1px solid var(--line);border-top:2px solid var(--accent);border-radius:2px;font-variant-numeric:tabular-nums}
+details.info summary{cursor:pointer;padding:10px 12px;font:700 13px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--accent);list-style-position:inside;white-space:nowrap}
+details.info dl{margin:0;padding:0 12px 10px;display:grid;grid-template-columns:auto 1fr;gap:4px 12px}
+details.info dt{color:var(--mute)}details.info dd{margin:0;font-weight:700;overflow-wrap:anywhere}
+details.info .timing{padding:0 12px 10px;font-size:13px}
+details.info .fov{display:grid;gap:4px;padding:0 12px 8px;font-size:13px}
+details.info select{min-height:32px;padding:4px 8px}
+@media (max-width:760px){.view{grid-template-columns:1fr}details.info{position:static;max-height:none}h1{font-size:26px}}
+.tex{display:flex;flex-wrap:wrap;gap:8px}
+.tex button{padding:0;width:56px;height:56px;overflow:hidden}
+/* our own tooltips: the browser's take ~1 s and never show on disabled buttons (Find, Stop, Record
+   before the camera is on), so disabled buttons pass the pointer to a wrapper that holds the tip */
+.tipwrap{display:inline-flex}
+.tipwrap>button:disabled{pointer-events:none}
+#tip{position:fixed;z-index:10;max-width:260px;padding:6px 10px;background:#081f30;color:var(--fg);border:1px solid var(--frame);border-radius:2px;font-size:13px;line-height:1.35;pointer-events:none;box-shadow:0 4px 12px rgba(0,0,0,.35)}
+.tex canvas{width:100%;height:100%;display:block}
+.note{background:var(--panel);color:var(--fg);border-left:4px solid var(--pink);padding:12px 16px;border-radius:2px}
+.tex button{border-color:var(--frame)}
+video{display:none}
+</style>
+</head>
+<body>
+<main>
+<p class="eyebrow">CS 180 · Live demo</p>
+<h1>Live <em>texture</em> wrap</h1>
+<p class="mute">Input the object you want to wrap, like "hat" or "mug", and press Find. Hold it still for a moment while the app finds it. The texture then sticks to the object as you move it. Turn it slowly and the texture extends onto new sides as they come into view.</p>
+<div class="bar">
+  <button id="cam" class="primary" type="button" title="Turn on your webcam">Start camera</button>
+  <input id="prompt" type="text" value="hat" placeholder="hat, mug…" aria-label="What to cover" title="Name the object to cover, like hat or mug" disabled>
+  <button id="find" type="button" title="Find the named object and start wrapping it (hold it still for a moment)" disabled>Find</button>
+  <button id="stop" type="button" title="Stop wrapping and clear the texture" disabled>Stop</button>
+  <label class="mute" title="Flip the picture left to right, like a mirror"><input id="mirror" type="checkbox" checked> Mirror</label>
+  <button id="rec" type="button" title="Save the camera frames and masks so a run can be replayed and checked later" disabled>Record</button>
+  <label class="mute" id="modeLabel" hidden>Wrap <select id="mode"><option value="fastgrow">Fast grow</option></select></label>
+  <label class="mute" id="depthPick" hidden>First-frame depth <select id="depthModel"><option value="dav2">Depth Anything (fast)</option><option value="depthpro">Depth Pro (slower start)</option></select></label>
+</div>
+<p id="modeNote" class="note" hidden>The wrap choice applies from the next Find. They treat the object as rigid (best for mugs, boxes, labelled bottles).</p>
+<p id="err" class="note" hidden></p>
+<div class="view">
+<div class="stage mirror" id="stage"><canvas id="view" width="640" height="480"></canvas><div id="banner" hidden></div></div>
+<div class="side"><details class="info" id="info"><summary title="Show or hide speed, status and settings">Details</summary>
+ <dl>
+  <dt>Speed</dt><dd><span id="fps">–</span> fps</dd>
+  <dt>Method</dt><dd id="dMethod">–</dd>
+  <dt>Status</dt><dd id="dStatus">–</dd>
+  <dt>Ready after</dt><dd id="dReady">–</dd>
+  <dt>Covers</dt><dd id="dCover">–</dd>
+  <dt>Grown</dt><dd id="dGrown">–</dd>
+  <dt>3D per frame</dt><dd id="dMs">–</dd>
+  <dt>Round trip</dt><dd><span id="rtt">–</span> ms</dd>
+  <dt>Tracker</dt><dd><span id="tms">–</span> ms</dd>
+  <dt>Camera view</dt><dd id="dFov">–</dd>
+ </dl>
+ <label class="mute fov" title="How wide your camera sees; used to build the 3D shape">Camera field of view <select id="fov">
+  <option value="50">50° (narrow webcam)</option><option value="60" selected>60° (typical laptop webcam)</option>
+  <option value="70">70°</option><option value="80">80° (wide webcam)</option>
+  <option value="auto">Auto (depth model's guess)</option></select></label>
+ <p class="mute timing">The 3D shape depends on this: a wrong value stretches or flattens the object and makes turns look smaller or bigger. Applies on the next Find.</p>
+ <label class="mute fov" title="Where the 3D shape is unreliable, move the pattern with the video's optical flow instead"><span><input type="checkbox" id="atlas" checked> Follow the image's motion</span></label>
+ <p class="mute timing"><b>Checked:</b> the pattern follows the 3D shape where the shape is reliable. Where it isn't, such as thin parts, edges, and surfaces turned away from the camera, the pattern follows the video's optical flow instead: how each bit of the object moved since the last frame. This keeps it from jumping around there, but can add a little jitter on plain, smooth surfaces.</p>
+ <p class="mute timing"><b>Unchecked:</b> the pattern follows the 3D shape everywhere, so it also copies the shape's mistakes and can jump, stretch or break apart in those places.</p>
+ <p class="mute timing" id="timing"></p>
+</details></div>
+</div>
+<p id="found" class="mute status"></p>
+<div class="bar"><span class="mute">Texture</span><div class="tex" id="tex"></div><label class="mute" title="Use your own image as the texture">Your own <input id="upload" type="file" accept="image/*" title="Use your own image as the texture"></label></div>
+<video id="video" playsinline muted></video>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const W=640,H=480,video=$('video'),view=$('view'),ctx=view.getContext('2d');
+const grab=new OffscreenCanvas(W,H),gctx=grab.getContext('2d');
+const work=new OffscreenCanvas(W,H),wctx=work.getContext('2d');
+const recordingCanvas=document.createElement('canvas');recordingCanvas.width=W;recordingCanvas.height=H;
+const recordingCtx=recordingCanvas.getContext('2d');
+const tiny=new OffscreenCanvas(64,48),tctx=tiny.getContext('2d',{willReadFrequently:true});
+let layer3d=null;  // the texture as drawn on the object by the server's 3D wrap
+let det='SAM 3',findAt=0,ws=null,busy=false,pending=null,state='idle',mask=null,box=null,maskFrame=null,texture=null,sent=0,stamps=[];
+
+// ---------- textures: drawn here so swapping is instant
+function make(fn){const c=document.createElement('canvas');c.width=c.height=256;fn(c.getContext('2d'));return c}
+const TEX={
+ // big, simple patterns: fine detail turns into flicker and exaggerates small wrapping errors
+ stripes:make(g=>{for(let i=0;i<8;i++){g.fillStyle=i%2?'#f4f1de':'#e07a5f';g.fillRect(0,i*32,256,32)}}),
+ checker:make(g=>{for(let y=0;y<4;y++)for(let x=0;x<4;x++){g.fillStyle=(x+y)%2?'#111':'#f5f5f5';g.fillRect(x*64,y*64,64,64)}}),
+ dots:make(g=>{g.fillStyle='#ffd166';g.fillRect(0,0,256,256);g.fillStyle='#d62246';for(let y=0;y<4;y++)for(let x=0;x<4;x++){g.beginPath();g.arc(x*64+32+(y%2)*16,y*64+32,18,0,7);g.fill()}}),
+ plaid:make(g=>{g.fillStyle='#1d3557';g.fillRect(0,0,256,256);g.globalAlpha=.55;for(let i=0;i<256;i+=128){g.fillStyle='#e63946';g.fillRect(i,0,48,256);g.fillRect(0,i,256,48);g.fillStyle='#f1faee';g.fillRect(i+80,0,8,256);g.fillRect(0,i+80,256,8)}}),
+ rainbow:make(g=>{const gr=g.createLinearGradient(0,0,256,256);['#ff595e','#ffca3a','#8ac926','#1982c4','#6a4c93'].forEach((c,i)=>gr.addColorStop(i/4,c));g.fillStyle=gr;g.fillRect(0,0,256,256)}),
+ peel:make(g=>{  // orange peel: orange skin dotted with small pores and glints; drawn wrapped so it tiles
+  let r=7;const rnd=()=>((r=(r*16807)%2147483647)/2147483647);
+  const gr=g.createRadialGradient(128,128,10,128,128,190);gr.addColorStop(0,'#f7931e');gr.addColorStop(1,'#ec7a0c');
+  g.fillStyle=gr;g.fillRect(0,0,256,256);
+  const dot=(x,y,rad,col)=>{g.fillStyle=col;for(const dx of [-256,0,256])for(const dy of [-256,0,256]){g.beginPath();g.arc(x+dx,y+dy,rad,0,7);g.fill()}};
+  for(let i=0;i<260;i++)dot(rnd()*256,rnd()*256,6+rnd()*6,`rgba(${rnd()<.5?255:230},${120+rnd()*40|0},20,.35)`);
+  for(let i=0;i<900;i++){const x=rnd()*256,y=rnd()*256,rad=1+rnd()*1.6;dot(x+.8,y+.8,rad,'rgba(255,200,120,.45)');dot(x,y,rad,'rgba(150,60,0,.55)')}
+ }),
+ // every cell unique (number, column colour, row shade), wrapped once around the object, so
+ // you can see exactly which part of the surface is where as it turns
+ numbers:(()=>{const c=document.createElement('canvas');c.width=c.height=512;const g=c.getContext('2d');
+  // 4x4 big cells (was 8x8): like the other patterns, fine detail flickers and shows every wrapping error
+  for(let y=0;y<4;y++)for(let x=0;x<4;x++){g.fillStyle=`hsl(${x*90},70%,${32+y*12}%)`;g.fillRect(x*128,y*128,128,128);
+   g.fillStyle='#fff';g.font='bold 64px system-ui,sans-serif';g.textAlign='center';g.textBaseline='middle';g.fillText(String(y*4+x+1),x*128+64,y*128+68)}
+  g.strokeStyle='rgba(0,0,0,.6)';g.lineWidth=4;for(let i=0;i<=4;i++){g.beginPath();g.moveTo(i*128,0);g.lineTo(i*128,512);g.moveTo(0,i*128);g.lineTo(512,i*128);g.stroke()}
+  return c})(),
+};
+// the 3D wrap textures on the server, so it gets a copy of the current texture
+function sendTexture(){if(!ws||ws.readyState!==1||!texture)return;const s=Math.min(1,512/Math.max(texture.width,texture.height)),c=document.createElement('canvas');c.width=Math.round(texture.width*s);c.height=Math.round(texture.height*s);c.getContext('2d').drawImage(texture,0,0,c.width,c.height);ws.send(JSON.stringify({type:'texture',tileable:tileable,png:c.toDataURL('image/png').split(',')[1]}))}
+// repeating patterns tile seamlessly; gradients and photos are wrapped once, like a label
+const TILEABLE=new Set(['stripes','checker','dots','plaid','peel']);let tileable=true;
+function pick(name,canvas){texture=canvas;tileable=TILEABLE.has(name);sendTexture();document.querySelectorAll('.tex button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.n===name))}
+const NAMES={numbers:'Numbered grid',checker:'Checkerboard',dots:'Polka dots',stripes:'Stripes',plaid:'Plaid',rainbow:'Rainbow',peel:'Orange peel'};
+for(const n of ['numbers','checker','dots','stripes','plaid','rainbow','peel']){const c=TEX[n];const b=document.createElement('button');b.type='button';b.dataset.n=n;b.title=NAMES[n]+' texture';b.setAttribute('aria-label',NAMES[n]+' texture');const s=document.createElement('canvas');s.width=s.height=56;s.getContext('2d').drawImage(c,0,0,56,56);b.append(s);b.onclick=()=>pick(n,c);$('tex').append(b)}
+pick('numbers',TEX.numbers);
+$('upload').onchange=async e=>{const f=e.target.files[0];if(!f)return;const bmp=await createImageBitmap(f);const c=document.createElement('canvas');c.width=bmp.width;c.height=bmp.height;c.getContext('2d').drawImage(bmp,0,0);pick('',c)};
+
+// ---------- drawing: the server's textured layer, shaded by the frame's brightness, cut to the mask
+function wrap(frame){
+ ctx.drawImage(frame,0,0,W,H);
+ if(!mask||!layer3d)return;
+ // mean brightness inside the mask, from a 64x48 copy, so shading keeps the texture's own brightness
+ tctx.clearRect(0,0,64,48);tctx.drawImage(frame,0,0,64,48);const f=tctx.getImageData(0,0,64,48).data;
+ tctx.clearRect(0,0,64,48);tctx.drawImage(mask,0,0,64,48);const m=tctx.getImageData(0,0,64,48).data;
+ let s=0,n=0;for(let i=0;i<f.length;i+=4)if(m[i+3]>127){s+=.299*f[i]+.587*f[i+1]+.114*f[i+2];n++}
+ const gain=n?Math.min(4,180/Math.max(20,s/n)):1;
+ wctx.globalCompositeOperation='source-over';wctx.filter='none';wctx.clearRect(0,0,W,H);
+ wctx.drawImage(layer3d,0,0,W,H);
+ wctx.globalCompositeOperation='multiply';wctx.filter=`grayscale(1) brightness(${gain})`;wctx.drawImage(frame,0,0,W,H);
+ wctx.filter='none';wctx.globalCompositeOperation='destination-in';wctx.drawImage(mask,0,0,W,H);
+ // keep only texture pixels (multiply fills transparent ones with the gray frame): untracked surface shows the video
+ wctx.drawImage(layer3d,0,0,W,H);
+ ctx.drawImage(work,0,0);
+}
+function render(){
+ const synced=maskFrame&&state==='tracking';  // show the frame the texture was made for, so they line up
+ if(video.readyState>=2)wrap(synced?maskFrame:video);
+ if(recorder&&recorder.state==='recording'){
+  recordingCtx.save();
+  if($('mirror').checked){recordingCtx.translate(W,0);recordingCtx.scale(-1,1)}
+  recordingCtx.drawImage(view,0,0,W,H);recordingCtx.restore();
+ }
+ requestAnimationFrame(render);
+}
+
+// ---------- streaming: one frame in flight at a time, so nothing queues
+function banner(t){$('banner').hidden=!t;$('banner').textContent=t||''}
+async function sendFrame(){
+ if(busy||!ws||ws.readyState!==1||video.readyState<2)return;
+ busy=true;
+ gctx.drawImage(video,0,0,W,H);
+ const snap=await createImageBitmap(grab);
+ const blob=await grab.convertToBlob({type:'image/jpeg',quality:.8});
+ if(pending){ws.send(JSON.stringify({type:'find',prompt:pending}));pending=null}
+ sent=performance.now();
+ ws._last=snap;
+ ws.send(await blob.arrayBuffer());
+}
+async function onReply(ev){
+ const r=JSON.parse(ev.data),now=performance.now(),snap=ws._last;
+ if(r.type==='loading'){banner(`Loading models… ${r.elapsed??''} s  ·  `+Object.entries(r.progress||{}).map(([k,v])=>`${k}: ${v}`).join('  ·  '));return}
+ if(r.type==='error'){banner('');$('err').hidden=false;$('err').textContent=r.message;return}
+ if(r.type==='hello'){det=r.detector;document.querySelectorAll('.det').forEach(e=>e.textContent=det);banner('');
+  if(r.wraps){const sel=$('mode'),cur=sel.value;sel.innerHTML='';for(const [k,v] of Object.entries(r.wraps)){const o=document.createElement('option');o.value=k;o.textContent=v;sel.append(o)}sel.value=r.wraps[cur]?cur:r.wrap;$('modeLabel').hidden=Object.keys(r.wraps).length<2;$('depthPick').hidden=sel.value!=='exp12';sendMethod()}
+  $('found').textContent=`Models ready in ${r.boot_s} s.`;return}
+ busy=false;
+ $('rtt').textContent=Math.round(now-sent);
+ if(r.mask&&state==='idle'&&r.type!=='found')r.mask=null;  // a reply already on its way when Stop was pressed
+ if(r.mask){const bytes=Uint8Array.from(atob(r.mask),c=>c.charCodeAt(0));const bmp=await createImageBitmap(new Blob([bytes],{type:'image/png'}));
+  if(mask)mask.close();mask=bmp;box=r.box;
+  if(r.layer){const lb=Uint8Array.from(atob(r.layer),c=>c.charCodeAt(0));const lbmp=await createImageBitmap(new Blob([lb],{type:'image/png'}));if(layer3d)layer3d.close();layer3d=lbmp}
+  else if(layer3d){layer3d.close();layer3d=null}
+  if(maskFrame&&maskFrame!==snap)maskFrame.close();maskFrame=snap}
+ else if(snap&&snap!==maskFrame)snap.close();
+ if(r.type==='found'||r.type==='notfound'){const tot=Math.round(now-findAt);console.log('find',r.prompt,'click->mask',tot,'ms,',det,r.sam3_ms,'tracker start',r.start_ms,'server',r.server_ms);$('timing').textContent=`Find took ${tot} ms (${det} ${r.sam3_ms} ms, tracker start ${r.start_ms} ms, server ${r.server_ms} ms).`}
+ if(r.type==='found'){state='tracking';banner('');$('found').textContent=`Found "${r.prompt}". Turn it slowly to cover new sides.`;$('stop').disabled=false}
+ if(r.type==='notfound'){state='idle';banner('');mask=null;box=null;$('found').textContent=`${det} found no "${r.prompt}". Try a shorter or different phrase.`}
+ if(r.type==='track'){$('tms').textContent=r.track_ms;if(r.w3d&&state!=='idle')show3d(r.w3d);stamps.push(now);while(stamps.length&&stamps[0]<now-1000)stamps.shift();$('fps').textContent=stamps.length;if(!box)$('found').textContent='Lost it. Press Find again.'}
+ if(r.type==='idle'){$('fps').textContent='–';clearTexture()}
+ sendFrame();
+}
+function connect(){
+ ws=new WebSocket(`ws://${location.host}/ws`);
+ ws.onopen=()=>{$('err').hidden=true;busy=false;sendTexture();sendMethod();sendDepth();sendFov();sendAtlas();sendFrame()};
+ ws.onmessage=onReply;
+ ws.onclose=()=>{state='idle';mask=null;box=null;$('err').hidden=false;$('err').textContent='Lost the connection to the server. Reconnecting…';setTimeout(connect,1500)};
+}
+$('cam').onclick=async()=>{
+ try{video.srcObject=await navigator.mediaDevices.getUserMedia({video:{width:W,height:H,facingMode:'user'},audio:false});await video.play()}
+ catch(e){$('err').hidden=false;$('err').textContent='Could not open the camera: '+e.message;return}
+ $('cam').disabled=true;$('prompt').disabled=$('find').disabled=$('rec').disabled=false;connect();render();
+};
+$('find').onclick=()=>{const p=$('prompt').value.trim();if(!p)return;findAt=performance.now();pending=p;state='finding';mask=null;box=null;$('fps').textContent='–';banner(`Hold still: looking for "${p}"…`);if(!busy)sendFrame()};
+$('prompt').onkeydown=e=>{if(e.key==='Enter')$('find').click()};
+$('stop').onclick=()=>{ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'stop'}));state='idle';clearTexture();show3d(null);$('found').textContent='';$('stop').disabled=true};
+// drop everything drawn on the object, so nothing stays floating where it was
+function clearTexture(){mask=null;box=null;if(layer3d){layer3d.close();layer3d=null}}
+// 3D wrap state: plain status under the video when you need to do something, numbers in Details
+function show3d(w){
+ const set=(id,t)=>$(id).textContent=t??'–';
+ if(!w){for(const id of ['dMethod','dStatus','dReady','dCover','dGrown','dMs'])set(id);return}
+ const say={building:`Getting ready… ${w.elapsed}s (hold still)`,aligning:'Lining up: hold the object roughly where it was at Find',lost:'Lost the object, looking again… (hold it like a moment ago)'};
+ set('dStatus',w.status==='ready'?'tracking':(say[w.status]?w.status:w.status));
+ if(say[w.status])$('found').textContent=say[w.status];
+ else if(w.status==='ready'&&Object.values(say).includes($('found').textContent))$('found').textContent='';
+ if(w.method)set('dMethod',`${w.method}${w.depth?` with ${w.depth}`:''}`);
+ if(w.status==='ready'){
+  set('dReady',`${w.ready_s} s`);
+  if(w.fov)set('dFov',`${w.fov}°${w.fov_guess?` (depth model guessed ${w.fov_guess}°)`:''}`);set('dMs',`${w.ms} ms`);
+  set('dCover',w.coverage!==undefined?`${Math.round(w.coverage*100)}%`:null);
+  set('dGrown',`${w.extended||0}×${w.faces?` (${Math.round(w.faces/1000)}k faces)`:''}${w.reanchored?`, re-anchored ${w.reanchored}×`:''}${w.lost_frames?`, ${w.lost_frames} lost frames`:''}`);
+ }
+}
+let recorder=null,recordingStream=null,recordedChunks=[];
+$('rec').onclick=()=>{
+ if(recorder&&recorder.state==='recording'){ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'record',on:false}));recorder.stop();$('rec').disabled=true;$('rec').textContent='Saving…';return}
+ try{
+  if(!recordingCanvas.captureStream||!window.MediaRecorder)throw Error('This browser does not support video recording.');
+  const format=['video/mp4','video/webm;codecs=vp9','video/webm;codecs=vp8','video/webm'].find(t=>MediaRecorder.isTypeSupported(t));
+  if(!format)throw Error('No supported video format in this browser.');
+  recordingStream=recordingCanvas.captureStream(30);recordedChunks=[];
+  recorder=new MediaRecorder(recordingStream,{mimeType:format});
+  recorder.ondataavailable=e=>{if(e.data.size)recordedChunks.push(e.data)};
+  recorder.onerror=e=>{$('err').hidden=false;$('err').textContent='Recording error: '+(e.error?.message||'unknown error')};
+  recorder.onstop=async()=>{
+   const mime=recorder.mimeType.startsWith('video/mp4')?'video/mp4':'video/webm';
+   const blob=new Blob(recordedChunks,{type:mime});recordingStream.getTracks().forEach(t=>t.stop());
+   try{const response=await fetch('/recording',{method:'POST',headers:{'Content-Type':mime},body:blob});
+    if(!response.ok)throw Error(await response.text());const result=await response.json();
+    $('found').textContent='Saved to Desktop: '+result.filename;
+   }catch(e){$('err').hidden=false;$('err').textContent='Could not save recording: '+e.message}
+   recorder=null;recordedChunks=[];$('rec').disabled=false;$('rec').textContent='Record';$('rec').setAttribute('aria-pressed','false');
+  };
+  ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'record',on:true}));  // camera frames + masks, for replaying
+  recorder.start(1000);$('rec').textContent='Stop recording';$('rec').setAttribute('aria-pressed','true');$('found').textContent='Recording…';
+ }catch(e){if(recordingStream)recordingStream.getTracks().forEach(t=>t.stop());recorder=null;$('err').hidden=false;$('err').textContent=e.message}
+};
+const sendMethod=()=>{ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'method',value:$('mode').value}));$('depthPick').hidden=$('mode').value!=='exp12'};
+$('mode').onchange=()=>{sendMethod();$('modeNote').hidden=state!=='tracking'};
+const sendDepth=()=>ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'depthmodel',value:$('depthModel').value}));
+$('depthModel').onchange=()=>{sendDepth();$('found').textContent='Depth setting applies on the next Find.'};
+const sendAtlas=()=>ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'atlas',on:$('atlas').checked}));
+$('atlas').onchange=sendAtlas;
+const sendFov=()=>ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'fov',value:$('fov').value}));
+$('fov').onchange=()=>{sendFov();if(state==='tracking')$('found').textContent='Camera field of view applies on the next Find.'};
+$('mirror').onchange=e=>$('stage').classList.toggle('mirror',e.target.checked);
+// ---------- tooltips: every title becomes a quick tip that also works on disabled buttons
+(()=>{
+ const tip=document.createElement('div');tip.id='tip';tip.hidden=true;tip.setAttribute('role','tooltip');document.body.append(tip);
+ for(const el of [...document.querySelectorAll('[title]')]){
+  const text=el.title;el.removeAttribute('title');if(!el.getAttribute('aria-label'))el.setAttribute('aria-description',text);
+  let host=el;
+  if(el.matches('input,select')&&el.closest('label'))host=el.closest('label');
+  else if(el.matches('button')){const w=document.createElement('span');w.className='tipwrap';el.replaceWith(w);w.append(el);host=w}
+  if(!host.dataset.tip)host.dataset.tip=text;
+ }
+ let timer=null,cur=null;
+ const hide=()=>{clearTimeout(timer);tip.hidden=true;cur=null};
+ document.addEventListener('pointerover',e=>{
+  const h=e.target.closest('[data-tip]');if(h===cur)return;hide();if(!h)return;cur=h;
+  timer=setTimeout(()=>{tip.textContent=h.dataset.tip;tip.hidden=false;
+   const r=h.getBoundingClientRect(),t=tip.getBoundingClientRect();
+   let x=Math.min(Math.max(8,r.left+r.width/2-t.width/2),innerWidth-t.width-8),y=r.bottom+8;
+   if(y+t.height>innerHeight-8)y=r.top-t.height-8;tip.style.left=x+'px';tip.style.top=y+'px'},250);
+ });
+ document.addEventListener('pointerdown',hide);addEventListener('scroll',hide,true);
+})();
+</script>
+</body>
+</html>

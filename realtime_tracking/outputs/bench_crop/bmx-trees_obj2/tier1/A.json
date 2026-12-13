@@ -1,0 +1,45 @@
+{
+ "found": true,
+ "J&F": 0.632651962452677,
+ "J": 0.6110817119210453,
+ "F": 0.6542222129843087,
+ "fps": 0.3929028260475822,
+ "latency_p50_ms": 2552.5742493334596,
+ "latency_p95_ms": 2556.54287433353,
+ "startup_ms": 2280.386708000151,
+ "first_frame": 0,
+ "frames_shown": 3,
+ "frames_total": 80,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.0594957210123539,
+ "tex_jitter_gt": 0.19479095190763474,
+ "tex_jitter_excess": -0.13529523089528084,
+ "detector_calls": 3,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 0,
+   "J": 0.9213603818615752,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 1,
+   "J": 0.9118847539015607,
+   "finish_ms": 2548.164666000048
+  },
+  {
+   "frame": 77,
+   "J": 0.0,
+   "finish_ms": 5090.317166000204
+  }
+ ],
+ "events": [],
+ "video": "bmx-trees",
+ "object": 2,
+ "tier": 1,
+ "prompt": "the man in the white shirt",
+ "method": "A",
+ "device": "mps",
+ "fps_clock": 30.0
+}

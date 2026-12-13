@@ -1,0 +1,70 @@
+{
+ "found": true,
+ "J&F": 0.9680315810502064,
+ "J": 0.9442308755013149,
+ "F": 0.9918322865990978,
+ "fps": 2.7876930344052835,
+ "latency_p50_ms": 391.3664570005494,
+ "latency_p95_ms": 454.3961026344671,
+ "startup_ms": 2397.227625000596,
+ "first_frame": 0,
+ "frames_shown": 8,
+ "frames_total": 66,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.2911494044320924,
+ "tex_jitter_gt": 0.2905023938843182,
+ "tex_jitter_excess": 0.0006470105477742183,
+ "detector_calls": 2,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 0,
+   "J": 0.9588313413014609,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 1,
+   "J": 0.9622034100393466,
+   "finish_ms": 148.34570800030633
+  },
+  {
+   "frame": 5,
+   "J": 0.9384641755227974,
+   "finish_ms": 505.0164580006822
+  },
+  {
+   "frame": 16,
+   "J": 0.958316068616889,
+   "finish_ms": 904.3892490008147
+  },
+  {
+   "frame": 28,
+   "J": 0.9564023792404732,
+   "finish_ms": 1291.3664570005494
+  },
+  {
+   "frame": 39,
+   "J": 0.956763925729443,
+   "finish_ms": 1725.359582001147
+  },
+  {
+   "frame": 52,
+   "J": 0.9230072463768116,
+   "finish_ms": 2081.8664980015456
+  },
+  {
+   "frame": 63,
+   "J": 0.8998584571832979,
+   "finish_ms": 2511.0368730011032
+  }
+ ],
+ "events": [],
+ "video": "dogs-jump",
+ "object": 2,
+ "tier": 1,
+ "prompt": "the white dog with grey patches",
+ "method": "C",
+ "device": "mps",
+ "fps_clock": 30.0
+}

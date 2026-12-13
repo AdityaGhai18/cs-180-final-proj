@@ -53,6 +53,74 @@ to each method at its real speed.
   gap is run-to-run noise (about ±20% on the Mac). C's background SAM 3 is also treated as free in
   the simulation even though it shares the GPU, so its real speed should be at or below B's.
 
+## Benchmark v2: crop and input size (6 DAVIS videos x 4 prompts)
+
+`tracking/bench.py` runs methods on a simulated 30 fps clock (only shown frames are scored; being slow
+costs fps). `tracking/prompts.json` has 4 prompts per video, from a category name to a sentence.
+
+```bash
+python realtime_tracking/tracking/bench.py --methods B B-crop B@768 B-crop@768 B@512 B-crop@512 A C \
+    --out realtime_tracking/outputs/bench_crop
+python realtime_tracking/tracking/aggregate.py --out realtime_tracking/outputs/bench_crop
+```
+
+`@size` sets EdgeTAM's input size (multiples of 256 only), and `-crop` runs EdgeTAM on a 2x window
+around the last mask. E/F (YOLOE) and G (Grounding DINO) are implemented but not run by default.
+
+Mean J&F over the 21 pairs where SAM 3 started on the right object, and median fps (M3 Pro, 18 GB):
+
+| Method | J&F | fps |
+|---|---|---|
+| B, 1024 | 0.893 (0.921 without one lost-dog run) | 7.9 |
+| B-crop, 1024 | 0.922 | 7.7 |
+| B, 768 | 0.909 | 12.3 |
+| B-crop, 768 | 0.914 | 12.2 |
+| B, 512 | 0.842 | 18.6 |
+| B-crop, 512 | 0.892 | 18.0 |
+| A, SAM 3 every frame | 0.864 (2-3 shown frames) | 0.4 |
+| C, 1024 + background SAM 3 | 0.897 | 2.7 |
+
+- The speed comes from the smaller input; the crop wins back accuracy at 512, most for small objects.
+- 256 is no faster than 512 (about 56 ms of each step is fixed cost inside EdgeTAM).
+- No background SAM 3 check finished in time on these 1.3-3 s clips, so C only shows its GPU cost.
+- Per-run JSON (per-frame J, timings, events) is in `outputs/bench_crop/`; mask `.npz` files are not
+  committed.
+
+## Live camera demo
+
+The live demo that grew out of this experiment is in [live/](live/), and
+[live/README.md](live/README.md) explains its whole pipeline. The full write-up of this experiment
+and the later ones is in [RESEARCH_REPORT.md](../RESEARCH_REPORT.md); `python reproduce.py tracking`
+reruns it.
+
+**Faster find with EfficientSAM3** (distilled SAM 3; ~1 s per Find instead of ~2.5-5 s, smaller memory
+footprint). It needs Python 3.12, so it gets its own environment under `data/` (gitignored):
+
+```bash
+cd realtime_tracking/data
+git clone --depth 1 https://github.com/SimonZeng7108/efficientsam3.git efficientsam3_repo
+uv venv --python 3.12 es3_venv
+uv pip install --python es3_venv/bin/python torch==2.9.1 torchvision==0.24.1 timm==1.0.20 "numpy<2.3" \
+    ftfy==6.1.1 regex iopath huggingface_hub pillow opencv-python-headless einops psutil pycocotools \
+    scipy hydra-core omegaconf transformers==5.23.0 aiohttp==3.12.15
+mkdir es3_weights && curl -L -o es3_weights/efficientsam3_tinyvit.pt \
+    https://huggingface.co/Simon7108528/EfficientSAM3/resolve/main/efficientsam3_ft/efficientsam3_tinyvit.pt
+cd ../.. && realtime_tracking/data/es3_venv/bin/python realtime_tracking/live/server.py   # picks EfficientSAM3
+```
+
+On the first frames of our 24 benchmark prompts, EfficientSAM3-TinyViT found the right object 20/24
+times (SAM 3: 17/24) with slightly coarser masks; on 24 clothing tests it found 23/24 at score 0.3.
+`--detector sam3` forces SAM 3.
+
+Run from the EfficientSAM3 environment, the live demo's 3D wrap also needs the repo's `geometry`
+package, Open3D and moderngl there (`brew install libusb` first; Open3D needs it on macOS):
+
+```bash
+uv pip install --python realtime_tracking/data/es3_venv/bin/python -e geometry open3d==0.20.0 moderngl==5.13.0 matplotlib
+```
+
+The page's Record button saves frames, masks and readings to `data/live_rec/` for offline replay.
+
 ## Notes
 
 - **Use short noun phrases.** SAM 3 found nothing for the dataset sentence "a white car crossing a

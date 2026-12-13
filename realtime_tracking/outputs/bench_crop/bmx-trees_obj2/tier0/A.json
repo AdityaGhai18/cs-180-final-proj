@@ -1,0 +1,45 @@
+{
+ "found": true,
+ "J&F": 0.9335285753505351,
+ "J": 0.8958330134909236,
+ "F": 0.9712241372101468,
+ "fps": 0.39023748419357734,
+ "latency_p50_ms": 2576.183311833787,
+ "latency_p95_ms": 2590.1941930836924,
+ "startup_ms": 2257.090750000316,
+ "first_frame": 0,
+ "frames_shown": 3,
+ "frames_total": 80,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.19768636859953403,
+ "tex_jitter_gt": 0.19479095190763474,
+ "tex_jitter_excess": 0.0028954166918992996,
+ "detector_calls": 3,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 0,
+   "J": 0.9084244821968815,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 1,
+   "J": 0.9124078916092228,
+   "finish_ms": 2560.615666000558
+  },
+  {
+   "frame": 77,
+   "J": 0.8666666666666667,
+   "finish_ms": 5125.0842910003485
+  }
+ ],
+ "events": [],
+ "video": "bmx-trees",
+ "object": 2,
+ "tier": 0,
+ "prompt": "person",
+ "method": "A",
+ "device": "mps",
+ "fps_clock": 30.0
+}

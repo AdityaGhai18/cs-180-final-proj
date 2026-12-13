@@ -108,6 +108,7 @@ from ..keyframes import KeyframeStore
 from ..mesh import reference_diagonal
 from ..pointcloud import Cloud, estimate_normals, masked_cloud, voxel_downsample
 from ..registration import register, umeyama
+from ..gl import make_renderer
 from ..render import Open3DRaycastRenderer, RenderOutput
 from ..scale_filter import ScaleKalman
 from ..texture import triplanar_placement
@@ -282,7 +283,7 @@ class IcpMethod:
         self.grad_thresh = float(grad_thresh)
         self.normal_radius_voxels = float(normal_radius_voxels)
         self.name = icp_name(estimator, target, init, geometry, depth_source, mapping)
-        self.renderer = renderer or Open3DRaycastRenderer()
+        self.renderer = renderer or make_renderer()
         self.seed = seed
         self.keyframes: KeyframeStore | None = None
 

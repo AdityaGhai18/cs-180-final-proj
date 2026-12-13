@@ -1,0 +1,62 @@
+{
+ "found": true,
+ "J&F": 0.936261760637463,
+ "J": 0.8932929810600228,
+ "F": 0.9792305402149032,
+ "fps": 2.7590330863268946,
+ "latency_p50_ms": 419.8087496669056,
+ "latency_p95_ms": 443.6114663997796,
+ "startup_ms": 4690.563332999773,
+ "first_frame": 1,
+ "frames_shown": 6,
+ "frames_total": 52,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.3080319672822952,
+ "tex_jitter_gt": 0.3033615738153458,
+ "tex_jitter_excess": 0.0046703934669494185,
+ "detector_calls": 3,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 1,
+   "J": 0.9060344827586206,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 2,
+   "J": 0.8409174990751017,
+   "finish_ms": 165.70595800021692
+  },
+  {
+   "frame": 6,
+   "J": 0.9310465523276164,
+   "finish_ms": 553.1420830002389
+  },
+  {
+   "frame": 18,
+   "J": 0.8662721893491124,
+   "finish_ms": 944.6107080002548
+  },
+  {
+   "frame": 30,
+   "J": 0.9036144578313253,
+   "finish_ms": 1369.141000000127
+  },
+  {
+   "frame": 43,
+   "J": 0.9118727050183598,
+   "finish_ms": 1812.2290829996928
+  }
+ ],
+ "events": [
+  "object first found on frame 1"
+ ],
+ "video": "drift-chicane",
+ "object": 1,
+ "tier": 1,
+ "prompt": "the white sports car",
+ "method": "C",
+ "device": "mps",
+ "fps_clock": 30.0
+}

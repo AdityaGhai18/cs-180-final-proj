@@ -1,0 +1,55 @@
+{
+ "found": true,
+ "J&F": 0.9841981896217646,
+ "J": 0.9755517236129624,
+ "F": 0.9928446556305669,
+ "fps": 2.976941542594076,
+ "latency_p50_ms": 408.0651871663273,
+ "latency_p95_ms": 415.1988978162141,
+ "startup_ms": 2435.9288329987976,
+ "first_frame": 0,
+ "frames_shown": 5,
+ "frames_total": 40,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.14762226585298777,
+ "tex_jitter_gt": 0.14797358680516481,
+ "tex_jitter_excess": -0.00035132095217704773,
+ "detector_calls": 2,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 0,
+   "J": 0.9755454782877087,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 1,
+   "J": 0.97795678178661,
+   "finish_ms": 148.02562499971827
+  },
+  {
+   "frame": 5,
+   "J": 0.981245311327832,
+   "finish_ms": 539.1361249994588
+  },
+  {
+   "frame": 17,
+   "J": 0.9778084396918477,
+   "finish_ms": 949.3918749994918
+  },
+  {
+   "frame": 29,
+   "J": 0.9652026069708133,
+   "finish_ms": 1343.6609159998625
+  }
+ ],
+ "events": [],
+ "video": "car-shadow",
+ "object": 1,
+ "tier": 1,
+ "prompt": "the white car",
+ "method": "C",
+ "device": "mps",
+ "fps_clock": 30.0
+}

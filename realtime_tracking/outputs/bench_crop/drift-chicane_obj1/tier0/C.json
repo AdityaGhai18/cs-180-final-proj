@@ -1,0 +1,60 @@
+{
+ "found": true,
+ "J&F": 0.9390883880730765,
+ "J": 0.9014005016826127,
+ "F": 0.9767762744635404,
+ "fps": 2.9004445636106793,
+ "latency_p50_ms": 394.8215819997131,
+ "latency_p95_ms": 451.6213818664134,
+ "startup_ms": 2422.8564589993766,
+ "first_frame": 0,
+ "frames_shown": 6,
+ "frames_total": 52,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.3198057055473328,
+ "tex_jitter_gt": 0.31575006544589995,
+ "tex_jitter_excess": 0.004055640101432834,
+ "detector_calls": 2,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 0,
+   "J": 0.8701030927835052,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 1,
+   "J": 0.9004619907601848,
+   "finish_ms": 144.39583300008962
+  },
+  {
+   "frame": 5,
+   "J": 0.9231041814316088,
+   "finish_ms": 511.06145799985825
+  },
+  {
+   "frame": 16,
+   "J": 0.8986397542781922,
+   "finish_ms": 929.2789159999302
+  },
+  {
+   "frame": 28,
+   "J": 0.8774822481646407,
+   "finish_ms": 1294.821581999713
+  },
+  {
+   "frame": 39,
+   "J": 0.9386117426775444,
+   "finish_ms": 1723.8736649997008
+  }
+ ],
+ "events": [],
+ "video": "drift-chicane",
+ "object": 1,
+ "tier": 0,
+ "prompt": "car",
+ "method": "C",
+ "device": "mps",
+ "fps_clock": 30.0
+}

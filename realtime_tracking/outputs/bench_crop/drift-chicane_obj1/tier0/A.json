@@ -1,0 +1,40 @@
+{
+ "found": true,
+ "J&F": 0.9425613709374453,
+ "J": 0.8882283319370023,
+ "F": 0.9968944099378882,
+ "fps": 0.3945218211719827,
+ "latency_p50_ms": 2534.714041999905,
+ "latency_p95_ms": 2534.714041999905,
+ "startup_ms": 2261.367125000106,
+ "first_frame": 0,
+ "frames_shown": 2,
+ "frames_total": 52,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.21941396594047546,
+ "tex_jitter_gt": 0.21280236542224884,
+ "tex_jitter_excess": 0.0066116005182266235,
+ "detector_calls": 2,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 0,
+   "J": 0.8682585426101276,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 1,
+   "J": 0.908198121263877,
+   "finish_ms": 2534.714041999905
+  }
+ ],
+ "events": [],
+ "video": "drift-chicane",
+ "object": 1,
+ "tier": 0,
+ "prompt": "car",
+ "method": "A",
+ "device": "mps",
+ "fps_clock": 30.0
+}

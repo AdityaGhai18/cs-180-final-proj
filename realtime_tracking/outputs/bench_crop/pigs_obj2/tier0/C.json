@@ -1,0 +1,70 @@
+{
+ "found": true,
+ "J&F": 0.11776172987808478,
+ "J": 0.026949167107435067,
+ "F": 0.2085742926487345,
+ "fps": 2.617489767484339,
+ "latency_p50_ms": 436.6306663331974,
+ "latency_p95_ms": 451.4139783664238,
+ "startup_ms": 2417.125167999984,
+ "first_frame": 0,
+ "frames_shown": 8,
+ "frames_total": 79,
+ "wrong_instance": 1.0,
+ "tex_jitter": 0.17132497472422464,
+ "tex_jitter_gt": 0.15976421109267644,
+ "tex_jitter_excess": 0.011560763631548204,
+ "detector_calls": 2,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 0,
+   "J": 0.0,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 1,
+   "J": 0.0,
+   "finish_ms": 151.14954099954048
+  },
+  {
+   "frame": 5,
+   "J": 0.0,
+   "finish_ms": 586.2252489996536
+  },
+  {
+   "frame": 18,
+   "J": 0.0,
+   "finish_ms": 1003.297332999864
+  },
+  {
+   "frame": 31,
+   "J": 0.014394022634875289,
+   "finish_ms": 1447.9654579999988
+  },
+  {
+   "frame": 44,
+   "J": 0.013237230577309585,
+   "finish_ms": 1872.6094580006247
+  },
+  {
+   "frame": 57,
+   "J": 0.024724392593385422,
+   "finish_ms": 2271.171375000449
+  },
+  {
+   "frame": 69,
+   "J": 0.16323769105391026,
+   "finish_ms": 2674.318000000312
+  }
+ ],
+ "events": [],
+ "video": "pigs",
+ "object": 2,
+ "tier": 0,
+ "prompt": "pig",
+ "method": "C",
+ "device": "mps",
+ "fps_clock": 30.0
+}

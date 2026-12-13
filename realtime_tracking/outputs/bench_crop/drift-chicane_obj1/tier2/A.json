@@ -1,0 +1,40 @@
+{
+ "found": true,
+ "J&F": 0.9423561334960721,
+ "J": 0.8878178570542559,
+ "F": 0.9968944099378882,
+ "fps": 0.39292496680037303,
+ "latency_p50_ms": 2545.0151670002015,
+ "latency_p95_ms": 2545.0151670002015,
+ "startup_ms": 2251.3949590002085,
+ "first_frame": 0,
+ "frames_shown": 2,
+ "frames_total": 52,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.21983027458190918,
+ "tex_jitter_gt": 0.21280236542224884,
+ "tex_jitter_excess": 0.007027909159660339,
+ "detector_calls": 2,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 0,
+   "J": 0.8670520231213873,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 1,
+   "J": 0.9085836909871244,
+   "finish_ms": 2545.0151670002015
+  }
+ ],
+ "events": [],
+ "video": "drift-chicane",
+ "object": 1,
+ "tier": 2,
+ "prompt": "the car on the race track",
+ "method": "A",
+ "device": "mps",
+ "fps_clock": 30.0
+}

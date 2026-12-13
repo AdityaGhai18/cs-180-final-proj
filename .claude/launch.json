@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "live-camera-demo",
+      "runtimeExecutable": ".venv/bin/python",
+      "runtimeArgs": ["realtime_tracking/live/server.py"],
+      "port": 8766
+    }
+  ]
+}

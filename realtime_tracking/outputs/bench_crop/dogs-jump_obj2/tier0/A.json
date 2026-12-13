@@ -1,0 +1,40 @@
+{
+ "found": true,
+ "J&F": 0.9828557162869955,
+ "J": 0.9657114325739911,
+ "F": 1.0,
+ "fps": 0.3745639138696418,
+ "latency_p50_ms": 2669.771333999961,
+ "latency_p95_ms": 2669.771333999961,
+ "startup_ms": 2249.2950000005294,
+ "first_frame": 0,
+ "frames_shown": 2,
+ "frames_total": 66,
+ "wrong_instance": 0.0,
+ "tex_jitter": 0.07482040673494339,
+ "tex_jitter_gt": 0.07378744333982468,
+ "tex_jitter_excess": 0.0010329633951187134,
+ "detector_calls": 2,
+ "inserts": 0,
+ "hard_resets": 0,
+ "per_frame": [
+  {
+   "frame": 0,
+   "J": 0.9634102161574689,
+   "finish_ms": 0.0
+  },
+  {
+   "frame": 1,
+   "J": 0.9680126489905132,
+   "finish_ms": 2669.771333999961
+  }
+ ],
+ "events": [],
+ "video": "dogs-jump",
+ "object": 2,
+ "tier": 0,
+ "prompt": "dog",
+ "method": "A",
+ "device": "mps",
+ "fps_clock": 30.0
+}
