@@ -4,8 +4,22 @@
     {
       "name": "live-camera-demo",
       "runtimeExecutable": ".venv/bin/python",
-      "runtimeArgs": ["realtime_tracking/live/server.py"],
+      "runtimeArgs": [
+        "realtime_tracking/live/server.py"
+      ],
       "port": 8766
+    },
+    {
+      "name": "website",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "8000",
+        "-d",
+        "website/site"
+      ],
+      "port": 8000
     }
   ]
 }

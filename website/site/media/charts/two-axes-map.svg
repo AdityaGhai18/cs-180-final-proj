@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 368" role="img" aria-labelledby="title desc">
+  <title id="title">What the edit follows and when it runs</title>
+  <desc id="desc">Examples grouped by how they place a pattern and whether they process a recording or a live feed. Our webcam filter grows a 3D mesh as new sides appear.</desc>
+  <style>
+    text { font: 18px Arial,sans-serif; fill: #253343 }
+    .head { font-weight: bold; fill: #195f9e }
+    .row { font-weight: bold; fill: #176f41 }
+    .title { font-size: 20px; font-weight: bold }
+    .ours { font-weight: bold; fill: #a13b10 }
+    .note { font-size: 16px; fill: #536373 }
+  </style>
+  <rect width="840" height="368" fill="#f6f8fa"/>
+  <text x="24" y="44" class="title">What it follows</text>
+  <g text-anchor="middle">
+    <text x="350" y="44" class="head">Recorded video</text>
+    <text x="666" y="44" class="head">Live camera</text>
+  </g>
+  <path d="M24 65H816 M24 156H816 M24 257H816 M194 20V344 M508 20V344" fill="none" stroke="#cfdae1" stroke-width="1.5"/>
+  <text x="24" y="118" class="row">3D surface</text>
+  <text x="24" y="213" class="row">2D map or patch</text>
+  <text x="24" y="308" class="row">Whole frame</text>
+  <rect x="518" y="74" width="298" height="73" rx="8" fill="#ffe8d8"/>
+  <g text-anchor="middle">
+    <text x="666" y="104" class="ours">Our growing mesh</text>
+    <text x="666" y="130" class="note">11–12 fps on a MacBook</text>
+    <text x="350" y="199">Layered Neural Atlases</text>
+    <text x="350" y="225">CoDeF and Text2LIVE</text>
+    <text x="666" y="199">Virtual mirror</text>
+    <text x="666" y="225" class="note">A patch tracks a shirt</text>
+    <text x="350" y="294">Video style transfer</text>
+    <text x="350" y="320" class="note">Ruder et al., 2016</text>
+  </g>
+</svg>

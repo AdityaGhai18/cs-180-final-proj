@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 536 360" role="img" aria-labelledby="title desc">
+  <title id="title">Tracking speed and mask accuracy</title>
+  <desc id="desc">Mean J and F against median frames per second on 21 pairs on an M3 Pro. At 512 pixels the crop scores 0.892 at 18 frames per second. The full frame scores 0.842 at 18.6.</desc>
+  <style>
+    text { font: 15px Arial,sans-serif; fill: #263342 }
+    .heading { font-size: 20px; font-weight: bold }
+    .muted { fill: #516274 }
+    .crop { fill: #176f41; font-weight: bold }
+    .full { fill: #1b62a6 }
+    .sam { fill: #ac4118 }
+  </style>
+  <rect width="536" height="360" fill="#f6f8fa"/>
+  <text x="22" y="32" class="heading">Tracking speed and mask accuracy</text>
+  <circle cx="28" cy="59" r="5.5" fill="#1b62a6"/>
+  <text x="41" y="64">EdgeTAM, full frame</text>
+  <path d="M211 52l7 7-7 7-7-7Z" fill="#176f41"/>
+  <text x="226" y="64">EdgeTAM, crop</text>
+  <rect x="361" y="53" width="11" height="11" fill="#ac4118"/>
+  <text x="381" y="64">SAM 3</text>
+  <text x="22" y="94" class="muted">Mean J&amp;F score</text>
+  <path d="M66 112H506 M66 148H506 M66 184H506 M66 220H506 M66 256H506 M66 292H506" fill="none" stroke="#d4dee5"/>
+  <g text-anchor="end" class="ticks">
+    <text x="56" y="117">0.93</text>
+    <text x="56" y="153">0.91</text>
+    <text x="56" y="189">0.89</text>
+    <text x="56" y="225">0.87</text>
+    <text x="56" y="261">0.85</text>
+    <text x="56" y="297">0.83</text>
+  </g>
+  <path d="M66 112V292H506 M66 292v5 M176 292v5 M286 292v5 M396 292v5 M506 292v5" fill="none" stroke="#8796a3"/>
+  <g text-anchor="middle">
+    <text x="66" y="315">0</text><text x="176" y="315">5</text><text x="286" y="315">10</text>
+    <text x="396" y="315">15</text><text x="506" y="315">20</text>
+    <text x="286" y="342" class="muted">Median frames per second</text>
+  </g>
+  <!-- x = 66 + 22 fps, y = 112 + 1800 (0.93 - score). Source: realtime_tracking/README.md. -->
+  <g fill="#1b62a6" stroke="white" stroke-width="1.5">
+    <circle cx="239.8" cy="178.6" r="6"><title>1024 px · 7.9 fps · 0.893</title></circle>
+    <circle cx="336.6" cy="149.8" r="6"><title>768 px · 12.3 fps · 0.909</title></circle>
+    <circle cx="475.2" cy="270.4" r="6"><title>512 px · 18.6 fps · 0.842</title></circle>
+  </g>
+  <g fill="#176f41" stroke="white" stroke-width="1.5">
+    <path d="M235.4 119.4l7 7-7 7-7-7Z"><title>1024 px · 7.7 fps · 0.922</title></path>
+    <path d="M334.4 133.8l7 7-7 7-7-7Z"><title>768 px · 12.2 fps · 0.914</title></path>
+    <circle cx="462" cy="180.4" r="12" fill="none" stroke="#68ac86"/>
+    <path d="M462 172.4l8 8-8 8-8-8Z"><title>512 px · 18 fps · 0.892</title></path>
+  </g>
+  <rect x="69.3" y="225.3" width="11" height="11" fill="#ac4118"/>
+  <text x="88" y="236" class="sam">SAM 3 every frame</text>
+  <g text-anchor="end">
+    <text x="221" y="131" class="crop">1024 px</text>
+    <text x="226" y="184" class="full">1024 px</text>
+    <text x="444" y="186" class="crop">512 px</text>
+    <text x="461" y="276" class="full">512 px</text>
+  </g>
+  <text x="332" y="129" class="crop">768 px</text>
+  <text x="318" y="172" class="full">768 px</text>
+</svg>
