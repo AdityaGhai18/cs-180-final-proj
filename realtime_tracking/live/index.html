@@ -63,7 +63,6 @@ video{display:none}
   <input id="prompt" type="text" value="hat" placeholder="hat, mug…" aria-label="What to cover" disabled>
   <button id="find" type="button" disabled>Find</button>
   <button id="stop" type="button" disabled>Stop</button>
-  <label class="mute"><input id="synced" type="checkbox" checked> Show the tracked frame (no lag)</label>
   <label class="mute"><input id="mirror" type="checkbox" checked> Mirror</label>
   <label class="mute" hidden><input id="extendOn" type="checkbox" checked> Extend to new surface</label>
   <label class="mute" hidden><input id="curveOn" type="checkbox"> Curve with depth</label>
@@ -95,7 +94,7 @@ video{display:none}
   <option value="auto">Auto (depth model's guess)</option></select></label>
  <p class="mute timing">The 3D shape depends on this: a wrong value stretches or flattens the object and makes turns look smaller or bigger. Applies on the next Find.</p>
  <label class="mute fov"><span><input type="checkbox" id="atlas" checked> Follow the image's motion</span></label>
- <p class="mute timing">Moves the pattern with the video itself where the 3D shape is unreliable (thin parts like a cap's bill, the outline), so it bends with the object and doesn't shatter.</p>
+ <p class="mute timing">Where the 3D shape is unsure, such as thin parts and the object's edges, the pattern follows how the object moves in the video instead. It then bends with the object rather than breaking apart.</p>
  <p class="mute timing" id="timing"></p>
  <span hidden><span id="shapeName"></span><b id="mms"></b><b id="dms"></b><b id="pose"></b><b id="sms"></b><b id="w3d"></b></span>
 </details></div>
@@ -191,7 +190,7 @@ function buildLayer(){
  lctx.putImageData(img,0,0);return true;
 }
 function render(){
- const synced=$('synced').checked&&maskFrame&&state==='tracking';
+ const synced=maskFrame&&state==='tracking';  // show the frame the texture was made for, so they line up
  if(video.readyState>=2)wrap(synced?maskFrame:video);
  if(recorder&&recorder.state==='recording'){
   recordingCtx.save();
