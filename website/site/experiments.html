@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Experiment log · Real-time texture wrapping</title>
+  <meta name="description" content="Every experiment behind our real-time texture wrapping system: the question, what we did, what we found, and what we decided.">
+  <link rel="stylesheet" href="css/site.css">
+</head>
+<body>
+
+<!-- Cards are drafted from RESEARCH_REPORT.md. Every TODO box is a note for the team: delete it once done. -->
+
+<header class="hero">
+  <div class="course">CS 180 · Fall 2026 · Appendix</div>
+  <h1>Experiment log</h1>
+  <p class="tagline">Every experiment behind the live demo: the question, what we did, what we found, and what we decided.</p>
+  <nav class="links">
+    <a href="index.html">Back to the write-up</a>
+    <a href="https://github.com/AdityaGhai18/cs-180-final-proj">Code</a>
+  </nav>
+</header>
+
+<main class="wrap">
+
+  <section>
+    <h2>How we measured</h2>
+    <p>Most experiments share one evaluation harness (the <code>wrap3d</code> package): every method runs on the same clips with the same masks, texture placement and shading, and is scored the same way.</p>
+    <ul>
+      <li><strong>Slip:</strong> how far a spot on the object drifts from its place on the pattern, in pattern tiles (1.0 = one repeat). Lower is better.</li>
+      <li><strong>Coverage:</strong> the share of the object that gets a pattern. Frames where a method gives up count as zero.</li>
+      <li><strong>Pose error:</strong> rotation error in degrees, where the true pose is known.</li>
+      <li><strong>Frame rate and latency:</strong> clips are replayed against a 30 fps clock, so a slow method skips frames as it would with a live camera.</li>
+    </ul>
+    <p>Clips come from synthetic renders, YCB-Video, Kubric MOVi-E, TMT, POT-280 and DAVIS 2017, split into tuning and scoring clips. Experiments ran on M3 Pro and M4 Pro MacBooks unless noted.</p>
+  </section>
+
+  <!-- ===================================================================== -->
+  <section class="group">
+    <h2>Find and follow the object</h2>
+
+    <article class="card">
+      <h3>Exp 0 · Still-image baseline <span class="tag realism">Realism</span></h3>
+      <dl>
+        <dt>Question</dt><dd>Can a text prompt and a segmentation model put a texture on the right object at all?</dd>
+        <dt>What we did</dt><dd>SAM 3 turns the prompt into a mask; the texture is tiled inside the mask and multiplied by the photo's brightness so it picks up the object's shading. Three test photos.</dd>
+        <dt>What we found</dt><dd>SAM 3 found the right object in all three photos, and multiplying by brightness already gives believable shading. But the pattern runs straight across curved surfaces, because a flat tile ignores shape.</dd>
+        <dt>Decision</dt><dd class="decision">Next: bend the texture with geometry, and move to video.</dd>
+      </dl>
+      <figure>
+        <div class="grid grid-3">
+          <img src="media/experiments/exp0-tabby_cat.jpg" alt="A cat with a flat texture inside its mask" loading="lazy">
+          <img src="media/experiments/exp0-running_shoe.jpg" alt="A running shoe with a flat texture inside its mask" loading="lazy">
+          <img src="media/experiments/exp0-monstera_plant.jpg" alt="A plant with a flat texture inside its mask" loading="lazy">
+        </div>
+        <figcaption>Prompts: "tabby cat", "running shoe", "monstera plant".</figcaption>
+      </figure>
+    </article>
+
+    <article class="card">
+      <h3>Tracking · Text-prompted segmentation at video rate <span class="tag speed">Speed</span></h3>
+      <dl>
+        <dt>Question</dt><dd>SAM 3 takes seconds per frame on a laptop. Can we follow a named object fast enough to texture it live?</dd>
+        <dt>What we did</dt><dd>Compared SAM 3 on every frame, SAM 3 once plus the EdgeTAM video tracker (with and without a background re-check), and SAM 3 once plus feature matching. Then varied EdgeTAM's input size and whether it runs on a crop around the last mask (21 video-prompt pairs on DAVIS).</dd>
+        <dt>What we found</dt><dd>SAM 3 every frame: 0.4 fps. SAM 3 once plus EdgeTAM: 5 fps with better accuracy on car-shadow (J&amp;F 0.99 vs 0.96). At 512 px on a crop, EdgeTAM runs at 18 fps (J&amp;F 0.892, against 0.893 at 1024 px on the whole frame).</dd>
+        <dt>Decision</dt><dd class="decision">Kept: SAM 3 once, then EdgeTAM at 512 px on a crop.</dd>
+      </dl>
+      <figure>
+        <video data-loop preload="metadata" poster="media/experiments/tracking-car-shadow.jpg" src="media/experiments/tracking-car-shadow.mp4" muted loop playsinline></video>
+        <figcaption>TODO: caption for the car-shadow side-by-side.</figcaption>
+      </figure>
+    </article>
+
+    <article class="card">
+      <h3>Exp 8 · The model's outline instead of segmenting every frame <span class="tag speed">Speed</span></h3>
+      <dl>
+        <dt>Question</dt><dd>If 3D tracking is reliable, the drawn model's outline already says where the object is. Can it replace EdgeTAM on most frames?</dd>
+        <dt>What we did</dt><dd>Six modes, from EdgeTAM every frame to the model's outline alone, with segmentation timed live.</dd>
+        <dt>What we found</dt><dd>2.1–2.6× faster (8.0 → 16.5–20.4 fps), but the outline misses anything passing in front of the object and keeps drawing a wrong pose without noticing. All six modes textured only the surface seen in the first frame.</dd>
+        <dt>Decision</dt><dd class="decision">Dropped: keep segmenting every frame. Work next on covering surface the first frame didn't show.</dd>
+      </dl>
+    </article>
+  </section>
+
+  <!-- ===================================================================== -->
+  <section class="group">
+    <h2>Keep the texture attached</h2>
+
+    <article class="card">
+      <h3>Exp 1 · How far can 2D tracking get? <span class="tag realism">Realism</span></h3>
+      <dl>
+        <dt>Question</dt><dd>Can image-space tracking keep a texture attached without any 3D model?</dd>
+        <dt>What we did</dt><dd>A bounding box, a RANSAC homography, a 2D triangle mesh moved by tracked points, and dense optical flow (DIS, Farnebäck). 168 runs across all datasets.</dd>
+        <dt>What we found</dt><dd>The homography balances the two best (70–99% coverage on five datasets, 234 fps), but the texture slides when the object rotates. Dense flow keeps the texture attached best where it works, but covers too little of the object.</dd>
+        <dt>Decision</dt><dd class="decision">Add geometry, since a 2D method can't tell that a surface curves away.</dd>
+      </dl>
+    </article>
+
+    <article class="card">
+      <h3>Exp 2 · Does better geometry give better wrapping? <span class="tag realism">Realism</span></h3>
+      <dl>
+        <dt>Question</dt><dd>With tracking taken out (true poses), how much does the shape matter?</dd>
+        <dt>What we did</dt><dd>Plane, cylinder and ellipsoid fits, and meshes from Depth Pro and Depth Anything V2 depth, each textured by projection or triplanar mapping. 628 configurations on 13 clips.</dd>
+        <dt>What we found</dt><dd>Depth Pro had the lowest projection error of the predicted shapes on all 13 clips; simple fits were close. Getting the object's size and distance right mattered more than the shape family: without it, error roughly doubled.</dd>
+        <dt>Decision</dt><dd class="decision">Kept: a mesh from Depth Pro depth.</dd>
+      </dl>
+    </article>
+
+    <article class="card">
+      <h3>Exp 3 · Build the shape once, track its pose with PnP <span class="tag realism">Realism</span> <span class="tag speed">Speed</span></h3>
+      <dl>
+        <dt>Question</dt><dd>If the shape is built once, can tracking its 3D pose keep the texture attached at close to 2D cost?</dd>
+        <dt>What we did</dt><dd>A mesh from first-frame depth; corner points followed with Lucas-Kanade optical flow; pose solved each frame with PnP and RANSAC.</dd>
+        <dt>What we found</dt><dd>Less slip than the homography on every dataset (synthetic 0.010 tiles, 95% coverage), at 40–54 fps for the wrapping alone. But it's confidently wrong on low-texture objects, never recovers once its points die, and only knows the surface seen first.</dd>
+        <dt>Decision</dt><dd class="decision">Kept: PnP became the pose method.</dd>
+      </dl>
+    </article>
+
+    <article class="card">
+      <h3>Exp 4 · Fresh depth every frame, aligned with ICP <span class="tag realism">Realism</span></h3>
+      <dl>
+        <dt>Question</dt><dd>Would aligning new depth every frame (ICP) beat a fixed shape and PnP?</dd>
+        <dt>What we did</dt><dd>Point-to-point, point-to-plane and colored ICP, with and without rebuilding the shape each frame. 319 runs.</dd>
+        <dt>What we found</dt><dd>The best ICP variant lost a median 75% of frames; PnP lost none. ICP slides around symmetric shapes because it only sees shape.</dd>
+        <dt>Decision</dt><dd class="decision">Dropped.</dd>
+      </dl>
+    </article>
+
+    <article class="card">
+      <h3>Exp 6 · Bundle adjustment <span class="tag realism">Realism</span></h3>
+      <dl>
+        <dt>Question</dt><dd>Does jointly refining recent poses and 3D points reduce drift enough to pay for itself?</dd>
+        <dt>What we did</dt><dd>No refinement, pose-only, and joint refinement over 3–5 keyframes with 20–200 ms time caps. 612 runs.</dd>
+        <dt>What we found</dt><dd>Large gains on turntables (e.g. 21.2° → 5.2° rotation error) but unpredictable on long turn-aways. It was the only setting that made the texture visibly jump, and it cost about 7 fps.</dd>
+        <dt>Decision</dt><dd class="decision">Dropped from the live demo; kept as an option for turntable-like motion.</dd>
+      </dl>
+    </article>
+
+    <article class="card">
+      <h3>Exp 9 · Feed-forward 3D models for the pose <span class="tag speed">Speed</span></h3>
+      <dl>
+        <dt>Question</dt><dd>Can models that predict camera motion directly from video (CUT3R, VGGT) replace PnP?</dd>
+        <dt>What we did</dt><dd>Ran both on the Mac's GPU with the background kept, grayed out or blurred.</dd>
+        <dt>What we found</dt><dd>401 ms (CUT3R) and 2.6 s (VGGT) per frame, against a 33 ms budget. At best VGGT matched PnP on synthetic pose, and neither knows when it's wrong.</dd>
+        <dt>Decision</dt><dd class="decision">Dropped: too slow for the live loop on a laptop.</dd>
+      </dl>
+    </article>
+  </section>
+
+  <!-- ===================================================================== -->
+  <section class="group">
+    <h2>Cover surface the camera hadn't seen</h2>
+
+    <article class="card">
+      <h3>Exp 5 · Surface memory <span class="tag realism">Realism</span></h3>
+      <dl>
+        <dt>Question</dt><dd>Does adding new surface to the model as it comes into view pay for itself?</dd>
+        <dt>What we did</dt><dd>PnP tracking plus background jobs that run depth on new keyframes, align it to the model with ICP, and add uncovered surface; several update schedules.</dd>
+        <dt>What we found</dt><dd>Little change on typical clips, but on a long turn-away, coverage went from 19% to 41% and lost frames from 66% to none.</dd>
+        <dt>Decision</dt><dd class="decision">Kept the idea; fast grow builds on it.</dd>
+      </dl>
+    </article>
+
+    <article class="card">
+      <h3>Exp 10 · Complete the shape up front <span class="tag realism">Realism</span></h3>
+      <dl>
+        <dt>Question</dt><dd>An image-to-3D model (SAM 3D Objects) guesses the object's back from one photo. Is the guess good enough to texture before it's seen?</dd>
+        <dt>What we did</dt><dd>Built the predicted mesh from the first frame, registered it to the depth, and tracked it with PnP.</dd>
+        <dt>What we found</dt><dd>251–353 s per object at startup. Our fit checks accepted it on all synthetic clips and rejected it on all real ones; with checks off, it textured newly seen surface about 4× more accurately on one real clip.</dd>
+        <dt>Decision</dt><dd class="decision">Not adopted, but the most promising idea for next steps.</dd>
+      </dl>
+    </article>
+
+    <article class="card">
+      <h3>Exp 11 · A growing surfel model <span class="tag realism">Realism</span></h3>
+      <dl>
+        <dt>Question</dt><dd>Can a model that grows as new surface appears keep full coverage without losing attachment?</dd>
+        <dt>What we did</dt><dd>Pose from dense optical flow plus ICP against the stored model; new surface added once seen in two frames. Run on an RTX 2080 Ti.</dd>
+        <dt>What we found</dt><dd>100% coverage on every unoccluded clip and never lost, but a worse pose than PnP (6–19° against 2–10°), and pieces added at a bad pose keep their error.</dd>
+        <dt>Decision</dt><dd class="decision">Take the growth, not the pose: grow on top of PnP, and pause while the pose is uncertain.</dd>
+      </dl>
+    </article>
+
+    <article class="card">
+      <h3>Exp 12 · New depth fitted to the model <span class="tag realism">Realism</span></h3>
+      <dl>
+        <dt>Question</dt><dd>Exp 5's ICP alignment often failed and left cracks. Does fitting only the new depth's scale and shift, at the known PnP pose, work better?</dd>
+        <dt>What we did</dt><dd>Same as Exp 5, but with scale-and-shift fitting, and with the new pixels meshed so they overlap the old mesh and close the seams.</dd>
+        <dt>What we found</dt><dd>On DAVIS car-roundabout: the same slip as Exp 5 (0.067 vs 0.066) with 96% coverage instead of 74%.</dd>
+        <dt>Decision</dt><dd class="decision">Kept: the live 3D option before fast grow.</dd>
+      </dl>
+      <figure>
+        <video data-loop preload="metadata" poster="media/experiments/new-surface-comparison.jpg" src="media/experiments/new-surface-comparison.mp4" muted loop playsinline></video>
+        <figcaption>The same clip with Exp 5 memory, Exp 11 growing model, and two versions of Exp 12. TODO: confirm the labels.</figcaption>
+      </figure>
+    </article>
+
+    <article class="card">
+      <h3>Fast grow · The live demo <span class="tag speed">Speed</span> <span class="tag realism">Realism</span></h3>
+      <dl>
+        <dt>Question</dt><dd>On turning objects, Exp 12's fit check rejected most updates. Can growth keep up live?</dd>
+        <dt>What we did</dt><dd>Ask for depth only when part of the mask is bare and the object has turned, fit it by scale where it overlaps the model, blend away the seam, and mesh only the new pixels. Then made it work on objects held in a hand: conformal flattening, a fixed 60° field of view, a flow atlas for thin parts, carrying the pattern when the pose is lost, and depth on a zoomed crop.</dd>
+        <dt>What we found</dt><dd>Coverage over the last 10 frames went from 0.42–0.57 (Exp 12) to 1.00 on three clips. The field-of-view fix cut rotation error on a synthetic turn from 18.6° to 1.5°; carrying the pattern when lost took blank frames on a folding cap from 25 of 118 to 0.</dd>
+        <dt>Decision</dt><dd class="decision">This is the live demo.</dd>
+      </dl>
+      <p class="todo">Add a clip once the gallery recordings exist.</p>
+    </article>
+
+    <article class="card">
+      <h3>Exp 7 · Local deformation <span class="tag realism">Realism</span></h3>
+      <dl>
+        <dt>Status</dt><dd>Planned for clothing and other flexible surfaces, but not run.</dd>
+      </dl>
+    </article>
+  </section>
+
+  <section>
+    <h2>Reproducing the experiments</h2>
+    <p>Every experiment reruns with one command from the repo root. Datasets, model weights and run outputs aren't committed; <code>setup</code> downloads them.</p>
+    <pre><code>python reproduce.py               # list everything
+python reproduce.py setup --run   # datasets and cached masks (large downloads)
+python reproduce.py exp3 --run    # rerun one experiment</code></pre>
+  </section>
+
+</main>
+
+<footer>CS 180 · Fall 2026</footer>
+
+<script src="js/site.js"></script>
+</body>
+</html>

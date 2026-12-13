@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Real-time texture wrapping · CS 180</title>
+  <meta name="description" content="Name an object and pick a pattern. The pattern wraps around that object in live video and follows its 3D shape, on a laptop.">
+  <link rel="stylesheet" href="css/site.css">
+</head>
+<body>
+
+<!-- Every TODO box is a note for the team: delete it once its section is written. -->
+
+<header class="hero">
+  <div class="course">CS 180 · Fall 2026 · Final project</div>
+  <h1>Real-time texture wrapping</h1>
+  <div class="authors">Aaditya Agnihotri, Adi Ghai, Arshia Nayebnazar, Deena Sun</div>
+  <p class="tagline">Name an object and pick a pattern. The pattern wraps around that object in live video and follows its 3D shape, on a laptop.</p>
+  <nav class="links">
+    <a href="https://github.com/AdityaGhai18/cs-180-final-proj">Code</a>
+    <a href="#">Slides</a>
+    <a href="experiments.html">Experiment log</a>
+  </nav>
+</header>
+
+<main>
+
+<div class="wide">
+  <figure>
+    <div class="placeholder"><div><strong>media/hero/teaser.mp4</strong>10–15 s screen recording of the page: type "mug", press Find, turn the mug, switch from checker to orange peel mid-turn.</div></div>
+    <figcaption>TODO caption: the prompt, the texture, and that this runs live on a MacBook.</figcaption>
+  </figure>
+</div>
+
+<div class="wrap">
+
+  <nav class="toc" aria-label="Contents">
+    <ol>
+      <li><a href="#goal">What we're trying to do</a></li>
+      <li><a href="#existing">What exists, and where it stops</a></li>
+      <li><a href="#idea">Our idea</a></li>
+      <li><a href="#tried">What we tried, along each axis</a></li>
+      <li><a href="#method">How it works</a></li>
+      <li><a href="#results">Results</a></li>
+      <li><a href="#limits">Limits and next steps</a></li>
+      <li><a href="#data">Data, compute, and time</a></li>
+      <li><a href="#agents">Working with coding agents</a></li>
+      <li><a href="#refs">Team and references</a></li>
+    </ol>
+  </nav>
+
+  <!-- ~150 words. Heilmeier Q1: objectives, no jargon. -->
+  <section id="goal">
+    <h2>What we're trying to do</h2>
+    <p class="todo">Write with no jargon at all, around the mug example. End with the applications: previewing designs, virtual try-ons, creative filters.</p>
+    <div class="axes">
+      <div class="speed">
+        <h3><span class="tag speed">Speed</span></h3>
+        <p>The pattern appears while you move the object, on a laptop. Video editors that do this process a recorded clip for minutes on a datacenter GPU.</p>
+      </div>
+      <div class="realism">
+        <h3><span class="tag realism">Realism</span></h3>
+        <p>The pattern looks printed on. It stays on the same spot as the object moves, bends with its shape, and covers new sides as they turn into view.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ~300 words. Heilmeier Q2, and positioning against existing work. -->
+  <section id="existing">
+    <h2>What exists, and where it stops</h2>
+    <p class="todo">Main point: existing work gets one axis or the other. Offline editors look realistic but are slow; live filters are fast but flat, or only work on prepared objects. Nobody does both. Name the closest neighbors and what we took from them: Hilsmann &amp; Eisert is the ancestor of our 2D mesh and brightness shading; Layered Neural Atlases inspired our live flow atlas.</p>
+  </section>
+</div>
+
+<div class="wide">
+  <figure>
+    <div class="placeholder" style="--ratio: 2 / 1"><div><strong>media/charts/two-axes-map.svg</strong>Existing work on two axes: speed across (offline, minutes per video → live on a laptop), realism up (whole-frame restyle → flat 2D patch → follows the 3D shape). Ours sits top-right.</div></div>
+    <figcaption>TODO caption.</figcaption>
+  </figure>
+</div>
+
+<div class="wide">
+  <div class="grid grid-2">
+    <figure>
+      <img src="media/related/ruder-style-transfer.jpg" alt="Video frames restyled to look like a painting" loading="lazy">
+      <figcaption>Artistic style transfer for videos restyles the whole frame (Ruder, Dosovitskiy &amp; Brox 2016).</figcaption>
+    </figure>
+    <figure>
+      <img src="media/related/text2live.jpg" alt="A cake edited from text to look like an Oreo cake" loading="lazy">
+      <figcaption>Text2LIVE makes localized edits from text, but fits each video offline (Bar-Tal et al. 2022).</figcaption>
+    </figure>
+    <figure>
+      <img src="media/related/refacade.jpg" alt="A hand retextured with a material from a reference image" loading="lazy">
+      <figcaption>Refaçade transfers a texture from a reference image, with a large diffusion model (Huang et al. 2025).</figcaption>
+    </figure>
+    <figure>
+      <img src="media/related/virtual-mirror.jpg" alt="A person at a virtual mirror with a pattern placed on their shirt" loading="lazy">
+      <figcaption>The virtual mirror runs live, but places one flat patch on a shirt (Hilsmann &amp; Eisert 2009).</figcaption>
+    </figure>
+  </div>
+</div>
+
+<div class="wrap">
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr><th>Work</th><th>Live</th><th>On a laptop</th><th>One object you name</th><th>Follows the 3D shape</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Artistic style transfer for video (Ruder et al. 2016)</td><td>no</td><td>no</td><td>no, whole frame</td><td>no</td></tr>
+        <tr><td>Layered Neural Atlases (Kasten et al. 2021), CoDeF</td><td>no, fit per video</td><td>no</td><td>yes</td><td>2D atlas</td></tr>
+        <tr><td>Text2LIVE (Bar-Tal et al. 2022)</td><td>no</td><td>no</td><td>yes, from text</td><td>2D atlas</td></tr>
+        <tr><td>Refaçade (Huang et al. 2025), diffusion editors</td><td>no</td><td>no, datacenter GPU</td><td>yes</td><td>implicit</td></tr>
+        <tr><td>Virtual mirror (Hilsmann &amp; Eisert 2009), AR filters</td><td>yes</td><td>yes</td><td>prepared objects only</td><td>2D mesh or authored template</td></tr>
+        <tr class="ours"><td>Ours</td><td>11–12 fps</td><td>Apple-silicon Mac</td><td>any object, from text</td><td>grows a 3D mesh</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- ~250 words. Heilmeier Q3: what's new, and why we thought it would work. -->
+  <section id="idea">
+    <h2>Our idea</h2>
+    <div class="todo">The division of labor: the big foundation models run once, and classic CS 180 tools (optical flow, PnP, RANSAC, inverse warping, mipmaps) do the work on every frame. Then three ideas, each with its axis and one number:
+      <ul>
+        <li><span class="tag speed">Speed</span> Heavy models once, light tools every frame: SAM 3 on every frame runs at 0.4 fps; SAM 3 once plus EdgeTAM runs at 5–18 fps with equal or better mask accuracy.</li>
+        <li><span class="tag realism">Realism</span> A 3D model tracked with PnP: slips less than a homography on every dataset and covers far more than dense flow, at 40–54 fps for the wrapping alone (Exp 3).</li>
+        <li><span class="tag speed">Speed</span> <span class="tag realism">Realism</span> Grow the shape and borrow the video's motion: coverage at the end of car-roundabout 0.57 → 1.00 with fast grow; dense optical flow fills in where the 3D model is wrong.</li>
+      </ul>
+      Close with why we expected it to work: each piece is fast and well understood. The risk was in putting them together, and we could measure that on both axes.</div>
+  </section>
+
+  <!-- ~450 words. Heilmeier Q6 and the staff's "creative process": two threads that pull against each other. -->
+  <section id="tried">
+    <h2>What we tried, along each axis</h2>
+    <p class="todo">Tell it as two threads, where every realism gain had to fit the speed budget. Organize by decision rather than by date. Use the class presentation as a waypoint ("at presentation time we had X; since then we added Y"). Full details live in the <a href="experiments.html">experiment log</a>.</p>
+
+    <h3><span class="tag speed">Speed</span> Find once, track cheaply</h3>
+    <p class="todo">Still image first (Exp 0) → SAM 3 once, then EdgeTAM at 512 px on a crop (tracking experiment) → shortcuts we dropped because they cost too much: skipping segmentation (Exp 8) and feed-forward 3D models at 0.4–2.6 s a frame (Exp 9).</p>
+  </section>
+</div>
+
+<div class="wide">
+  <div class="grid grid-2">
+    <figure>
+      <img src="media/pipeline/sam3-first-frame.jpg" alt="SAM 3's mask of a car on the first frame" loading="lazy">
+      <figcaption>SAM 3 finds the object from the text prompt once, on the first frame.</figcaption>
+    </figure>
+    <figure>
+      <img src="media/pipeline/edgetam-later-frame.jpg" alt="EdgeTAM's mask of the same car on a later frame" loading="lazy">
+      <figcaption>EdgeTAM follows the mask on every later frame, on a crop around the last mask.</figcaption>
+    </figure>
+  </div>
+</div>
+
+<div class="wrap">
+  <section>
+    <h3><span class="tag realism">Realism</span> From a flat patch to a growing 3D shape</h3>
+    <p class="todo">2D isn't enough (Exp 1) → a mesh from one depth map tracked with PnP (Exps 2–4; bundle adjustment, Exp 6, cost ~7 fps and caused jumps) → the main limit becomes surface the camera hasn't seen (Exps 5, 8, 10, 11, 12) → fast grow → fixes for objects held in a real hand: conformal flattening, the 60° field of view, the flow atlas for thin edges, carrying the pattern when the pose is lost, depth on a zoomed crop.</p>
+  </section>
+</div>
+
+<div class="wide">
+  <div class="grid grid-2">
+    <figure>
+      <img src="media/journey/wrap-a.jpg" alt="A car wrapped with a numbered grid, uncovered surface hatched in purple" loading="lazy">
+      <figcaption>TODO: confirm which of these two is the 2D homography and which is 3D surface + pose tracking. Purple hatching marks surface with no texture.</figcaption>
+    </figure>
+    <figure>
+      <img src="media/journey/wrap-b.jpg" alt="The same car wrapped by another method" loading="lazy">
+      <figcaption>TODO: caption (see left).</figcaption>
+    </figure>
+    <figure>
+      <img src="media/journey/cylinder-initial.jpg" alt="A synthetic cylinder wrapped with a numbered grid, first view" loading="lazy">
+      <figcaption>A shape built from the first view only covers what that view saw …</figcaption>
+    </figure>
+    <figure>
+      <img src="media/journey/cylinder-rotated.jpg" alt="The cylinder after turning, with the newly visible side bare" loading="lazy">
+      <figcaption>… so after the object turns, the newly visible side (purple) has no texture.</figcaption>
+    </figure>
+  </div>
+</div>
+
+<div class="wide">
+  <figure>
+    <video data-loop preload="metadata" poster="media/experiments/new-surface-comparison.jpg" src="media/experiments/new-surface-comparison.mp4" muted loop playsinline></video>
+    <figcaption>Four ways of covering new surface on the same clip: Exp 5 surface memory, Exp 11 growing model, and two versions of Exp 12. TODO: confirm the labels and add the takeaway.</figcaption>
+  </figure>
+</div>
+
+<div class="wide">
+  <figure>
+    <video data-loop preload="metadata" poster="media/journey/growth-mesh.jpg" src="media/journey/growth-mesh.mp4" muted loop playsinline></video>
+    <figcaption>Growing the mesh as new views arrive: the frame, the first mesh, and the mesh after new surface is added. TODO: confirm.</figcaption>
+  </figure>
+</div>
+
+<div class="wrap">
+  <!-- ~400 words. The method, following the pipeline diagram's step numbers. -->
+  <section id="method">
+    <h2>How it works</h2>
+    <p class="todo">Follow the diagram's step numbers. Three short groups: at Find (mask, zoomed-in depth, mesh, flattening), every frame (EdgeTAM, Lucas-Kanade + PnP, project the mesh, flow atlas, draw), and in the background (growth). Explain each CS 180 term in a clause on first use: inverse warp, barycentric coordinates, RANSAC, mipmaps.</p>
+  </section>
+</div>
+
+<div class="wide">
+  <figure>
+    <div class="placeholder" style="--ratio: 16 / 11"><div><strong>media/pipeline/pipeline.svg</strong>Export live_texture_wrap.excalidraw: File → Export image → SVG, with "Embed scene" off.</div></div>
+    <figcaption>The live pipeline, from typing "mug" to the wrapped frame.</figcaption>
+  </figure>
+</div>
+
+<div class="wide">
+  <div class="grid grid-3">
+    <figure>
+      <div class="placeholder" style="--ratio: 1 / 1"><div><strong>media/pipeline/depth-crop.jpg</strong>The zoomed-in crop around the mug and its depth map.</div></div>
+      <figcaption>At Find: depth on a crop 2.5× the object's size.</figcaption>
+    </figure>
+    <figure>
+      <video data-loop preload="metadata" poster="media/pipeline/car-mesh.jpg" src="media/pipeline/car-mesh.mp4" muted loop playsinline></video>
+      <figcaption>A mesh built from one depth map. TODO: replace with the mug.</figcaption>
+    </figure>
+    <figure>
+      <div class="placeholder" style="--ratio: 1 / 1"><div><strong>media/pipeline/flattened-checker.jpg</strong>The checker on the flattened canvas, then on the mug.</div></div>
+      <figcaption>Flattening keeps small squares square.</figcaption>
+    </figure>
+  </div>
+</div>
+
+<div class="wrap">
+  <!-- ~300 words. Heilmeier Q5: how we measure success, plus the results. -->
+  <section id="results">
+    <h2>Results</h2>
+    <p class="todo">Demo gallery, then side-by-side ablations, then how we measured: slip, coverage, lost frames, frame rate and latency on one shared harness across five datasets plus webcam recordings. Mention the replay tool (bench_grow.py): it tests a change on saved recordings in minutes, before anyone tries it live.</p>
+  </section>
+</div>
+
+<div class="wide">
+  <div class="grid grid-3">
+    <figure>
+      <div class="placeholder" style="--ratio: 4 / 3"><div><strong>media/gallery/mug.mp4</strong>Mug, slow turn through ~90°.</div></div>
+      <figcaption>Prompt: "mug".</figcaption>
+    </figure>
+    <figure>
+      <div class="placeholder" style="--ratio: 4 / 3"><div><strong>media/gallery/cap.mp4</strong>Cap, including the brim.</div></div>
+      <figcaption>Prompt: "cap".</figcaption>
+    </figure>
+    <figure>
+      <div class="placeholder" style="--ratio: 4 / 3"><div><strong>media/gallery/shoe.mp4</strong>Shoe, turned to show its side.</div></div>
+      <figcaption>Prompt: "shoe".</figcaption>
+    </figure>
+    <figure>
+      <video data-loop preload="metadata" poster="media/journey/milo-can-exp12.jpg" src="media/journey/milo-can-exp12.mp4" muted loop playsinline></video>
+      <figcaption>Prompt: "Milo can". Earlier version (Exp 12 wrapper).</figcaption>
+    </figure>
+    <figure>
+      <video data-loop preload="metadata" poster="media/journey/shoe-exp12.jpg" src="media/journey/shoe-exp12.mp4" muted loop playsinline></video>
+      <figcaption>Prompt: "shoe". Earlier version (Exp 12 wrapper).</figcaption>
+    </figure>
+    <figure>
+      <video data-loop preload="metadata" poster="media/journey/shirt.jpg" src="media/journey/shirt.mp4" muted loop playsinline></video>
+      <figcaption>Prompt: "brown collared shirt". TODO: which version made this?</figcaption>
+    </figure>
+  </div>
+</div>
+
+<div class="wrap">
+  <h3>One change at a time</h3>
+  <p class="todo">Each pair is the same recording replayed with one setting changed (bench_grow.py). One sentence each on what to look at.</p>
+</div>
+
+<div class="wide">
+  <div class="grid grid-2">
+    <figure>
+      <div class="placeholder"><div><strong>media/ablations/flow-atlas.mp4</strong>Cap: flow atlas off | on (--no-atlas).</div></div>
+      <figcaption>Without the flow atlas, the pattern on the thin brim breaks apart.</figcaption>
+    </figure>
+    <figure>
+      <div class="placeholder"><div><strong>media/ablations/field-of-view.mp4</strong>Mug: model's focal guess | fixed 60° (--fov).</div></div>
+      <figcaption>A wrong field of view attaches new pieces at the wrong angle.</figcaption>
+    </figure>
+    <figure>
+      <div class="placeholder"><div><strong>media/ablations/depth-crop.mp4</strong>Small mug: whole frame | zoomed crop (--no-crop).</div></div>
+      <figcaption>On the whole frame, a small mug comes out as a tilted board.</figcaption>
+    </figure>
+    <figure>
+      <div class="placeholder"><div><strong>media/ablations/flattening.mp4</strong>Mug: triplanar | conformal flattening (--mapping triplanar).</div></div>
+      <figcaption>Left: the pattern projected from three directions. Right: the surface flattened and the pattern printed on it.</figcaption>
+    </figure>
+  </div>
+</div>
+
+<div class="wide">
+  <div class="grid grid-2">
+    <figure>
+      <div class="placeholder" style="--ratio: 3 / 2"><div><strong>media/charts/tracking-speed-accuracy.svg</strong>Frame rate vs mask accuracy (J&amp;F) for the six EdgeTAM settings and SAM 3 on every frame.</div></div>
+      <figcaption>Speed: find the object once, then track it on a crop.</figcaption>
+    </figure>
+    <figure>
+      <div class="placeholder" style="--ratio: 3 / 2"><div><strong>media/charts/coverage-over-time.svg</strong>Share of the object textured over time, Exp 12 vs fast grow, on car-roundabout.</div></div>
+      <figcaption>Realism: growing keeps the whole object covered.</figcaption>
+    </figure>
+  </div>
+</div>
+
+<div class="wrap">
+  <!-- ~150 words. Heilmeier Q7. -->
+  <section id="limits">
+    <h2>Limits and next steps</h2>
+    <p class="todo">Limits: rigid objects only; plain or shiny objects give PnP few points; surface first seen edge-on gets poor depth; a rebuild after a long loss pauses for ~250 ms. Show one clip where it fails. Minimal next experiment: run the image-to-3D shape prior (Exp 10) in the background after Find, so the back of the object has pattern before it's seen. Longer term: deformable objects, and a hosted live demo.</p>
+  </section>
+
+  <!-- ~150 words. Heilmeier Q4 and Q8. -->
+  <section id="data">
+    <h2>Data, compute, and time</h2>
+    <p class="todo">One line each on what the data is, its quality, and what it lets us measure:</p>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>Data</th><th>What it is</th><th>What it lets us measure</th></tr></thead>
+        <tbody>
+          <tr><td>Synthetic</td><td>Our renders of a plane, cylinder and blob sliding, spinning, turning away, passing behind an occluder</td><td>Exact ground truth for everything</td></tr>
+          <tr><td>YCB-Video</td><td>Real footage of household objects with true poses and meshes</td><td>Exact pose and slip on real video</td></tr>
+          <tr><td>Kubric MOVi-E</td><td>Rendered scanned objects tumbling</td><td>Between synthetic and real</td></tr>
+          <tr><td>TMT, POT-280</td><td>Real clips of books, a mug and a poster with hand-tracked corners</td><td>Flat and curved real objects, occlusion</td></tr>
+          <tr><td>DAVIS 2017</td><td>Short real clips with masks and TAP-Vid point tracks</td><td>Tracking accuracy on realistic scenes</td></tr>
+          <tr><td>Webcam recordings</td><td>Our own clips from the live page</td><td>Flicker, stretch and drift on the real use case</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="todo">Compute: M3 Pro and M4 Pro MacBooks (one RTX 2080 Ti for Exp 11). Time: how the weeks since the proposal split across the work; fill in real dates.</p>
+  </section>
+
+  <!-- ~150 words. The staff's guidance on iterating with agents. -->
+  <section id="agents">
+    <h2>Working with coding agents</h2>
+    <p class="todo">To be written by the team. Material: the shared evaluation harness built and extended with agents, which made 13 experiments affordable; the loop of question → agent-built experiment → numbers → decision; a time the agent was confidently wrong and the harness or the video caught it; scale (161 commits; hundreds of scored runs per experiment, e.g. 628 for Exp 2 and 612 for Exp 6).</p>
+  </section>
+
+  <section id="refs">
+    <h2>Team and references</h2>
+    <p>Built together by Aaditya Agnihotri, Adi Ghai, Arshia Nayebnazar and Deena Sun for CS 180 at UC Berkeley.</p>
+    <p class="todo">Model credits (SAM 3, EdgeTAM, DepthPro2) and the reference list: copy from the Related work section of RESEARCH_REPORT.md.</p>
+  </section>
+</div>
+
+</main>
+
+<footer>CS 180 · Fall 2026</footer>
+
+<script src="js/site.js"></script>
+</body>
+</html>
