@@ -103,12 +103,52 @@ figure > a { display: block; cursor: zoom-in; }
 }
 .comparison-labels span + span { border-left: 1px solid var(--line); }
 
+/* existing work */
+#existing figcaption strong { color: var(--text); }
+.offline-editors { margin-block: 1em 1.6em; column-gap: 24px; }
+.offline-editors p { margin: 0; }
+.virtual-mirror { max-width: 520px; margin: 1em auto 1.3em; }
+@media (min-width: 721px) {
+  /* Align each discussion under its figure while keeping the pairs together on mobile. */
+  .offline-editors figure { grid-row: 1; }
+  .offline-editors img { aspect-ratio: 520 / 334; object-fit: contain; }
+}
+
 /* tables */
 .table-scroll { overflow-x: auto; margin: 1em 0 1.4em; }
 table { border-collapse: collapse; width: 100%; font-size: 0.92rem; }
 th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { font-weight: 600; color: var(--muted); }
 tr.ours td { background: var(--accent-soft); font-weight: 600; }
+
+/* Data and compute */
+.data-stats {
+  display: grid; grid-template-columns: repeat(3, 1fr);
+  margin: 1.5em 0; padding: 1em 0; background: var(--panel); border-radius: var(--radius);
+}
+.data-stats div { display: flex; flex-direction: column-reverse; justify-content: end; text-align: center; padding: 0 6px; }
+.data-stats div + div { border-left: 1px solid var(--line); }
+.data-stats dt { color: var(--muted); font-size: 0.9rem; line-height: 1.35; }
+.data-stats dd { margin: 0 0 4px; font-size: clamp(1.35rem, 5vw, 2rem); font-weight: 650; line-height: 1.2; }
+.model-counts :is(th, td):nth-child(2) { text-align: right; font-variant-numeric: tabular-nums; }
+.model-counts .ours th { color: var(--text); background: var(--accent-soft); }
+.data-examples { gap: 28px 24px; margin-block: 1.4em; }
+.data-examples h4 {
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
+  gap: 0 8px; margin: 0 0 0.5em; line-height: 1.45;
+}
+.data-examples h4 a { color: inherit; text-decoration-color: var(--line); }
+.data-examples h4 a:hover { color: var(--accent); }
+.data-examples h4 span { color: var(--muted); font-size: 0.9rem; font-weight: 500; }
+.data-examples img { aspect-ratio: 4 / 3; object-fit: contain; }
+.data-examples p { margin: 0.65em 0 0; font-size: 1rem; line-height: 1.55; }
+@media (min-width: 721px) {
+  .data-examples > div { display: grid; grid-template-rows: subgrid; grid-row: span 3; row-gap: 0; }
+}
+@media (max-width: 480px) {
+  .data-stats dt { font-size: 0.79rem; }
+  .model-counts :is(th, td) { padding: 6px 4px; font-size: 0.85rem; }
+}
 
 /* the two axes */
 .tag {

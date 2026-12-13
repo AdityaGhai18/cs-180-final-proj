@@ -44,6 +44,23 @@ The current app saves the camera view with the pattern to `~/Desktop/texture-rec
 - The tracking chart uses the [M3 Pro benchmark](../realtime_tracking/README.md). The coverage chart uses the [last ten frames of each test](../RESEARCH_REPORT.md). The related-work diagram groups examples by when they run and what they follow.
 - The site includes the original presentation PDF and an SVG export of `live_texture_wrap.excalidraw` with edits to the labels and growth rule. The source drawing is unchanged.
 
+### How to check the data section
+
+From the repo root, run `.venv/bin/python website/scripts/data_stats.py` for the geometry counts. Add `--models` to count parameters on CPU using the [cached live checkpoints](../realtime_tracking/live/README.md). The script sums PyTorch parameters once per module, excluding buffers. DepthPro2-S loads a separate focal length estimator, which the table breaks out of its total.
+
+The [geometry matrix](../geometry/wrap3d/runner/matrix.py) covers experiments 1–10. We exclude the unrun experiment 7 and skipped recordings, then deduplicate targets across experiments, masks and label sources. We count the same DAVIS video or YCB frame window once across targets. The 9,966 frames describe that benchmark's inputs. Individual runs can skip frames. The tracking benchmark, three generated images and webcam recordings are reported separately.
+
+| Example in the gallery | Source |
+|---|---|
+| Cylinder | Frame 0 of `cylinder_turntable_seed1` from [the scene generator](../geometry/scripts/make_synthetic.py) |
+| Sugar box | [YCB-Video](https://huggingface.co/datasets/bop-benchmark/ycbv), BOP test scene 000049, RGB frame 000200 |
+| Tumbling objects | [Kubric MOVi-E](https://github.com/google-research/kubric/tree/main/challenges/movi), 256 × 256 validation split, scene 5397, frame 0. Kubric uses Google Scanned Objects. |
+| Mug | [TMT](https://sites.ualberta.ca/~vis/trackDB/), `dl_mugIII_s1/frame00101.jpg` |
+| Poster | [POT-280](https://liangp.github.io/data/pot280/), `V06_5.avi`, zero-based frame 315 |
+| Car | DAVIS `car-shadow`, the original image from presentation slide 6 |
+| Shoe and orange peel | [Project assets](../PROVENANCE.md), `03_running_shoe.png` and `procedural_orange_peel.png` |
+| Cap | The unwrapped crop from the first frame of the flow comparison. The 118-frame trial is a separate recording. |
+
 ## Adding media
 
 Videos are MP4s that loop silently while on screen, never GIFs (an MP4 is typically 10–30× smaller than the same GIF).

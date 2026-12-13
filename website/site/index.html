@@ -50,12 +50,11 @@
   <!-- Heilmeier Q1: objectives, no jargon. -->
   <section id="goal">
     <h2>Proposal and objectives</h2>
-    <p>In our initial proposal, we imagined what it would be like to convincingly wrap an object in a video. For example, could we cover an airplane in an orange peel texture, have the texture fit to the natural curvature of the plane, and have the texture stay fixed to the plane's geometry even as its orientation and position change across different video frames?</p>
+    <p>In our initial proposal, we imagined what it would be like to convincingly wrap an object in a video. For example, could we cover an airplane in an orange peel texture, have the texture fit to the natural curvature of the plane, and keep the texture fixed to the plane's geometry even as its orientation and position change across different video frames?</p>
     <figure class="concept">
       <img loading="lazy" src="media/journey/airplane-concept.jpg" alt="Our proposal mock-up of a plane with orange peel covering the wings and fuselage.">
       <figcaption>Our proposal mock-up. How would the peel move from one frame to the next?</figcaption>
     </figure>
-    <p>Hold a mug up to your webcam, type "mug", and pick a checkerboard. A square near the handle should stay there when you turn it. The other side should get its own squares.</p>
     <p>Our goal was to design a pipeline efficient enough to run on a laptop that could "wrap" an arbitrary texture onto an object while respecting its 3D shape.</p>
     <div class="axes">
       <div class="speed">
@@ -68,58 +67,68 @@
       </div>
     </div>
   </section>
-
-  <!-- Heilmeier Q2, and positioning against existing work. -->
-  <section id="existing">
-    <h2>Existing work</h2>
-
-    <p>Ruder et al. (2016) keep a painted style consistent across a whole video. Layered Neural Atlases (Kasten et al. 2021) and CoDeF carry an edit from a flat map back into each frame. Text2LIVE (Bar-Tal et al. 2022) uses an atlas to edit one object from text. Refaçade (Huang et al. 2025) transfers a reference material. These editors fit each clip for minutes to hours or need a datacenter GPU.</p>
-    <p>Hilsmann and Eisert (2009) tracked a shirt live with a 2D mesh and shaded a pattern with the shirt's brightness. We borrowed both ideas. Phone filters follow faces or products using prepared templates.</p>
-    <p>We wanted to name an object on camera and build its shape as we turned it. That would let us wrap objects we'd never made a template for.</p>
-  </section>
 </div>
+
+<!-- Heilmeier Q2, and positioning against existing work. -->
+<section id="existing">
+  <div class="wrap">
+    <h2>Existing work</h2>
+    <h3>Offline editors work from a full recording</h3>
+  </div>
+
+  <div class="wide grid grid-3 offline-editors">
+    <figure>
+      <a href="media/related/ruder-style-transfer.jpg"><img src="media/related/ruder-style-transfer.jpg" width="1400" height="625" alt="Video frames of birds restyled to look like The Starry Night" loading="lazy"></a>
+      <figcaption><strong>Video style transfer.</strong> Below the original frames, the painted sky changes from frame to frame in the middle row and stays more consistent in the bottom row.</figcaption>
+    </figure>
+    <p><strong>Video style transfer</strong> (Ruder et al. 2016) uses optical flow to keep brushstrokes consistent as the birds move. It restyles the entire scene, so even an edit meant for one bird changes the rocks and sky. We track a mask around the object you name and draw the pattern only inside that mask.</p>
+
+    <figure>
+      <a href="media/related/text2live.jpg"><img src="media/related/text2live.jpg" width="520" height="334" alt="A plain cake beside the Oreo cake created by Text2LIVE" loading="lazy"></a>
+      <figcaption><strong>Text2LIVE.</strong> The slice on the left shows plain sponge. The slice on the right shows dark cookie layers and cream filling.</figcaption>
+    </figure>
+    <p><strong>Text2LIVE</strong> (Bar-Tal et al. 2022) uses a prompt to generate an edit. That edit can change more than the surface texture. “Oreo cake” even changes what the slice appears to contain. In our system, “cake” selects the object to track. You choose the pattern separately, and we wrap it over the existing surface.</p>
+
+    <figure>
+      <a href="media/related/refacade.jpg"><img src="media/related/refacade.jpg" width="520" height="334" alt="A hand before and after Refaçade gives it a metallic finish" loading="lazy"></a>
+      <figcaption><strong>Refaçade.</strong> The hand on the right has the same metallic finish as the reference object in the upper left.</figcaption>
+    </figure>
+    <p><strong>Refaçade</strong> (Huang et al. 2025) shuffles patches of the reference image to guide its diffusion model. This works well for a metallic finish, but shuffling can disrupt the order of the squares in a numbered grid. We map the grid directly onto a 3D mesh so we can follow each square and measure how far it slips as the object turns.</p>
+  </div>
+
+  <div class="wrap">
+    <p>These edits can take <strong>minutes to hours</strong>. The Text2LIVE team spent about an hour training on one layer of a 70-frame clip. The Refaçade team reported about 150 seconds to edit 81 frames on an RTX 4090.</p>
+
+    <h3>Live filters start with a known shape</h3>
+    <figure class="virtual-mirror">
+      <a href="media/related/virtual-mirror.jpg"><img src="media/related/virtual-mirror.jpg" width="520" height="334" alt="A person in a green shirt sees a red shirt with a portrait in the virtual mirror" loading="lazy"></a>
+      <figcaption><strong>Virtual mirror.</strong> The wearer’s green shirt appears red in the mirror, with a portrait printed on the front.</figcaption>
+    </figure>
+    <p>The <strong>virtual mirror</strong> (Hilsmann and Eisert 2009) tracks a patch of fabric with a 2D mesh and uses the shirt's brightness to shade the portrait. We borrowed both ideas. The mesh only covers the original patch, so it can't tell us how to extend the pattern around a newly visible side. Many phone filters also need a template prepared in advance for a face or a specific product.</p>
+    <p><strong>We build the object's 3D shape as it turns.</strong> If you name a mug and turn it by the handle, we estimate depth on the side coming into view and extend the pattern onto it. We can start without a mug template.</p>
+  </div>
+</section>
 
 <div class="wide">
   <figure>
     <a href="media/charts/two-axes-map.svg"><img loading="lazy" width="840" height="368" src="media/charts/two-axes-map.svg" alt="Video editors can work from a whole recording. Our filter builds a 3D surface as the camera sees each side."></a>
-    <figcaption>A virtual mirror can start with a mesh made for a shirt. Our webcam sees one view at a time and starts without a template.</figcaption>
+    <figcaption>The columns separate recorded video from live camera input. The rows show whether each method follows a 3D surface, a 2D patch or the whole frame.</figcaption>
   </figure>
-</div>
-
-<div class="wide">
-  <div class="grid grid-2">
-    <figure>
-      <img src="media/related/ruder-style-transfer.jpg" alt="Video frames restyled to look like a painting" loading="lazy">
-      <figcaption>The same painted style carries across the whole scene (Ruder, Dosovitskiy &amp; Brox 2016).</figcaption>
-    </figure>
-    <figure>
-      <img src="media/related/text2live.jpg" alt="A cake edited from text to look like an Oreo cake" loading="lazy">
-      <figcaption>Text2LIVE fits a model to the clip so a text edit can change just the cake (Bar-Tal et al. 2022).</figcaption>
-    </figure>
-    <figure>
-      <img src="media/related/refacade.jpg" alt="A hand retextured with a material from a reference image" loading="lazy">
-      <figcaption>Refaçade uses a diffusion model to transfer a reference material onto the hand (Huang et al. 2025).</figcaption>
-    </figure>
-    <figure>
-      <img src="media/related/virtual-mirror.jpg" alt="A person at a virtual mirror with a pattern placed on their shirt" loading="lazy">
-      <figcaption>In the virtual mirror, a 2D patch follows the wearer's shirt live (Hilsmann &amp; Eisert 2009).</figcaption>
-    </figure>
-  </div>
 </div>
 
 <div class="wrap">
   <div class="table-scroll">
     <table>
       <thead>
-        <tr><th>Work</th><th>Live</th><th>On a laptop</th><th>What gets edited</th><th>How it follows shape</th></tr>
+        <tr><th>Work</th><th>Live on a laptop</th><th>What gets edited</th><th>How it follows shape</th></tr>
       </thead>
       <tbody>
-        <tr><td>Artistic style transfer for video (Ruder et al. 2016)</td><td>no</td><td>no</td><td>whole frame</td><td>no</td></tr>
-        <tr><td>Layered Neural Atlases (Kasten et al. 2021), CoDeF</td><td>no, fit per video</td><td>no</td><td>selected layer</td><td>2D atlas</td></tr>
-        <tr><td>Text2LIVE (Bar-Tal et al. 2022)</td><td>no</td><td>no</td><td>object named in the prompt</td><td>2D atlas</td></tr>
-        <tr><td>Refaçade (Huang et al. 2025), diffusion editors</td><td>no</td><td>no, datacenter GPU</td><td>selected object</td><td>implicit</td></tr>
-        <tr><td>Virtual mirror (Hilsmann &amp; Eisert 2009), AR filters</td><td>yes</td><td>yes</td><td>prepared objects only</td><td>2D mesh or authored template</td></tr>
-        <tr class="ours"><td>Ours</td><td>11–12 fps</td><td>Apple-silicon Mac</td><td>object named in the prompt</td><td>grows a 3D mesh</td></tr>
+        <tr><td>Artistic style transfer for video (Ruder et al. 2016)</td><td>no</td><td>style of the whole frame</td><td>optical flow between frames</td></tr>
+        <tr><td>Layered Neural Atlases (Kasten et al. 2021), CoDeF</td><td>no, fit per video</td><td>selected layer</td><td>2D atlas</td></tr>
+        <tr><td>Text2LIVE (Bar-Tal et al. 2022)</td><td>no</td><td>appearance or details described in text</td><td>2D atlas</td></tr>
+        <tr><td>Refaçade (Huang et al. 2025)</td><td>no</td><td>material appearance from a reference</td><td>uses a texture-free view of the object to guide generation</td></tr>
+        <tr><td>Virtual mirror (Hilsmann &amp; Eisert 2009), AR filters</td><td>yes</td><td>prepared objects only</td><td>2D mesh or authored template</td></tr>
+        <tr class="ours"><td>Ours</td><td>11–12 fps on an Apple-silicon Mac</td><td>chosen pattern on the named object</td><td>tracks texture coordinates on a growing 3D mesh</td></tr>
       </tbody>
     </table>
   </div>
@@ -208,14 +217,14 @@
     <h2>How it works</h2>
     <p>The browser sends one webcam frame to a local Python server and waits for the textured frame before sending another.</p>
 
-    <h3>When you press Find</h3>
+    <h3 id="find">When you press Find</h3>
     <p>Between searches SAM 3 encodes incoming frames, so matching your prompt to a mask takes about 0.3–0.4 seconds. DepthPro2-S estimates depth on a crop 2.5× the object's size, resized to 512 px. We use a fixed 60° field of view to place those pixels in 3D and join them into triangles. A least-squares conformal map flattens the mesh while preserving local angles as closely as possible. Each vertex gets coordinates (u, v) in the pattern.</p>
 
-    <h3>Every frame</h3>
+    <h3 id="track">Every frame</h3>
     <p>EdgeTAM updates the mask. Lucas–Kanade optical flow follows corners with known positions on the mesh. From their new locations on screen, PnP estimates the object's rotation and position. RANSAC tries small subsets of corners and keeps the pose with the most agreement.</p>
     <p>Each output pixel looks up a spot in the pattern (inverse warping). The GPU blends the visible triangle's texture coordinates using barycentric weights. Smaller copies of the pattern (mipmaps) reduce flicker at steep angles. At thin edges, dense optical flow carries texture coordinates with the image. Where the mesh fits well, we pull those coordinates 70% of the way toward it each frame. The browser clips the pattern to the mask and shades it with the webcam image's brightness.</p>
 
-    <h3>In the background</h3>
+    <h3 id="grow">In the background</h3>
     <p>Fast grow requests depth after a turn of at least 6° leaves 4% of the mask bare, or whenever 15% is bare. Tracking continues while we scale the new depth to fit the mesh, smooth the join, and add triangles for the new pixels. We rotate and shift their flattened coordinates to match the pattern at the seam.</p>
   </section>
 </div>
@@ -315,7 +324,7 @@
 
 <div class="wide">
   <div class="grid grid-2">
-    <figure>
+    <figure id="tracking-benchmark">
       <a href="media/charts/tracking-speed-accuracy.svg"><img loading="lazy" width="536" height="360" src="media/charts/tracking-speed-accuracy.svg" alt="At 512 pixels, EdgeTAM scored 0.842 at 18.6 fps on full frames and 0.892 at 18 fps on crops. SAM 3 scored 0.864 at 0.4 fps."></a>
       <figcaption>We scored 21 cases where SAM 3 found the right object on the first frame. At 512 px, cropping raised EdgeTAM’s mask score from 0.842 to 0.892 at about 18 fps.</figcaption>
     </figure>
@@ -333,26 +342,129 @@
     <p>PnP assumes the object moves as one piece. A cap can fold. Plain, dark or shiny objects give the tracker few corners. Optical flow carries the pattern until we rebuild the mesh, which pauses the video for about 250 ms. The underside of the <a href="#cap-turn">cap’s brim</a> stays messy because depth is poor at steep angles.</p>
     <p>Could SAM 3D Objects predict the back before it turns into view? With fit checks off, it placed the texture about 4× more accurately on new parts of a sugar box but covered only half as much surface. Next we’d run it in the background and measure slip and coverage on a second object during live tracking. Longer term, we’d like to handle clothing that bends and host the demo.</p>
   </section>
+</div>
 
-  <!-- Heilmeier Q4 and Q8. -->
-  <section id="data">
+<!-- Heilmeier Q4 and Q8. -->
+<section id="data">
+  <div class="wrap">
     <h2>Data, compute, and time</h2>
-    <p>We used separate clips for tuning and scoring. Our renders give an exact answer at every pixel. In the TMT footage, one labeled corner slides off the mug.</p>
+    <p>We kept the pretrained models fixed. Our clips helped us tune the wrapper and measure how well a pattern stayed attached.</p>
+
+    <dl class="data-stats">
+      <div><dt>Model parameters</dt><dd>902M</dd></div>
+      <div><dt>Benchmark clips</dt><dd>56</dd></div>
+      <div><dt>Source frames</dt><dd>9,966</dd></div>
+    </dl>
+
+    <h3>Which models run when?</h3>
+    <p>Only EdgeTAM runs on every tracked frame. These counts include all the weights loaded for the SAM 3 version of the demo.</p>
     <div class="table-scroll">
-      <table>
-        <thead><tr><th>Data</th><th>What it is</th><th>What it lets us measure</th></tr></thead>
+      <table class="model-counts">
+        <thead><tr><th>Model</th><th>Parameters</th><th>Job in the live demo</th></tr></thead>
         <tbody>
-          <tr><td>Synthetic</td><td>A plane, cylinder and blob we rendered sliding, spinning, turning away and passing behind an obstacle</td><td>Known shape, motion and texture at every visible point</td></tr>
-          <tr><td>YCB-Video</td><td>Household objects with known poses and meshes</td><td>Exact pose and slip on real video</td></tr>
-          <tr><td>Kubric MOVi-E</td><td>Rendered scanned objects tumbling</td><td>Known motion on shapes scanned from real objects</td></tr>
-          <tr><td>TMT, POT-280</td><td>Books, a mug and a poster with corner tracks</td><td>Flat and curved real objects, occlusion</td></tr>
-          <tr><td>DAVIS 2017</td><td>Short real clips with masks and TAP-Vid point tracks</td><td>Tracking accuracy in real scenes</td></tr>
-          <tr><td>Webcam recordings</td><td>Our own clips from the live page</td><td>Flicker, stretch and drift on objects held in a hand</td></tr>
+          <tr><td>SAM 3</td><td>840,376,374</td><td><a href="#find">Find</a> the object named in the prompt and produce its first mask.</td></tr>
+          <tr><td>EdgeTAM</td><td>13,895,794</td><td><a href="#track">Track</a> the mask in a 512 × 512 crop as the object moves.</td></tr>
+          <tr><td>DepthPro2-S</td><td>24,310,497</td><td>Estimate depth to build the initial mesh and <a href="#grow">extend it</a> as new sides appear.</td></tr>
+          <tr><td>Focal length estimator</td><td>23,455,450</td><td>Estimate focal length so we can rescale depth to a 60° field of view.</td></tr>
+          <tr class="ours"><th scope="row">Total</th><td>902,038,115</td><td>Three models, including the depth model's focal length estimator.</td></tr>
         </tbody>
       </table>
     </div>
+
+    <h3>Six datasets for testing the wrap</h3>
+    <p>Our 56 geometry clips gave us 58 tracking cases. A bicycle and rider shared one clip, and a bowl and soup can shared another. We counted each frame once.</p>
+    <p>We tuned on 19 cases (17 synthetic clips, a DAVIS car and a TMT book) and held those settings fixed for the other 39. The links below the images lead to the corresponding experiments.</p>
+  </div>
+
+  <div class="wide grid grid-3 data-examples">
+    <div>
+      <h4>Synthetic renders <span>3,900 frames</span></h4>
+      <figure>
+        <a href="media/data/cylinder.jpg"><img loading="lazy" src="media/data/cylinder.jpg" width="640" height="480" alt="A patterned cylinder against a background with similar markings."></a>
+        <figcaption>A cylinder at the start of a turntable sequence.</figcaption>
+      </figure>
+      <p><strong><a href="experiments.html#exp5">Depth and mesh growth</a>.</strong> We rendered 17 scenes twice with different materials. Known depth and motion let us check slip and coverage as hidden surfaces appeared.</p>
+    </div>
+    <div>
+      <h4><a href="https://huggingface.co/datasets/bop-benchmark/ycbv">YCB-Video</a> <span>700 frames</span></h4>
+      <figure>
+        <a href="media/data/ycb-video.jpg"><img loading="lazy" src="media/data/ycb-video.jpg" width="640" height="480" alt="A yellow Domino sugar box, a tin and a round container on a tabletop."></a>
+        <figcaption>A yellow sugar box sits on a red bowl.</figcaption>
+      </figure>
+      <p><strong><a href="experiments.html#exp3">3D pose</a>.</strong> We checked our tracker against labeled poses and meshes for a sugar box (400 frames) and a bowl and soup can (300 shared frames).</p>
+    </div>
+    <div>
+      <h4><a href="https://github.com/google-research/kubric/tree/main/challenges/movi">Kubric MOVi-E</a> <span>240 frames</span></h4>
+      <figure>
+        <a href="media/data/movi-e.png"><img loading="lazy" src="media/data/movi-e.png" width="256" height="256" alt="A soft toy above a pink shoe and boxes in a rendered scene."></a>
+        <figcaption>A toy hangs above a pink shoe and boxes.</figcaption>
+      </figure>
+      <p><strong><a href="experiments.html#exp3">Fast motion</a>.</strong> Known depth and poses gave us 30 reference points per object. Our 3D pose tracker lost at least one frame in 8 of 10 clips, each just 24 frames long.</p>
+    </div>
+    <div>
+      <h4><a href="https://sites.ualberta.ca/~vis/trackDB/">TMT</a> <span>3,792 frames</span></h4>
+      <figure>
+        <a href="media/data/tmt.jpg"><img loading="lazy" src="media/data/tmt.jpg" width="800" height="600" alt="A person holding a white mug by its handle at a table."></a>
+        <figcaption>A bear graphic marks the front of the mug.</figcaption>
+      </figure>
+      <p><strong><a href="experiments.html#exp4">Rotation and occlusion</a>.</strong> Two books tested tilt and overlap. We compared tracking the mug by shape alone with following points on its surface. One labeled corner drifted off the mug, so we also checked 25 points from CoTracker3.</p>
+    </div>
+    <div>
+      <h4><a href="https://liangp.github.io/data/pot280/">POT-280</a> <span>1,002 frames</span></h4>
+      <figure>
+        <a href="media/data/pot-280.jpg"><img loading="lazy" src="media/data/pot-280.jpg" width="720" height="406" alt="A printed poster on a glass storefront with reflections from the street."></a>
+        <figcaption>The small poster on the glass reads “DOUBLE!”</figcaption>
+      </figure>
+      <p><strong><a href="experiments.html#exp1">Flat surface tracking</a>.</strong> The poster rotates in one 501-frame clip and a sheet of paper obscures it in another. Four corners labeled every other frame gave us reference points for measuring slip.</p>
+    </div>
+    <div>
+      <h4><a href="https://davischallenge.org/davis2017/code.html">DAVIS 2017</a> <span>332 frames</span></h4>
+      <figure>
+        <a href="media/pipeline/edgetam-original.jpg"><img loading="lazy" src="media/pipeline/edgetam-original.jpg" width="710" height="396" alt="A white car driving through a shadow on a city street."></a>
+        <figcaption>A white car crosses the boundary between sun and shade.</figcaption>
+      </figure>
+      <p><strong><a href="experiments.html#tracking">Mask and texture tracking</a>.</strong> Hand-drawn masks let us score the outline. We measured slip against 55 TAP-Vid point tracks across five clips of cars, a cyclist, a bicycle, a dancer and a person in a lab coat.</p>
+    </div>
+  </div>
+
+  <div class="wrap">
+    <p>The separate <a href="#tracking-benchmark">mask benchmark</a> paired six DAVIS videos with four prompts each, from a single word to a Ref-DAVIS sentence. We compared trackers on the 21 of 24 cases where SAM 3 found the right object.</p>
+    <h3>How we used data to guide our experiments</h3>
+  </div>
+  <div class="wide grid grid-3 data-examples">
+    <div>
+      <h4>Single-frame images<span>3 stills</span></h4>
+      <figure>
+        <a href="media/data/shoe.jpg"><img loading="lazy" src="media/data/shoe.jpg" width="512" height="512" alt="The original AI-generated running shoe before wrapping."></a>
+        <figcaption>The running shoe before we applied a pattern.</figcaption>
+      </figure>
+      <p><strong><a href="experiments.html#exp0">First mask and shading</a>.</strong> SAM 3 found the shoe, cat and monstera. The flat pattern on the shoe showed why we needed depth to follow curves.</p>
+    </div>
+    <div>
+      <h4>Texture inputs <span>7 presets</span></h4>
+      <figure>
+        <a href="media/data/orange-peel.png"><img loading="lazy" src="media/data/orange-peel.png" width="256" height="256" alt="A square of procedurally generated orange peel with small pores."></a>
+        <figcaption>The orange peel tile from our still-image tests.</figcaption>
+      </figure>
+      <p><strong><a href="experiments.html#fast-grow">Texture mapping</a>.</strong> We watched the 4 × 4 numbered grid for drift and used checkerboards to spot stretching. The demo also accepts uploaded images.</p>
+    </div>
+    <div>
+      <h4>Webcam recordings <span>118-frame test</span></h4>
+      <figure>
+        <a href="media/data/cap.jpg"><img loading="lazy" src="media/data/cap.jpg" width="284" height="284" alt="A black cap held in front of a webcam before wrapping."></a>
+        <figcaption>The curved brim of a black cap in our webcam demo.</figcaption>
+      </figure>
+      <p><strong><a href="experiments.html#fast-grow">Tracking recovery</a>.</strong> We checked drift on mugs and caps. In one test, pose tracking failed on 38 of 118 frames. Carrying the pattern with optical flow cut blank frames from 25 to zero.</p>
+    </div>
+  </div>
+
+  <div class="wrap">
+    <h3>Hardware and timeline</h3>
     <p>We had a tracking benchmark by November 22, geometry tests by November 29, and a 3D webcam demo by December 8. By December 12 we were fixing slip and flicker on mugs and caps. We used PyTorch on M3 Pro and M4 Pro MacBooks, except for Exp 11, which ran on a Linux machine with an RTX 2080 Ti.</p>
-  </section>
+  </div>
+</section>
+
+<div class="wrap">
 
   <!-- The staff's guidance on iterating with agents. -->
   <section id="agents">
@@ -371,13 +483,13 @@
     </ul>
     <h3>Related work</h3>
     <ul>
-      <li>Ruder, Dosovitskiy &amp; Brox. Artistic style transfer for videos. 2016.</li>
+      <li>Ruder, Dosovitskiy &amp; Brox. <a href="https://arxiv.org/abs/1604.08610">Artistic style transfer for videos</a>. 2016.</li>
       <li>Hilsmann &amp; Eisert. Tracking and retexturing cloth for real-time virtual clothing applications. 2009. (<a href="https://icvss.dmi.unict.it/icvss2009/Poster/Hilsmann_2009-05-08-06-46-08_ICVSSPosterHilsmann.pdf">poster</a>)</li>
       <li>Scholz &amp; Magnor. Texture replacement of garments in monocular video sequences. EGSR 2006. (<a href="https://diglib.eg.org/bitstream/handle/10.2312/EGWR.EGSR06.305-312/305-312.pdf?sequence=1">paper</a>)</li>
       <li>Kasten et al. Layered Neural Atlases for consistent video editing. 2021. (<a href="https://layered-neural-atlases.github.io/">project</a>)</li>
       <li>Ouyang et al. CoDeF: content deformation fields for temporally consistent video processing. 2023. (<a href="https://arxiv.org/abs/2308.07926">arXiv 2308.07926</a>)</li>
-      <li>Bar-Tal et al. Text2LIVE: text-driven layered image and video editing. 2022.</li>
-      <li>Huang et al. Refaçade. 2025.</li>
+      <li>Bar-Tal et al. <a href="https://text2live.github.io/paper.pdf">Text2LIVE: Text-Driven Layered Image and Video Editing</a>. 2022.</li>
+      <li>Huang et al. <a href="https://arxiv.org/html/2512.04534v1">Refaçade: Editing Object with Given Reference Texture</a>. 2025.</li>
       <li>SAM 2 (<a href="https://arxiv.org/abs/2408.00714">arXiv 2408.00714</a>), Grounded-SAM (<a href="https://github.com/IDEA-Research/Grounded-Segment-Anything">code</a>).</li>
       <li>Depth Pro, Depth Anything V2, CUT3R, VGGT, SAM 3D Objects (<a href="https://arxiv.org/abs/2511.16624">arXiv 2511.16624</a>), and SPAR3D (<a href="https://arxiv.org/abs/2501.04689">arXiv 2501.04689</a>).</li>
     </ul>
