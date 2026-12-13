@@ -6,8 +6,8 @@
          (Exp 5 with each new depth frame's scale/offset fitted to the shell, and the seam
          fix so thin strips of new surface along the shell's edge get meshed)
 
-Their code runs unmodified (data/geometry_ref = aadi/exp12-pnp-depthfit @ ce7462a, which builds
-on deena's branch); this file only supplies what the live stream must.
+Their code runs unmodified from geometry/wrap3d (Exp 12 is aadi/exp12-pnp-depthfit @ ce7462a,
+which builds on deena's branch); this file only supplies what the live stream must.
 
 MemoryMethod("keyframes", schedule="triggered") from wrap3d (branch deena/geometry-wrap-3d):
 a 3D shell from Find-frame Depth Pro, tracked with PnP, textured triplanar, and grown in the
@@ -17,7 +17,7 @@ What the live stream has to supply, which the offline runner gets from a recorde
 - frame-0 depth: by default Depth Anything V2 Metric-Indoor Small, already loaded in the server
   (~20-100 ms, so no wait), with focal length from a 60 degree field-of-view guess (their
   decision log: slip was similar with the guess and with Depth Pro's estimate); their code
-  takes it as depth_source="dav2_metric". With --depthpro: Depth Pro in a separate process
+  takes it as depth_source="dav2_metric". With Depth Pro picked on the page: a separate process
   (~13 s; hold still meanwhile), as their experiments ran;
 - depth by frame number for the growth jobs: recent frames are kept, and Depth Anything V2
   Small (relative, on the CPU so it does not share the GPU with EdgeTAM) is aligned to the
@@ -80,7 +80,7 @@ class LiveFrameDepth:
 
 
 class LiveExp5:
-    """Same interface as wrap3d_live.Live3D: start(), step() -> RGBA layer or None, status, timings."""
+    """Live wrap interface (as in fast_grow.LiveFastGrow): start(), step() -> RGBA layer or None, status, timings."""
 
     def __init__(self, depth_fn=None):
         """depth_fn(frame, (h, w)) -> metric depth: fast frame-0 depth; None = Depth Pro subprocess."""

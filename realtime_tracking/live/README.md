@@ -193,27 +193,22 @@ covered yet show the plain video.
                             dav2_metric_indoor_small (no focal length: uses the 60° default)
 --detector auto|sam3|efficientsam3
 --size 512                  EdgeTAM input size; --no-crop tracks the whole frame
---wrap fastgrow|exp12|sf3d  3D wrap at start (the page's Wrap menu can switch when more than one is available)
+--wrap fastgrow|exp12       3D wrap at start (the page's Wrap menu can switch when more than one is available)
 --port 8766
 ```
 
-Other wraps, kept for comparison with the experiments:
+**Exp 12 with Core ML depth** (`coreml_exp12.py`, by Aaditya Agnihotri) is the other wrap, kept for
+comparison: the keyframe-memory method from Exp 12 (built on Exp 5's, `exp5_live.py`) with Depth
+Anything V2 Small running on the Neural Engine. It appears in the page's Wrap menu when `coremltools` is
+installed and the model is downloaded:
 
-- **Exp 12 with Core ML depth** (`coreml_exp12.py`, by Aaditya Agnihotri): the keyframe-memory method from
-  Exp 12 with Depth Anything V2 Small running on the Neural Engine. It appears in the Wrap menu when
-  `coremltools` is installed and the model is downloaded:
-  ```bash
-  .venv-demo/bin/hf download apple/coreml-depth-anything-v2-small \
-    --local-dir realtime_tracking/data --include 'DepthAnythingV2SmallF16.mlpackage/*'
-  ```
-  Its "Depth Pro" first-frame option starts Depth Pro in a new process on every Find (about 6-13 s; hold
-  the object still).
-- **Full mesh from SF3D** (`--sf3d`; `wrap3d_live.py`, `build3d.py`, `sf3d_cli.py`): builds a closed mesh
-  with Stable Fast 3D in the background after Find (about 60 s). Needs `realtime_tracking/data/sf3d_venv`
-  and `realtime_tracking/data/geometry_ref`.
-- **Earlier 2D wraps** (`mesh_wrap.py`: homography + 2D mesh; `shape_wrap.py`: cylinder;
-  `torso_wrap.py`: turning torso, with `--shapes`): the server still computes them when no 3D wrap is
-  selected, but the page now always selects one and only displays 3D results.
+```bash
+.venv-demo/bin/hf download apple/coreml-depth-anything-v2-small \
+  --local-dir realtime_tracking/data --include 'DepthAnythingV2SmallF16.mlpackage/*'
+```
+
+Its "Depth Pro" first-frame option starts Depth Pro in a new process on every Find (about 6-13 s; hold
+the object still).
 
 ## Files
 
@@ -228,7 +223,7 @@ Other wraps, kept for comparison with the experiments:
 | `surface_uv.py` | Texture coordinates along the surface |
 | `flow_atlas.py` | Carrying texture coordinates with optical flow |
 | `live_texture.py` | Drawing: mipmapped sampling, edge clean-up, GL shader |
-| `exp5_live.py`, `coreml_exp12.py` | Exp 5 / Exp 12 live wrappers (fast grow reuses parts of them) |
+| `exp5_live.py`, `coreml_exp12.py`, `depthpro_cli.py` | Exp 5 / Exp 12 live wrappers (fast grow reuses parts of them); Depth Pro in its own process for them |
 | `bench_grow.py` | Replays a clip or recording through the 3D part offline and scores it |
 | `replay_client.py` | Drives a running server over its WebSocket, like the page |
 | `test_*.py` | Tests |

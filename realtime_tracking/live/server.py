@@ -1,5 +1,5 @@
 """Live camera demo: describe an object, SAM 3 (or EfficientSAM3) finds it, EdgeTAM (crop @ 512) follows it,
-and a 3D shell (PnP + depth) carries a triplanar texture that grows onto newly seen sides.
+and a 3D shell (PnP + depth) carries a texture that grows onto newly seen sides (``fast_grow.py``).
 
     python realtime_tracking/live/server.py          # then open http://localhost:8766
 
@@ -41,16 +41,13 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 from sam3_utils import choose_device  # noqa: E402
 from tracking.detectors import CropTracker, mask_box  # noqa: E402
-from tracking.methods import EdgeTamTracker, Sam3Detector  # noqa: E402
-from mesh_wrap import HybridWarp, encode_uv  # noqa: E402
-from shape_wrap import CylinderWrap, shape_for  # noqa: E402
-from torso_wrap import DepthModel, ShoulderYaw, TorsoWrap  # noqa: E402
+from tracking.methods import EdgeTamTracker  # noqa: E402
 from depth_service import AsyncDepth, ChildDepth  # noqa: E402
 from fast_grow import LiveFastGrow  # noqa: E402
 from models_proc import ModelProcess  # noqa: E402
 
 KEEP_RECENT = 16  # EdgeTAM uses the last 7 tracked frames; older ones are dropped so memory stays flat
-WRAPS = {"fastgrow": "Fast grow (DepthPro2)", "exp12": "Experiment 12 (Core ML depth)", "sf3d": "Full mesh (SF3D, slow)"}
+WRAPS = {"fastgrow": "Fast grow (DepthPro2)", "exp12": "Experiment 12 (Core ML depth)"}
 
 
 PRE_ENCODE_EVERY_S = 0.25  # while waiting for Find, encode the newest frame this often (back to back in practice)
@@ -113,8 +110,7 @@ def exp12_available() -> bool:
 
 
 class Engine:
-    def __init__(self, size: int, crop: bool, detector: str, wrap3d: bool = False, shapes: bool = False,
-                 depth_model: str = "depthpro2_s",
+    def __init__(self, size: int, crop: bool, detector: str, depth_model: str = "depthpro2_s",
                  wrap: str = "fastgrow", progress: dict | None = None):
         t_boot = time.perf_counter()
         self.progress = progress if progress is not None else {}
@@ -133,21 +129,6 @@ class Engine:
         t = time.perf_counter()
         self.edgetam = EdgeTamTracker(self.device, size=size)
         self.tracker = CropTracker(self.edgetam) if crop else self.edgetam
-        # front-facing default: homography for overall motion + mesh for local bending. Scored on
-        # DAVIS with TAP-Vid points (slip in texture tiles, coverage): lab-coat 0.032 / 100%
-        # (homography 0.031 / 99%, 2D mesh alone 0.047 / 100%), car-shadow 0.021 / 100%.
-        self.mesh = HybridWarp()
-        self.mesh.extend = True  # also texture newly visible surface (the page can switch this off)
-        # depth once per Find, only to lay the texture out curved (tracking stays 2D): ~20 ms
-        self.depth = None
-        self.curve = False
-        self.shapes = shapes  # experimental per-object shapes (cylinder, turning torso); off = one algorithm
-        self.cyl = CylinderWrap()
-        # experimental (--shapes): torso template + per-frame depth (~20 ms) + turning from body
-        # pose (~12 ms); those two models are only loaded then
-        self.torso = TorsoWrap(DepthModel(self.device), ShoulderYaw()) if shapes else None
-        self.shape = "none"  # "cylinder" when the prompt names a bottle, can, cup, ...
-        self.label = False   # True for photos and gradients: wrap once instead of tiling
         self.texture = None  # RGB uint8, sent by the browser; the 3D wrap samples it here
         # 3D wraps, picked in the page's Wrap menu (from the next Find): fast grow (default) and,
         # when coremltools and its model are installed, teammates' Core ML Experiment 12
@@ -155,10 +136,6 @@ class Engine:
         if exp12_available():
             from coreml_exp12 import CoreMLExp12
             self.wraps["exp12"] = CoreMLExp12()
-        if wrap3d and (HERE.parent / "data" / "sf3d_venv").exists() and (HERE.parent / "data" / "geometry_ref").exists():
-            from wrap3d_live import Live3D
-            self.wraps["sf3d"] = Live3D()
-            print("3D wrap on: after Find, a full mesh is built in the background", flush=True)
         self.method = wrap if wrap in self.wraps else "fastgrow"
         self.frame_idx = 0
         self.tracking = False
@@ -200,24 +177,13 @@ class Engine:
             i = int(scores.argmax())
             self.frame_idx = 0
             mask, start_s = self.tracker.start(0, frame, mask=masks[i])
-        # one algorithm for every object (the hybrid); the shape templates are opt-in experiments
-        self.shape = shape_for(prompt) if self.shapes else "none"
-        if self.method in self.wraps:
-            pass
-        elif self.shape in ("cylinder", "torso"):
-            self.wrapper.start(frame, mask)
-        else:
-            t_d = time.perf_counter()
-            depth = self.depth(frame, mask.shape) if self.curve else None
-            self.depth_ms = (time.perf_counter() - t_d) * 1000
-            self.mesh.start(frame, mask, depth)
         for name, w in self.wraps.items():
             if name != self.method:
                 w.reset()
         if self.live3d is not None:
             self.live3d.start(frame, mask)
         self.tracking = True
-        return {"uv": None if self.method in self.wraps else (self.wrapper.uv_map(self.label) if self.shape in ("cylinder", "torso") else self.mesh.uv_map()), "shape": self.shape, "found": True, "score": float(scores[i]), "count": int(len(masks)),
+        return {"found": True, "score": float(scores[i]), "count": int(len(masks)),
                 "sam3_ms": secs * 1000, "start_ms": start_s * 1000, "mask": mask}
 
     def step(self, frame: np.ndarray) -> dict:
@@ -227,34 +193,7 @@ class Engine:
             mask, _ = self.tracker.step(self.frame_idx, frame)
         self._trim()
         track_ms = (time.perf_counter() - t0) * 1000
-        t1 = time.perf_counter()
-        depth_ms = 0.0
-        res_extra = {}
-        if self.method in self.wraps:
-            uv = None
-        elif self.shape in ("cylinder", "torso"):
-            self.wrapper.step(frame, mask)
-            uv = self.wrapper.uv_map(self.label)
-            if self.shape == "torso":
-                depth_ms = self.torso.depth_ms if self.torso.depth_used else 0.0
-                res_extra = {"pose_ms": round(self.torso.pose.ms) if self.torso.pose else 0,
-                             "pose_ok": self.torso.pose_ok,
-                             "turn_deg": round(float(np.degrees(self.torso.spin)))}
-        else:
-            self.mesh.step(frame, mask)
-            uv = self.mesh.uv_map()
-        model = None  # what the shape model looks like now, for the browser's top view
-        if self.shape == "torso" and getattr(self.torso, "model", None):
-            model = self.torso.model
-        elif self.shape == "cylinder" and self.cyl.state is not None:
-            r = float(self.cyl.state["r"])
-            model = {"kind": "cylinder", "psi": float(self.cyl.spin), "A": r, "B": r}
-        if model is not None:
-            st = self.wrapper.state
-            model = {**model, "lean": round(float(np.degrees(np.arctan2(st["a"][0], -st["a"][1]))), 1)}
-        res_extra["model"] = model
-        res = {"mask": mask, "uv": uv, "shape": self.shape, "track_ms": track_ms,
-               "mesh_ms": (time.perf_counter() - t1) * 1000, "depth_ms": depth_ms, **res_extra}
+        res = {"mask": mask, "track_ms": track_ms}
         if self.live3d is not None and self.live3d.status != "off":
             t2 = time.perf_counter()
             try:
@@ -264,10 +203,6 @@ class Engine:
                 self.live3d.status = "failed"
             res["w3d_ms"] = (time.perf_counter() - t2) * 1000
         return res
-
-    @property
-    def wrapper(self):
-        return self.torso if self.shape == "torso" else self.cyl
 
     def _trim(self):
         """The library keeps every tracked frame's memory forever; a live session would grow without
@@ -356,23 +291,15 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                 for w in engine.wraps.values():
                     if hasattr(w, "hfov_deg"):
                         w.hfov_deg = hfov
-            elif cmd.get("type") == "curve":
-                engine.curve = bool(cmd.get("on"))
             elif cmd.get("type") == "depthmodel":  # Exp 12's depth at Find: dav2 | depthpro (next Find)
                 if "exp12" in engine.wraps:
                     engine.wraps["exp12"].use_depth(cmd.get("value", "dav2"))
             elif cmd.get("type") == "method":  # Wrap menu: fastgrow | exp12 (next Find)
                 if cmd.get("value") in engine.wraps:
                     engine.method = cmd["value"]
-            elif cmd.get("type") == "extend":
-                engine.mesh.extend = bool(cmd.get("on"))
-            elif cmd.get("type") == "depth":
-                if engine.torso is not None:
-                    engine.torso.use_depth = bool(cmd.get("on"))
             elif cmd.get("type") == "texture":
                 png = np.frombuffer(base64.b64decode(cmd["png"]), np.uint8)
                 engine.texture = cv2.cvtColor(cv2.imdecode(png, cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
-                engine.label = not cmd.get("tileable", True)
             continue
         if msg.type != WSMsgType.BINARY:
             continue
@@ -386,17 +313,14 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                   f"tracker start {res.get('start_ms', 0):.0f} ms, find total {find_ms:.0f} ms, "
                   f"swap used {swap_mb()} MB", flush=True)
             reply = {"type": "found" if res["found"] else "notfound", "prompt": prompt,
-                     "sam3_ms": round(res["sam3_ms"]), "start_ms": round(res.get("start_ms", 0)),
-                     "curve_ms": round(getattr(engine, "depth_ms", 0)) if engine.curve else 0}
+                     "sam3_ms": round(res["sam3_ms"]), "start_ms": round(res.get("start_ms", 0))}
             if res["found"]:
                 reply.update(score=round(res["score"], 3), count=res["count"])
             prompt = None
         elif engine.tracking:
             res = await loop.run_in_executor(pool, engine.step, frame)
             t_enc = time.perf_counter()
-            reply = {"type": "track", "track_ms": round(res["track_ms"]), "mesh_ms": round(res["mesh_ms"]),
-                     "shape": res.get("shape"), "depth_ms": round(res.get("depth_ms", 0)),
-                     **{k: res[k] for k in ("pose_ms", "pose_ok", "turn_deg", "model") if k in res}}
+            reply = {"type": "track", "track_ms": round(res["track_ms"])}
             if engine.live3d is not None:
                 l3 = engine.live3d
                 reply["w3d"] = {"status": l3.status, "ms": round(res.get("w3d_ms", 0)),
@@ -412,14 +336,10 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
         if "mask" in res:
             reply["mask"], reply["box"] = encode_mask(res["mask"])
             reply["area"] = round(float(res["mask"].mean()), 4)
-        if res.get("uv") is not None:
-            tiles = res.get("shape") in ("cylinder", "torso")  # shape coords are in texture tiles, mesh coords in pixels
-            reply["uv"], reply["uv_shape"] = encode_uv(res["uv"], 256 if tiles else 8), list(res["uv"].shape[:2])
-            reply["uv_kind"] = "tile" if tiles else "px"
         reply["server_ms"] = round((time.perf_counter() - t0) * 1000)
         if rec is not None:
             (rec / f"{rec_i:05d}.jpg").write_bytes(msg.data)
-            meta = {k: v for k, v in reply.items() if k not in ("mask", "uv", "layer")}
+            meta = {k: v for k, v in reply.items() if k not in ("mask", "layer")}
             if "mask" in res:
                 cv2.imwrite(str(rec / f"{rec_i:05d}_mask.png"), res["mask"].astype(np.uint8) * 255)
             if reply.get("type") in ("found", "notfound"):
@@ -458,9 +378,6 @@ def main():
     p.add_argument("--port", type=int, default=8766)
     p.add_argument("--size", type=int, default=512, help="EdgeTAM input size (multiple of 256)")
     p.add_argument("--no-crop", action="store_true", help="track on the full frame instead of a crop")
-    p.add_argument("--shapes", action="store_true",
-                   help="experimental: cylinder for bottles/cups, turning torso template for shirts, instead of the hybrid for all")
-    p.add_argument("--sf3d", action="store_true", help="also build a full SF3D mesh after Find (slow, ~60 s)")
     p.add_argument("--detector", choices=["auto", "sam3", "efficientsam3"], default="auto",
                    help="auto = EfficientSAM3 when run from its Python 3.12 env with weights present, else SAM 3")
     p.add_argument("--depth-model", default="depthpro2_s",
@@ -476,7 +393,7 @@ def main():
     async def boot(app):  # load the models now, not when the first page connects
         loop = asyncio.get_running_loop()
         app["engine_future"] = loop.run_in_executor(app["pool"], lambda: Engine(
-            args.size, not args.no_crop, args.detector, wrap3d=args.sf3d, shapes=args.shapes, depth_model=args.depth_model,
+            args.size, not args.no_crop, args.detector, depth_model=args.depth_model,
             wrap=args.wrap, progress=app["progress"]))
     app.on_startup.append(boot)
     app.router.add_get("/", index)

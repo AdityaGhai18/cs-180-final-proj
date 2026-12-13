@@ -112,18 +112,13 @@ On the first frames of our 24 benchmark prompts, EfficientSAM3-TinyViT found the
 times (SAM 3: 17/24) with slightly coarser masks; on 24 clothing tests it found 23/24 at score 0.3.
 `--detector sam3` forces SAM 3.
 
-The older 3D options in the live demo (`--sf3d`, and the Exp 5 / 12 wrappers when run from the EfficientSAM3 environment) need the geometry code and extra packages there:
+Run from the EfficientSAM3 environment, the live demo's 3D wrap also needs the repo's `geometry`
+package, Open3D and moderngl there (`brew install libusb` first; Open3D needs it on macOS):
 
 ```bash
-cd realtime_tracking/data && mkdir geometry_ref && \
-    git -C ../.. archive origin/aadi/exp12-pnp-depthfit geometry/wrap3d | tar -x -C geometry_ref
-brew install libusb   # Open3D needs it on macOS
-uv pip install --python es3_venv/bin/python open3d==0.20.0 matplotlib
+uv pip install --python realtime_tracking/data/es3_venv/bin/python -e geometry open3d==0.20.0 moderngl==5.13.0 matplotlib
 ```
 
-Experimental flags (off by default): `--shapes` (cylinder for bottles, turning torso template with
-MediaPipe Pose + per-frame depth for shirts; needs `mediapipe` and `data/models/pose_landmarker_full.task`),
-`--sf3d` (full mesh from Stable Fast 3D after Find, ~60 s; needs `data/sf3d_repo` and `data/sf3d_venv`).
 The page's Record button saves frames, masks and readings to `data/live_rec/` for offline replay.
 
 ## Notes
