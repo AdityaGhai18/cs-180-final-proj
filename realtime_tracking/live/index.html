@@ -47,6 +47,11 @@ details.info select{min-height:32px;padding:4px 8px}
 @media (max-width:760px){.view{grid-template-columns:1fr}details.info{position:static;max-height:none}h1{font-size:26px}}
 .tex{display:flex;flex-wrap:wrap;gap:8px}
 .tex button{padding:0;width:56px;height:56px;overflow:hidden}
+/* our own tooltips: the browser's take ~1 s and never show on disabled buttons (Find, Stop, Record
+   before the camera is on), so disabled buttons pass the pointer to a wrapper that holds the tip */
+.tipwrap{display:inline-flex}
+.tipwrap>button:disabled{pointer-events:none}
+#tip{position:fixed;z-index:10;max-width:260px;padding:6px 10px;background:#081f30;color:var(--fg);border:1px solid var(--frame);border-radius:2px;font-size:13px;line-height:1.35;pointer-events:none;box-shadow:0 4px 12px rgba(0,0,0,.35)}
 .tex canvas{width:100%;height:100%;display:block}
 .note{background:var(--panel);color:var(--fg);border-left:4px solid var(--pink);padding:12px 16px;border-radius:2px}
 .tex button{border-color:var(--frame)}
@@ -315,6 +320,27 @@ const sendCurve=()=>ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'curve',
 $('curveOn').onchange=sendCurve;
 $('depthOn').onchange=e=>ws&&ws.readyState===1&&ws.send(JSON.stringify({type:'depth',on:e.target.checked}));
 $('mirror').onchange=e=>$('stage').classList.toggle('mirror',e.target.checked);
+// ---------- tooltips: every title becomes a quick tip that also works on disabled buttons
+(()=>{
+ const tip=document.createElement('div');tip.id='tip';tip.hidden=true;tip.setAttribute('role','tooltip');document.body.append(tip);
+ for(const el of [...document.querySelectorAll('[title]')]){
+  const text=el.title;el.removeAttribute('title');if(!el.getAttribute('aria-label'))el.setAttribute('aria-description',text);
+  let host=el;
+  if(el.matches('input,select')&&el.closest('label'))host=el.closest('label');
+  else if(el.matches('button')){const w=document.createElement('span');w.className='tipwrap';el.replaceWith(w);w.append(el);host=w}
+  if(!host.dataset.tip)host.dataset.tip=text;
+ }
+ let timer=null,cur=null;
+ const hide=()=>{clearTimeout(timer);tip.hidden=true;cur=null};
+ document.addEventListener('pointerover',e=>{
+  const h=e.target.closest('[data-tip]');if(h===cur)return;hide();if(!h)return;cur=h;
+  timer=setTimeout(()=>{tip.textContent=h.dataset.tip;tip.hidden=false;
+   const r=h.getBoundingClientRect(),t=tip.getBoundingClientRect();
+   let x=Math.min(Math.max(8,r.left+r.width/2-t.width/2),innerWidth-t.width-8),y=r.bottom+8;
+   if(y+t.height>innerHeight-8)y=r.top-t.height-8;tip.style.left=x+'px';tip.style.top=y+'px'},250);
+ });
+ document.addEventListener('pointerdown',hide);addEventListener('scroll',hide,true);
+})();
 </script>
 </body>
 </html>
