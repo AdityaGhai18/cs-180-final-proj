@@ -6,25 +6,11 @@ Getting that right is mostly a tracking problem. If the texture slides across th
 
 ## What to read
 
-1. **This README** for setup, data and how to run things.
-2. **[3d_wrapping_plan.md](3d_wrapping_plan.md)** for what each experiment tests and how it is scored, plus the decision log of open questions.
+1. **[RESEARCH_REPORT.md](../RESEARCH_REPORT.md)** for what each experiment tried and found, and how it is scored.
+2. **This README** for setup, data and how to run things.
 3. **[evaluation_clips.md](evaluation_clips.md)** for which videos we use and why.
-4. **`results/expN.md`** for each experiment's write-up. These are still being reviewed and aren't committed yet.
 
-`specs/` and `plans/` hold the build spec and step-by-step task lists that the coding agents worked from. They are very detailed and you shouldn't need them unless you're changing how something is built. `scripts/envs/README.md` covers the separate Python environments for models that can't share the main one.
-
-## What we've found so far
-
-Every conclusion below is proposed and waiting for team review. Each write-up has the numbers.
-
-- **Exp 1, 2D tracking.** A single homography and a 2D triangle mesh are both serious baselines. Dense optical flow gets the lowest slip on some clips, but it keeps a valid texture on too little of the object and is too slow to use alone.
-- **Exp 2, geometry.** A fitted plane or cylinder holds up well as a cheap shape. A mesh from Depth Pro depth is the baseline for predicted shape. Triplanar mapping is the option to use when the texture must reach surface first seen after the first frame.
-- **Exp 3, shape once plus PnP.** Building the shape once and tracking its pose with PnP slips less than a homography on every dataset, and runs at about 40–54 fps at 640×480 (wrapping only, cached masks). Dense flow still slips less where it has coverage. PnP's main weakness is that it only knows the surface visible in the first frame.
-- **Exp 4, fresh depth and ICP.** ICP on per-frame depth lost track far more often than PnP, so PnP stays the pose method. Rebuilding the shape every frame didn't clearly help, so the fixed shape stays the default. A Kalman filter on scale isn't needed.
-- **Exp 5, surface memory.** Keeping keyframes and growing the model as new surface appears made little difference across all clips, but helped a lot when the object turned far away: on the long turn-away clip, coverage went from 19% to 41% and lost frames from 66% to none. Keep it as an option for turn-away and recovery cases.
-- **Exp 6, bundle adjustment.** Joint bundle adjustment helps on turntable motion but can hurt on long turn-aways. It occasionally makes the texture jump when a solve lands and adds about 47 ms of latency. Keep it as an optional mode, off by default.
-- **Exp 8, rendered masks instead of segmentation.** Using the tracked model's rendered outline instead of segmenting every frame is 2.1–2.6× faster, and where the object stays in view it textures about the same area. But it misses things passing in front of the object and can keep drawing a badly wrong pose without noticing. Keep per-frame segmentation for now. This experiment also showed that every mode textures only the surface seen in the first frame, which limits the wrap more than the choice of mask.
-- **Exps 7 and 9** haven't started. After them we plan to try predicting the object's full shape, back side included, from the first frame (see the plan).
+`scripts/envs/README.md` covers the separate Python environments for models that can't share the main one. `python reproduce.py expN` (from the repo root) prints or runs every step of an experiment in order.
 
 ## Setup
 
@@ -85,7 +71,7 @@ Models only load from the local cache, and a missing model raises an error inste
 
 ## Running the experiments
 
-Run everything from `geometry/` with the repo-root environment (`../.venv/bin/python`). Each run writes a folder under `runs/<exp>/<clip>/<method>/<run_id>/` with its settings, metrics and any videos. Each sweep also writes a `manifest_*.json` listing every run and any errors. Write-ups go in `results/`.
+Run everything from `geometry/` with the repo-root environment (`../.venv/bin/python`). Each run writes a folder under `runs/<exp>/<clip>/<method>/<run_id>/` with its settings, metrics and any videos. Each sweep also writes a `manifest_*.json` listing every run and any errors. The write-ups are collected in [RESEARCH_REPORT.md](../RESEARCH_REPORT.md).
 
 Most experiments follow the same pattern:
 
@@ -104,6 +90,9 @@ Most experiments follow the same pattern:
 | 6: bundle adjustment | `run_exp6.py --all` (timing, then quality) |
 | 8: rendered masks | `tune_exp8.py` (freezes the occlusion-check thresholds), then `run_exp8.py --all` and `run_exp8.py --all --dev` |
 | 10: shape completion | the SAM 3D Objects pre-pass first (`scripts/img3d/prepass_sam3d.py --exp10`, in its own environment; see `scripts/envs/README.md`), then `run_exp10.py --tune` (nudge settings and fit check on the tuning clip, written to `data/cache/exp10_tuning.json`), then `--all` (timing, then quality) |
+| 9: feed-forward 3D models | `scripts/ff3d/export_exp9.py`, then the CUT3R and VGGT pre-passes in their own environments (`prepass_cut3r.py --exp9`, `prepass_vggt.py --exp9`), then `run_exp9.py --all` |
+| 11: growing surfel model | `run_exp11.py`, then `--summary` |
+| 12: depthfit memory | `run_exp12.py`, `--timing`, `--quality-rt`, then `--summary` |
 
 Most scripts take `--clips` to run a subset (matching part of the clip id), and all take `--help`. The Experiment 4–10 sweeps resume where they left off unless you pass `--no-skip-done`. Experiments 1 and 3 resume only when you pass `--skip-done`.
 

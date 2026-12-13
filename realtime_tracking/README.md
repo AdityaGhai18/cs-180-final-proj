@@ -88,16 +88,10 @@ Mean J&F over the 21 pairs where SAM 3 started on the right object, and median f
 
 ## Live camera demo
 
-```bash
-python realtime_tracking/live/server.py      # loads SAM 3 + EdgeTAM crop@512 (~30 s), then open http://localhost:8765
-```
-
-Type a short phrase ("shirt"), press Find and hold still for ~3 s while SAM 3 looks; EdgeTAM then
-tracks it and the browser draws the chosen texture on the mask (texture swaps are instant, or upload
-your own image). The browser sends one frame at a time and waits for the mask, so the shown rate is
-the real tracking rate (~12-16 fps on the M-series Mac). "Show the tracked frame" displays the frame
-each mask was computed on (no misalignment); unticked, the mask is drawn on the live video and lags
-by one round trip. Server listens on localhost only. Flags: `--size 768`, `--no-crop`.
+The live demo that grew out of this experiment is in [live/](live/), and
+[live/README.md](live/README.md) explains its whole pipeline. The full write-up of this experiment
+and the later ones is in [RESEARCH_REPORT.md](../RESEARCH_REPORT.md); `python reproduce.py tracking`
+reruns it.
 
 **Faster find with EfficientSAM3** (distilled SAM 3; ~1 s per Find instead of ~2.5-5 s, smaller memory
 footprint). It needs Python 3.12, so it gets its own environment under `data/` (gitignored):
@@ -118,23 +112,7 @@ On the first frames of our 24 benchmark prompts, EfficientSAM3-TinyViT found the
 times (SAM 3: 17/24) with slightly coarser masks; on 24 clothing tests it found 23/24 at score 0.3.
 `--detector sam3` forces SAM 3.
 
-### Texture wrapping (Wrap menu)
-
-| Option | What keeps the texture attached | Speed (M3 Pro) |
-|---|---|---|
-| **Hybrid** (default) | 2D only (`live/mesh_wrap.py`, `HybridWarp`): ~300 Shi-Tomasi points tracked with LK give one RANSAC homography for the overall motion; a 12 px mesh then corrects local bending (≤6 px/frame, smoothed). "Extend to new surface" gives newly visible areas coordinates continued from their neighbours; "Curve with depth" lays the texture out by surface length from one Depth Anything V2 Small pass at Find (tracking never uses depth). | ~8-17 ms/frame, ~15 fps overall |
-| Box | Texture stretched over the mask's box | free |
-| Exp 3 / 5 / 12 | Teammates' 3D shell (`live/exp5_live.py`, their code unmodified): depth at Find → shell → PnP; Exp 5 grows it with new depth (surface memory), Exp 12 (Aadi) fits each new depth frame's scale to the shell and fixes the edge seam. "Depth at Find": Depth Anything V2 Small (~20 ms) or Depth Pro (~13 s, hold still). Rigid objects only. | ~30-90 ms/frame, ~8 fps |
-
-Scored with the geometry branch's harness on DAVIS with TAP-Vid points (slip = texture drift in tiles,
-lower is better; coverage = share of the object textured): on front-facing people (lab-coat) the
-hybrid slips 0.032 with 100% coverage (homography alone 0.031 / 99%, the 2D mesh alone 0.047 / 100%,
-depth shell + PnP 0.032 / 85%). On the turning car (car-roundabout), coverage at the last frame:
-Exp 5 37%, Exp 12 99% (both with Depth Pro); with Depth Anything at Find, Exp 12 drops to 49%.
-New surface (an object turning away) is the open problem: every method either leaves it bare or
-invents coordinates.
-
-The 3D options need the geometry code and extra packages in the EfficientSAM3 environment:
+The older 3D options in the live demo (`--sf3d`, and the Exp 5 / 12 wrappers when run from the EfficientSAM3 environment) need the geometry code and extra packages there:
 
 ```bash
 cd realtime_tracking/data && mkdir geometry_ref && \

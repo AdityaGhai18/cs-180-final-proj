@@ -13,8 +13,9 @@ What this does instead (``FastGrowMethod``), every frame after PnP:
    front-to-back, and the tracker then measures turns too small (see the README).
 
 1. **Ask for depth only when there is something to add.** ``uncovered`` = mask pixels the
-   model does not reach (slivers along the outline opened away). When it is >= 2% of the
-   mask, the frame goes to the depth thread (``depth_service.AsyncDepth``) together with
+   model does not reach (slivers along the outline opened away). When it is >= 4% of the
+   mask and the object has turned >= 6 degrees since the last request (or >= 15% is
+   uncovered), the frame goes to the depth thread (``depth_service.AsyncDepth``) together with
    a snapshot of that frame's pose and rendered model depth. Tracking never waits for it.
 2. **Stitch the new depth onto the model at the seam.** When the depth comes back (~0.1 s
    with DepthPro2-S), fit ``z_model ~ a * z_new + b`` on model pixels within

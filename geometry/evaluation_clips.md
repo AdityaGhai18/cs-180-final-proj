@@ -1,6 +1,6 @@
 # Evaluation clips
 
-This guide lists the video clips the experiments run on, why each one was picked, and which clips are used for tuning versus final scoring. The [experiment plan](3d_wrapping_plan.md) says what each experiment measures. The [README](README.md) has the download commands, sizes and licences.
+This guide lists the video clips the experiments run on, why each one was picked, and which clips are used for tuning versus final scoring. The [research report](../RESEARCH_REPORT.md) says what each experiment measured and found. The [README](README.md) has the download commands, sizes and licences.
 
 We want to know whether a texture stays stuck to an object as the object moves, turns, gets hidden and comes back, changes lighting, or bends. No single dataset covers all of that, so we combine three kinds of clips:
 

@@ -50,7 +50,7 @@ from fast_grow import LiveFastGrow  # noqa: E402
 from models_proc import ModelProcess  # noqa: E402
 
 KEEP_RECENT = 16  # EdgeTAM uses the last 7 tracked frames; older ones are dropped so memory stays flat
-WRAPS = {"fastgrow": "Fast grow (DepthPro2)", "exp12": "Experiment 12 (Core ML depth)"}
+WRAPS = {"fastgrow": "Fast grow (DepthPro2)", "exp12": "Experiment 12 (Core ML depth)", "sf3d": "Full mesh (SF3D, slow)"}
 
 
 PRE_ENCODE_EVERY_S = 0.25  # while waiting for Find, encode the newest frame this often (back to back in practice)
@@ -114,7 +114,7 @@ def exp12_available() -> bool:
 
 class Engine:
     def __init__(self, size: int, crop: bool, detector: str, wrap3d: bool = False, shapes: bool = False,
-                 exp5: bool = False, depthpro: bool = False, depth_model: str = "depthpro2_s",
+                 depth_model: str = "depthpro2_s",
                  wrap: str = "fastgrow", progress: dict | None = None):
         t_boot = time.perf_counter()
         self.progress = progress if progress is not None else {}
@@ -460,10 +460,6 @@ def main():
     p.add_argument("--no-crop", action="store_true", help="track on the full frame instead of a crop")
     p.add_argument("--shapes", action="store_true",
                    help="experimental: cylinder for bottles/cups, turning torso template for shirts, instead of the hybrid for all")
-    p.add_argument("--depthpro", action="store_true",
-                   help="3D options use Depth Pro at Find (~13 s, as the experiments ran) instead of Depth Anything V2 Small")
-    p.add_argument("--exp5", action="store_true",
-                   help="teammate's Experiment 5: depth shell + PnP + surface memory (Depth Pro after Find)")
     p.add_argument("--sf3d", action="store_true", help="also build a full SF3D mesh after Find (slow, ~60 s)")
     p.add_argument("--detector", choices=["auto", "sam3", "efficientsam3"], default="auto",
                    help="auto = EfficientSAM3 when run from its Python 3.12 env with weights present, else SAM 3")
@@ -480,7 +476,7 @@ def main():
     async def boot(app):  # load the models now, not when the first page connects
         loop = asyncio.get_running_loop()
         app["engine_future"] = loop.run_in_executor(app["pool"], lambda: Engine(
-            args.size, not args.no_crop, args.detector, shapes=args.shapes, depth_model=args.depth_model,
+            args.size, not args.no_crop, args.detector, wrap3d=args.sf3d, shapes=args.shapes, depth_model=args.depth_model,
             wrap=args.wrap, progress=app["progress"]))
     app.on_startup.append(boot)
     app.router.add_get("/", index)
