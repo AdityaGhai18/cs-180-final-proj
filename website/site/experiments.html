@@ -39,7 +39,7 @@
   <section class="group">
     <h2>Find and follow the object</h2>
 
-    <article class="card">
+    <article class="card" id="exp0">
       <h3>Exp 0 · Still-image baseline <span class="tag realism">Realism</span></h3>
       <dl>
         <dt>Question</dt><dd>Could we put a pattern on just the object we named in a photo?</dd>
@@ -57,7 +57,7 @@
       </figure>
     </article>
 
-    <article class="card">
+    <article class="card" id="tracking">
       <h3>Tracking · Text-prompted segmentation at video rate <span class="tag speed">Speed</span></h3>
       <dl>
         <dt>Question</dt><dd>How often do we need to ask SAM 3 which pixels belong to the object?</dd>
@@ -86,7 +86,7 @@
   <section class="group">
     <h2>Keep the texture attached</h2>
 
-    <article class="card">
+    <article class="card" id="exp1">
       <h3>Exp 1 · How far can 2D tracking get? <span class="tag realism">Realism</span></h3>
       <dl>
         <dt>Question</dt><dd>How well could we hold a pattern in place just by following pixels?</dd>
@@ -106,7 +106,7 @@
       </dl>
     </article>
 
-    <article class="card">
+    <article class="card" id="exp3">
       <h3>Exp 3 · Build the shape once, track its pose with PnP <span class="tag realism">Realism</span> <span class="tag speed">Speed</span></h3>
       <dl>
         <dt>Question</dt><dd>Could we build the shape once and follow its motion at close to the speed of a 2D warp?</dd>
@@ -116,7 +116,7 @@
       </dl>
     </article>
 
-    <article class="card">
+    <article class="card" id="exp4">
       <h3>Exp 4 · Fresh depth every frame, aligned with ICP <span class="tag realism">Realism</span></h3>
       <dl>
         <dt>Question</dt><dd>Would estimating depth on every frame give a steadier pose than PnP?</dd>
@@ -151,7 +151,7 @@
   <section class="group">
     <h2>Wrapping the side that comes into view</h2>
 
-    <article class="card">
+    <article class="card" id="exp5">
       <h3>Exp 5 · Surface memory <span class="tag realism">Realism</span></h3>
       <dl>
         <dt>Question</dt><dd>Would it help to keep pieces of the object that appeared later in a turn?</dd>
@@ -195,7 +195,7 @@
       </figure>
     </article>
 
-    <article class="card">
+    <article class="card" id="fast-grow">
       <h3>Fast grow · The live demo <span class="tag speed">Speed</span> <span class="tag realism">Realism</span></h3>
       <dl>
         <dt>Question</dt><dd>Exp 12 rejected most updates during some turns. How could we cover those gaps while tracking live?</dd>
