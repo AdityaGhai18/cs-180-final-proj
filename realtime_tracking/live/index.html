@@ -59,15 +59,15 @@ video{display:none}
 <h1>Live <em>texture</em> wrap</h1>
 <p class="mute">Input the object you want to wrap, like "hat" or "mug", and press Find. Hold it still for a moment while the app finds it. The texture then sticks to the object as you move it. Turn it slowly and the texture extends onto new sides as they come into view.</p>
 <div class="bar">
-  <button id="cam" class="primary" type="button">Start camera</button>
-  <input id="prompt" type="text" value="hat" placeholder="hat, mug…" aria-label="What to cover" disabled>
-  <button id="find" type="button" disabled>Find</button>
-  <button id="stop" type="button" disabled>Stop</button>
-  <label class="mute"><input id="mirror" type="checkbox" checked> Mirror</label>
+  <button id="cam" class="primary" type="button" title="Turn on your webcam">Start camera</button>
+  <input id="prompt" type="text" value="hat" placeholder="hat, mug…" aria-label="What to cover" title="Name the object to cover, like hat or mug" disabled>
+  <button id="find" type="button" title="Find the named object and start wrapping it (hold it still for a moment)" disabled>Find</button>
+  <button id="stop" type="button" title="Stop wrapping and clear the texture" disabled>Stop</button>
+  <label class="mute" title="Flip the picture left to right, like a mirror"><input id="mirror" type="checkbox" checked> Mirror</label>
   <label class="mute" hidden><input id="extendOn" type="checkbox" checked> Extend to new surface</label>
   <label class="mute" hidden><input id="curveOn" type="checkbox"> Curve with depth</label>
   <label class="mute" id="depthLabel" hidden><input id="depthOn" type="checkbox" checked> Depth folds</label>
-  <button id="rec" type="button" disabled>Record</button>
+  <button id="rec" type="button" title="Save the camera frames and masks so a run can be replayed and checked later" disabled>Record</button>
   <label class="mute" id="modeLabel" hidden>Wrap <select id="mode"><option value="fastgrow">Fast grow</option></select></label>
   <label class="mute" id="depthPick" hidden>First-frame depth <select id="depthModel"><option value="dav2">Depth Anything (fast)</option><option value="depthpro">Depth Pro (slower start)</option></select></label>
 </div>
@@ -75,7 +75,7 @@ video{display:none}
 <p id="err" class="note" hidden></p>
 <div class="view">
 <div class="stage mirror" id="stage"><canvas id="view" width="640" height="480"></canvas><div id="banner" hidden></div></div>
-<div class="side"><details class="info" id="info"><summary>Details</summary>
+<div class="side"><details class="info" id="info"><summary title="Show or hide speed, status and settings">Details</summary>
  <dl>
   <dt>Speed</dt><dd><span id="fps">–</span> fps</dd>
   <dt>Method</dt><dd id="dMethod">–</dd>
@@ -88,19 +88,19 @@ video{display:none}
   <dt>Tracker</dt><dd><span id="tms">–</span> ms</dd>
   <dt>Camera view</dt><dd id="dFov">–</dd>
  </dl>
- <label class="mute fov">Camera field of view <select id="fov">
+ <label class="mute fov" title="How wide your camera sees; used to build the 3D shape">Camera field of view <select id="fov">
   <option value="50">50° (narrow webcam)</option><option value="60" selected>60° (typical laptop webcam)</option>
   <option value="70">70°</option><option value="80">80° (wide webcam)</option>
   <option value="auto">Auto (depth model's guess)</option></select></label>
  <p class="mute timing">The 3D shape depends on this: a wrong value stretches or flattens the object and makes turns look smaller or bigger. Applies on the next Find.</p>
- <label class="mute fov"><span><input type="checkbox" id="atlas" checked> Follow the image's motion</span></label>
- <p class="mute timing">Where the 3D shape is unsure, such as thin parts and the object's edges, the pattern follows how the object moves in the video instead. It then bends with the object rather than breaking apart.</p>
+ <label class="mute fov" title="Where the 3D shape is unreliable, move the pattern with the video image instead"><span><input type="checkbox" id="atlas" checked> Follow the image's motion</span></label>
+ <p class="mute timing">The pattern normally moves with the object's 3D shape. Where that shape is unreliable, such as thin parts, edges, and surfaces turned away from the camera, it moves along with the video image instead, like a sticker riding on the object. That keeps it from jumping around or breaking apart there.</p>
  <p class="mute timing" id="timing"></p>
  <span hidden><span id="shapeName"></span><b id="mms"></b><b id="dms"></b><b id="pose"></b><b id="sms"></b><b id="w3d"></b></span>
 </details></div>
 </div>
 <p id="found" class="mute status"></p>
-<div class="bar"><span class="mute">Texture</span><div class="tex" id="tex"></div><label class="mute">Your own <input id="upload" type="file" accept="image/*"></label></div>
+<div class="bar"><span class="mute">Texture</span><div class="tex" id="tex"></div><label class="mute" title="Use your own image as the texture">Your own <input id="upload" type="file" accept="image/*" title="Use your own image as the texture"></label></div>
 <video id="video" playsinline muted></video>
 </main>
 <script>
@@ -124,7 +124,14 @@ const TEX={
  dots:make(g=>{g.fillStyle='#ffd166';g.fillRect(0,0,256,256);g.fillStyle='#d62246';for(let y=0;y<4;y++)for(let x=0;x<4;x++){g.beginPath();g.arc(x*64+32+(y%2)*16,y*64+32,18,0,7);g.fill()}}),
  plaid:make(g=>{g.fillStyle='#1d3557';g.fillRect(0,0,256,256);g.globalAlpha=.55;for(let i=0;i<256;i+=128){g.fillStyle='#e63946';g.fillRect(i,0,48,256);g.fillRect(0,i,256,48);g.fillStyle='#f1faee';g.fillRect(i+80,0,8,256);g.fillRect(0,i+80,256,8)}}),
  rainbow:make(g=>{const gr=g.createLinearGradient(0,0,256,256);['#ff595e','#ffca3a','#8ac926','#1982c4','#6a4c93'].forEach((c,i)=>gr.addColorStop(i/4,c));g.fillStyle=gr;g.fillRect(0,0,256,256)}),
- tint:make(g=>{g.fillStyle='#00b4d8';g.fillRect(0,0,256,256)}),
+ peel:make(g=>{  // orange peel: orange skin dotted with small pores and glints; drawn wrapped so it tiles
+  let r=7;const rnd=()=>((r=(r*16807)%2147483647)/2147483647);
+  const gr=g.createRadialGradient(128,128,10,128,128,190);gr.addColorStop(0,'#f7931e');gr.addColorStop(1,'#ec7a0c');
+  g.fillStyle=gr;g.fillRect(0,0,256,256);
+  const dot=(x,y,rad,col)=>{g.fillStyle=col;for(const dx of [-256,0,256])for(const dy of [-256,0,256]){g.beginPath();g.arc(x+dx,y+dy,rad,0,7);g.fill()}};
+  for(let i=0;i<260;i++)dot(rnd()*256,rnd()*256,6+rnd()*6,`rgba(${rnd()<.5?255:230},${120+rnd()*40|0},20,.35)`);
+  for(let i=0;i<900;i++){const x=rnd()*256,y=rnd()*256,rad=1+rnd()*1.6;dot(x+.8,y+.8,rad,'rgba(255,200,120,.45)');dot(x,y,rad,'rgba(150,60,0,.55)')}
+ }),
  // every cell unique (number, column colour, row shade), wrapped once around the object, so
  // you can see exactly which part of the surface is where as it turns
  numbers:(()=>{const c=document.createElement('canvas');c.width=c.height=512;const g=c.getContext('2d');
@@ -138,9 +145,10 @@ function texPixels(c){const s=Math.min(1,512/Math.max(c.width,c.height)),w=Math.
 // the 3D wrap textures on the server, so it gets a copy of the current texture
 function sendTexture(){if(!ws||ws.readyState!==1||!texture)return;const s=Math.min(1,512/Math.max(texture.width,texture.height)),c=document.createElement('canvas');c.width=Math.round(texture.width*s);c.height=Math.round(texture.height*s);c.getContext('2d').drawImage(texture,0,0,c.width,c.height);ws.send(JSON.stringify({type:'texture',tileable:tileable,png:c.toDataURL('image/png').split(',')[1]}))}
 // repeating patterns tile seamlessly; gradients and photos are wrapped once, like a label
-const TILEABLE=new Set(['stripes','checker','dots','plaid','tint']);let tileable=true;
+const TILEABLE=new Set(['stripes','checker','dots','plaid','peel']);let tileable=true;
 function pick(name,canvas){texture=canvas;tileable=TILEABLE.has(name);texData=texPixels(canvas);layerDirty=true;sendTexture();document.querySelectorAll('.tex button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.n===name))}
-for(const n of ['numbers','checker','dots','stripes','plaid','rainbow','tint']){const c=TEX[n];const b=document.createElement('button');b.type='button';b.dataset.n=n;b.title=n;b.setAttribute('aria-label',n+' texture');const s=document.createElement('canvas');s.width=s.height=56;s.getContext('2d').drawImage(c,0,0,56,56);b.append(s);b.onclick=()=>pick(n,c);$('tex').append(b)}
+const NAMES={numbers:'Numbered grid',checker:'Checkerboard',dots:'Polka dots',stripes:'Stripes',plaid:'Plaid',rainbow:'Rainbow',peel:'Orange peel'};
+for(const n of ['numbers','checker','dots','stripes','plaid','rainbow','peel']){const c=TEX[n];const b=document.createElement('button');b.type='button';b.dataset.n=n;b.title=NAMES[n]+' texture';b.setAttribute('aria-label',NAMES[n]+' texture');const s=document.createElement('canvas');s.width=s.height=56;s.getContext('2d').drawImage(c,0,0,56,56);b.append(s);b.onclick=()=>pick(n,c);$('tex').append(b)}
 pick('numbers',TEX.numbers);
 $('upload').onchange=async e=>{const f=e.target.files[0];if(!f)return;const bmp=await createImageBitmap(f);const c=document.createElement('canvas');c.width=bmp.width;c.height=bmp.height;c.getContext('2d').drawImage(bmp,0,0);pick('',c)};
 
