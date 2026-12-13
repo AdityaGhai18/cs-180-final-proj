@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 536 360" role="img" aria-labelledby="title desc">
+  <title id="title">Coverage at the end of a turn</title>
+  <desc id="desc">Average percentage of the object mask textured over the last ten frames. Experiment 12 reached 57 percent on car-roundabout, 55 on car-shadow and 42 on the synthetic turntable. Fast grow reached 100 on all three.</desc>
+  <style>
+    text { font: 15px Arial,sans-serif; fill: #263342 }
+    .heading { font-size: 20px; font-weight: bold }
+    .muted { fill: #516274 }
+    .value { font-weight: bold; fill: white }
+  </style>
+  <rect width="536" height="360" fill="#f6f8fa"/>
+  <text x="22" y="32" class="heading">Coverage at the end of a turn</text>
+  <rect x="22" y="53" width="17" height="11" rx="2" fill="#456d99"/>
+  <text x="47" y="64">Exp 12</text>
+  <rect x="134" y="53" width="17" height="11" rx="2" fill="#177347"/>
+  <text x="159" y="64">Fast grow</text>
+  <text x="22" y="94" class="muted">Mean share of the mask textured in the last 10 frames</text>
+  <path d="M150 112V311 M240 112V311 M330 112V311 M420 112V311 M510 112V311" fill="none" stroke="#d4dee5"/>
+  <g text-anchor="middle">
+    <text x="150" y="336">0%</text><text x="240" y="336">25%</text><text x="330" y="336">50%</text>
+    <text x="420" y="336">75%</text><text x="510" y="336">100%</text>
+  </g>
+  <!-- 360 pixels = 100% of the mask. Source: RESEARCH_REPORT.md, The live demo. -->
+  <text x="22" y="147">Car, roundabout</text>
+  <text x="22" y="215">Car, shadow</text>
+  <text x="22" y="273">Synthetic</text><text x="22" y="292">turntable</text>
+  <g fill="#456d99">
+    <rect x="150" y="117" width="205.2" height="24" rx="3"/>
+    <rect x="150" y="185" width="198" height="24" rx="3"/>
+    <rect x="150" y="253" width="151.2" height="24" rx="3"/>
+  </g>
+  <g fill="#177347">
+    <rect x="150" y="144" width="360" height="24" rx="3"/>
+    <rect x="150" y="212" width="360" height="24" rx="3"/>
+    <rect x="150" y="280" width="360" height="24" rx="3"/>
+  </g>
+  <g text-anchor="end">
+    <text x="347" y="134" class="value">57%</text><text x="502" y="161" class="value">100%</text>
+    <text x="340" y="202" class="value">55%</text><text x="502" y="229" class="value">100%</text>
+    <text x="293" y="270" class="value">42%</text><text x="502" y="297" class="value">100%</text>
+  </g>
+</svg>

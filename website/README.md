@@ -24,11 +24,25 @@ python3 -m http.server 8000 -d website/site
 
 Then open http://localhost:8000. Use the server rather than opening the file directly, so videos load and seek the way they will once deployed.
 
-## Writing
+## Current media and remaining shots
 
-- Each section of `index.html` starts with a yellow **TODO** box saying what goes there, its word budget, and which proposal question it answers. Replace the box with the prose; once none are left, the draft is done.
-- Grey dashed boxes are media slots. Each names the file it expects (for example `media/gallery/mug.mp4`). Replace the box with a `<video>` or `<img>` like the ones already on the page.
-- Keep the write-up (`index.html`) to about 2,000–2,400 words of prose. The experiment log can run longer, but each card stays a few sentences.
+All 14 original slots have content. The [write-up](site/index.html) identifies the live recordings, benchmark replays and still images. Keep the standalone write-up within four pages when changing the text.
+
+| Take | What to capture | Where it goes |
+|---|---|---|
+| Mug, 10–15 seconds | Screen-record the whole app. Type “mug”, press Find, turn the mug about 90° and switch from checks to orange peel. Press Record in the app too for a clean gallery clip. | Replace the cap teaser and the TMT mug gallery replay. |
+| Shoe, 6–10 seconds | Use fast grow. Start at the laces and turn to show the side and sole. | Replace the shoe still in the first gallery row with a video. Keep the Exp 12 clip for comparison. |
+| Cap, 6–10 seconds | Press Record in the app and tip the brim toward and away from the camera. Keep the matching raw frames and masks. | Replace the nearly still flow comparison with one that shows motion. |
+
+The current app saves the camera view with the pattern to `~/Desktop/texture-recording-*`. While connected to the local server, it also saves input frames, masks and metadata to `realtime_tracking/data/live_rec/<timestamp>/`. Use those frames and masks for paired replays. The screen recording is the one that shows the controls.
+
+### Sources for this version
+
+- The teaser and gallery cap come from different parts of `texture-recording-20261212-181612-5a8fa655.mp4`. The flow comparison replays the first 2.6 seconds before the pattern appears. The reported cap metrics come from separate trials.
+- The mug footage is [TMT](https://sites.ualberta.ca/~vis/trackDB/) sequence `dl_mugIII_s1`, frames 101–546 in steps of five, replayed at 12 fps. The depth and flattened mesh figures use its first selected frame. Both sides of each comparison share SAM 3 and EdgeTAM masks. The mapping comparison disables the flow atlas on both sides.
+- The shoe still uses `data/images/03_running_shoe.png` and `outputs/running_shoe/sam_mask.png` with the current wrapper. The three older gallery videos come from the presentation.
+- The tracking chart uses the [M3 Pro benchmark](../realtime_tracking/README.md). The coverage chart uses the [last ten frames of each test](../RESEARCH_REPORT.md). The related-work diagram groups examples by when they run and what they follow.
+- The site includes the original presentation PDF and an SVG export of `live_texture_wrap.excalidraw` with edits to the labels and growth rule. The source drawing is unchanged.
 
 ## Adding media
 
