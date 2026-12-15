@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <title>Orange</title>
+  <path fill="#d9480f" d="M16 6C24 5 30 11 30 18c0 8-6 13-14 13S2 26 2 18C2 10 9 5 16 6Z"/>
+  <path fill="#ff8c14" d="M16 6C22 5 28 9 28 16c0 7-6 13-14 13C7 29 2 24 2 18 2 10 9 5 16 6Z"/>
+  <path fill="none" stroke="#ffe499" stroke-width="2.5" stroke-linecap="round" d="M7 16q1-4 5-5"/>
+  <g fill="#d9480f">
+    <circle cx="19" cy="21" r="1.1"/>
+    <circle cx="23" cy="19" r="1.1"/>
+    <circle cx="22" cy="23" r="1.1"/>
+  </g>
+  <path fill="none" stroke="#674724" stroke-width="2.3" stroke-linecap="round" d="M16 7q0-3-3-5"/>
+  <path fill="#2b8a3e" d="M16 7C17 1 23 0 29 1 27 7 22 9 16 7Z"/>
+</svg>
