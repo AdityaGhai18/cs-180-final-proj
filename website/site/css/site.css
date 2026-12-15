@@ -97,6 +97,16 @@ figcaption { color: var(--muted); font-size: 0.9rem; margin-top: 0.5em; line-hei
 .gallery video { aspect-ratio: 4 / 3; object-fit: cover; }
 .gallery video:fullscreen { object-fit: contain; }
 figure > a { display: block; cursor: zoom-in; }
+.lightbox {
+  max-width: min(1100px, 92vw); max-height: 92vh; padding: 0; border: 0;
+  background: transparent; overflow: visible;
+}
+.lightbox::backdrop { background: rgb(0 0 0 / 0.8); }
+.lightbox img { display: block; max-width: 92vw; max-height: 88vh; border-radius: var(--radius); }
+.lightbox-close {
+  position: absolute; top: -12px; right: -12px; width: 32px; height: 32px; border: 0;
+  border-radius: 50%; background: var(--text); color: var(--bg); cursor: pointer; font-size: 1.4rem; line-height: 1;
+}
 .comparison-labels {
   display: grid; grid-template-columns: 1fr 1fr; text-align: center;
   font-size: 0.85rem; font-weight: 600; margin-bottom: 0.35em;
@@ -104,6 +114,7 @@ figure > a { display: block; cursor: zoom-in; }
 .comparison-labels span + span { border-left: 1px solid var(--line); }
 
 /* existing work */
+#existing .wrap > h3 { text-align: center; }
 #existing figcaption strong { color: var(--text); }
 .offline-editors { margin-block: 1em 1.6em; column-gap: 24px; }
 .offline-editors p { margin: 0; }
@@ -161,7 +172,7 @@ tr.ours td { background: var(--accent-soft); font-weight: 600; }
 .axes > div { border-radius: var(--radius); padding: 14px 16px; }
 .axes .speed { background: var(--speed-soft); }
 .axes .realism { background: var(--realism-soft); }
-.axes h3 { margin: 0 0 0.3em; font-size: 1rem; }
+.axes h3 { margin: 0 0 0.3em; font-size: 1rem; text-align: center; }
 .axes p { margin: 0; font-size: 0.95rem; }
 @media (max-width: 720px) { .axes { grid-template-columns: 1fr; } }
 
@@ -174,6 +185,7 @@ tr.ours td { background: var(--accent-soft); font-weight: 600; }
 .card dd { margin: 0; }
 .card .decision { font-weight: 600; }
 .card figure { margin-top: 12px; }
+.flow-propagation-visuals { display: grid; gap: 16px; }
 @media (max-width: 560px) { .card dl { grid-template-columns: 1fr; } .card dt { margin-top: 6px; } }
 
 footer { color: var(--faint); font-size: 0.85rem; text-align: center; padding: 48px 20px 64px; }

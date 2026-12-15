@@ -73,6 +73,7 @@
 <section id="existing">
   <div class="wrap">
     <h2>Existing work</h2>
+    <p>We grouped the work we found around the tradeoff that shaped our project. Offline video editors can use a complete recording to build a consistent edit, while live filters respond immediately but rely on a prepared template or an initially visible patch. We wanted a live system that builds a surface as it sees it.</p>
     <h3>Offline editors work from a full recording</h3>
   </div>
 
@@ -148,8 +149,8 @@
     <p>The <a href="experiments.html">experiment log</a> records all thirteen tests, including what we kept and why.</p>
 
     <h3><span class="tag speed">Speed</span> Following the outline</h3>
-    <p>SAM 3 found the cat, shoe and monstera in our three photos (Exp 0). Shading the texture with the photo's brightness worked, but the pattern ran straight across the curve of the shoe.</p>
-    <p>Cropping around the last mask recovered most of EdgeTAM's accuracy at 512 px. Using just the mesh outline was 2.1–2.6× faster, but it painted over things passing in front and kept drawing at the wrong pose (Exp 8). Estimating motion with CUT3R or VGGT took 0.4–2.6 seconds per frame (Exp 9). We had 33 milliseconds.</p>
+    <p>SAM 3 found the cat, shoe and monstera in our three photos (<a href="experiments.html#exp0">Exp 0</a>). Shading the texture with the photo's brightness worked, but the pattern ran straight across the curve of the shoe.</p>
+    <p>Cropping around the last mask recovered most of EdgeTAM's accuracy at 512 px. Using just the mesh outline was 2.1–2.6× faster, but it painted over things passing in front and kept drawing at the wrong pose (<a href="experiments.html#exp8">Exp 8</a>). Estimating motion with CUT3R or VGGT took 0.4–2.6 seconds per frame (<a href="experiments.html#exp9">Exp 9</a>). We had 33 milliseconds.</p>
   </section>
 </div>
 
@@ -169,10 +170,10 @@
 <div class="wrap">
   <section>
     <h3><span class="tag realism">Realism</span> What happens when the object turns</h3>
-    <p>A homography, one perspective warp fitted with RANSAC, was our best all-around 2D method (Exp 1). It covered 70–99% of the object on five datasets. When the object turned, the grid slid.</p>
-    <p>With known poses, Depth Pro meshes fit best, though size and distance mattered more than shape (Exp 2). PnP tracked the mesh with less slip than the homography on every dataset (Exp 3). Aligning fresh depth with iterative closest point (ICP) lost a median 75% of frames (Exp 4). Refining poses together helped on turntables but made the grid jump and cost about 7 fps (Exp 6).</p>
-    <p>The car's rear bumper came into view bare. Adding depth from later frames helped on long turns (Exp 5). A growing model of surface patches covered every unoccluded clip in full, but PnP tracked pose better (Exp 11). We kept PnP and fitted new depth by scale and offset. Coverage reached 96% on the car with about the same slip as Exp 5 (Exp 12). Predicting the back from one photo took four to six minutes (Exp 10).</p>
-    <p>Exp 12 still rejected most updates on some turns. We <a href="#method">changed how the mesh grows</a> and <a href="#results">tested the wrap on objects in our hands</a>.</p>
+    <p>A homography, one perspective warp fitted with RANSAC, was our best all-around 2D method (<a href="experiments.html#exp1">Exp 1</a>). It covered 70–99% of the object on five datasets. When the object turned, the grid slid.</p>
+    <p>With known poses, Depth Pro meshes fit best, though size and distance mattered more than shape (<a href="experiments.html#exp2">Exp 2</a>). PnP tracked the mesh with less slip than the homography on every dataset (<a href="experiments.html#exp3">Exp 3</a>). Aligning fresh depth with iterative closest point (ICP) lost a median 75% of frames (<a href="experiments.html#exp4">Exp 4</a>). Refining poses together helped on turntables but made the grid jump and cost about 7 fps (<a href="experiments.html#exp6">Exp 6</a>).</p>
+    <p>The car's rear bumper came into view bare. Adding depth from later frames helped on long turns (<a href="experiments.html#exp5">Exp 5</a>). A growing model of surface patches covered every unoccluded clip in full, but PnP tracked pose better (<a href="experiments.html#exp11">Exp 11</a>). We kept PnP and fitted new depth by scale and offset. Coverage reached 96% on the car with about the same slip as <a href="experiments.html#exp5">Exp 5</a> (<a href="experiments.html#exp12">Exp 12</a>). Predicting the back from one photo took four to six minutes (<a href="experiments.html#exp10">Exp 10</a>).</p>
+    <p><a href="experiments.html#exp12">Exp 12</a> still rejected most updates on some turns. We <a href="#method">changed how the mesh grows</a> and <a href="#results">tested the wrap on objects in our hands</a>.</p>
   </section>
 </div>
 
@@ -200,7 +201,7 @@
 <div class="wide">
   <figure>
     <video data-loop preload="metadata" poster="media/experiments/new-surface-comparison.jpg" src="media/experiments/new-surface-comparison.mp4" muted loop playsinline></video>
-    <figcaption>Watch the rear of the car as it turns. Across the top are surface memory (Exp 5) and the growing model (Exp 11). The bottom row shows Exp 12 before and after we fixed the depth scale.</figcaption>
+    <figcaption>Watch the rear of the car as it turns. Across the top are surface memory (<a href="experiments.html#exp5">Exp 5</a>) and the growing model (<a href="experiments.html#exp11">Exp 11</a>). The bottom row shows <a href="experiments.html#exp12">Exp 12</a> before and after we fixed the depth scale.</figcaption>
   </figure>
 </div>
 
@@ -222,7 +223,7 @@
 
     <h3 id="track">Every frame</h3>
     <p>EdgeTAM updates the mask. Lucas–Kanade optical flow follows corners with known positions on the mesh. From their new locations on screen, PnP estimates the object's rotation and position. RANSAC tries small subsets of corners and keeps the pose with the most agreement.</p>
-    <p>Each output pixel looks up a spot in the pattern (inverse warping). The GPU blends the visible triangle's texture coordinates using barycentric weights. Smaller copies of the pattern (mipmaps) reduce flicker at steep angles. At thin edges, dense optical flow carries texture coordinates with the image. Where the mesh fits well, we pull those coordinates 70% of the way toward it each frame. The browser clips the pattern to the mask and shades it with the webcam image's brightness.</p>
+    <p>Each output pixel looks up a spot in the pattern (inverse warping). The renderer blends the visible triangle's texture coordinates using barycentric weights. Smaller copies of the pattern (mipmaps) reduce flicker at steep angles. At thin edges, dense optical flow carries texture coordinates with the image. Where the mesh fits well, we pull those coordinates 70% of the way toward it each frame. The browser clips the pattern to the mask and shades it with the webcam image's brightness.</p>
 
     <h3 id="grow">In the background</h3>
     <p>Fast grow requests depth after a turn of at least 6° leaves 4% of the mask bare, or whenever 15% is bare. Tracking continues while we scale the new depth to fit the mesh, smooth the join, and add triangles for the new pixels. We rotate and shift their flattened coordinates to match the pattern at the seam.</p>
@@ -258,7 +259,7 @@
   <section id="results">
     <h2>Results</h2>
     <p>Every wrapper got the same clips, masks and pattern placement. We measured drift in tile repeats (slip) and the share of the mask we textured (coverage). Lost frames scored zero coverage. At 30 fps, slow methods skipped frames as they would on a webcam.</p>
-    <p>The full demo ran at 11–12 fps on an M-series MacBook. Over the last 10 frames of two car clips and a synthetic turntable, fast grow covered 100% of each mask, up from 42–57% with Exp 12. Fixing the field of view cut mean rotation error on a synthetic turn from 18.6° to 1.5°.</p>
+    <p>The full demo ran at 11–12 fps on an M-series MacBook. Over the last 10 frames of two car clips and a synthetic turntable, fast grow covered 100% of each mask, up from 42–57% with <a href="experiments.html#exp12">Exp 12</a>. Fixing the field of view cut mean rotation error on a synthetic turn from 18.6° to 1.5°.</p>
     <p>We replayed webcam clips with <code>bench_grow.py</code>. Following pixel motion kept the pattern on a cap’s brim and cut flicker from 39 to 28 grey levels. When we folded a black cap, the pattern stayed visible through tracking losses. Blank frames fell from 25 of 118 to zero.</p>
   </section>
 </div>
@@ -275,15 +276,15 @@
     </figure>
     <figure>
       <a href="media/gallery/shoe.jpg"><img loading="lazy" width="1000" height="750" src="media/gallery/shoe.jpg" alt="A numbered grid follows the laces and sole of a running shoe in a still photo."></a>
-      <figcaption>We ran fast grow on the running-shoe photo from Exp 0. Follow the row of numbers along the sole.</figcaption>
+      <figcaption>We ran fast grow on the running-shoe photo from <a href="experiments.html#exp0">Exp 0</a>. Follow the row of numbers along the sole.</figcaption>
     </figure>
     <figure>
       <video data-loop controls aria-label="A rainbow grid tracks the can in the Exp 12 demo." preload="metadata" poster="media/journey/milo-can-exp12.jpg" src="media/journey/milo-can-exp12.mp4" muted loop playsinline></video>
-      <figcaption>We used the prompt "Milo can" with our earlier Exp 12 wrapper. The lettering gives the tracker points to follow as the can turns.</figcaption>
+      <figcaption>We used the prompt "Milo can" with our earlier <a href="experiments.html#exp12">Exp 12</a> wrapper. The lettering gives the tracker points to follow as the can turns.</figcaption>
     </figure>
     <figure>
       <video data-loop controls aria-label="The Exp 12 wrapper puts a numbered grid on a moving shoe." preload="metadata" poster="media/journey/shoe-exp12.jpg" src="media/journey/shoe-exp12.mp4" muted loop playsinline></video>
-      <figcaption>We recorded the "shoe" demo with the same Exp 12 wrapper. Watch the pattern around the laces as the shoe moves.</figcaption>
+      <figcaption>We recorded the "shoe" demo with the same <a href="experiments.html#exp12">Exp 12</a> wrapper. Watch the pattern around the laces as the shoe moves.</figcaption>
     </figure>
     <figure>
       <video data-loop controls aria-label="The class demo follows a collared shirt as the wearer moves." preload="metadata" poster="media/journey/shirt.jpg" src="media/journey/shirt.mp4" muted loop playsinline></video>
@@ -330,7 +331,7 @@
     </figure>
     <figure>
       <a href="media/charts/coverage.svg"><img loading="lazy" width="536" height="360" src="media/charts/coverage.svg" alt="In the last ten frames, Exp 12 covered 57% of the roundabout car, 55% of the car in shadow and 42% of the turntable object. Fast grow covered 100% of each."></a>
-      <figcaption>At the roundabout, Exp 12 averaged 87% coverage across the clip and just 57% at the end. Fast grow averaged 100% in both cases.</figcaption>
+      <figcaption>At the roundabout, <a href="experiments.html#exp12">Exp 12</a> averaged 87% coverage across the clip and just 57% at the end. Fast grow averaged 100% in both cases.</figcaption>
     </figure>
   </div>
 </div>

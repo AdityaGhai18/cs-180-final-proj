@@ -20,3 +20,32 @@
   }, { threshold: 0.25 });
   videos.forEach((v) => seen.observe(v));
 })();
+
+// Figure links open in place so readers can inspect an image without leaving the write-up.
+(() => {
+  const links = [...document.querySelectorAll("figure > a")]
+    .filter((link) => link.querySelector("img"));
+  if (!links.length) return;
+
+  const lightbox = document.createElement("dialog");
+  lightbox.className = "lightbox";
+  lightbox.innerHTML = '<button class="lightbox-close" type="button" aria-label="Close enlarged image">×</button><img alt="">';
+  document.body.append(lightbox);
+
+  const image = lightbox.querySelector("img");
+  const close = () => lightbox.close();
+  lightbox.querySelector("button").addEventListener("click", close);
+  lightbox.addEventListener("click", (event) => {
+    if (event.target === lightbox) close();
+  });
+
+  for (const link of links) {
+    link.addEventListener("click", (event) => {
+      event.preventDefault();
+      const source = link.querySelector("img");
+      image.src = link.href;
+      image.alt = source.alt;
+      lightbox.showModal();
+    });
+  }
+})();

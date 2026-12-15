@@ -71,7 +71,33 @@
       </figure>
     </article>
 
-    <article class="card">
+    <article class="card" id="flow-propagation">
+      <h3>Side experiment · Optical-flow mask propagation <span class="tag speed">Speed</span></h3>
+      <dl>
+        <dt>Question</dt><dd>Could we replace per-frame learned mask tracking with a cheaper motion-based update?</dd>
+        <dt>What we did</dt><dd>Starting from SAM 3's first mask, we propagated the car with dense DIS optical flow or with Lucas–Kanade corners plus a RANSAC affine warp. We replayed one 40-frame DAVIS car-shadow clip at 30 fps and compared those methods with EdgeTAM.</dd>
+        <dt>What we found</dt><dd>DIS reached 50.2 fps with J&amp;F 0.74; the sparse KLT version reached 65.6 fps with J&amp;F 0.85. EdgeTAM scored J&amp;F 0.98 but ran at 2.0 fps in this particular replay. The flow masks drifted over time, even when their motion looked plausible.</dd>
+        <dt>Decision</dt><dd class="decision">We kept EdgeTAM for the mask. Dense optical flow stayed useful for carrying texture coordinates, where a small local error is less damaging than a drifting object boundary.</dd>
+      </dl>
+      <div class="grid grid-2 flow-propagation-figures">
+        <div class="flow-propagation-visuals">
+          <figure>
+            <a href="media/experiments/flow-propagation/dis-ransac.png"><img src="media/experiments/flow-propagation/dis-ransac.png" width="1708" height="544" alt="Dense optical-flow arrows on a car and sampled correspondences accepted or rejected by a RANSAC affine fit" loading="lazy"></a>
+            <figcaption>DIS flow on one selected car frame pair. Green correspondences agree with one RANSAC affine motion; red ones do not.</figcaption>
+          </figure>
+          <figure>
+            <a href="media/experiments/flow-propagation/breakdance-dis-ransac.png"><img src="media/experiments/flow-propagation/breakdance-dis-ransac.png" width="1708" height="544" alt="Dense optical-flow arrows on a breakdancer and sampled correspondences accepted or rejected by a RANSAC affine fit" loading="lazy"></a>
+            <figcaption>The same check on a moving dancer shows where one affine motion can no longer explain all of the object's motion.</figcaption>
+          </figure>
+        </div>
+        <figure>
+          <a href="media/experiments/flow-propagation/car-shadow-tradeoff.png"><img src="media/experiments/flow-propagation/car-shadow-tradeoff.png" width="1500" height="900" alt="IoU and latency over a 40-frame car-shadow replay for EdgeTAM, DIS flow, and sparse KLT propagation" loading="lazy"></a>
+          <figcaption>On this short replay, both flow methods drew far more frames than EdgeTAM but gradually drifted. These replay-specific numbers are separate from the 21-pair EdgeTAM benchmark above. The flow visuals use annotated object regions and are explanatory, not live prediction scores.</figcaption>
+        </figure>
+      </div>
+    </article>
+
+    <article class="card" id="exp8">
       <h3>Exp 8 · Using the mesh as a mask <span class="tag speed">Speed</span></h3>
       <dl>
         <dt>Question</dt><dd>Could the outline of the 3D mesh save us a call to EdgeTAM?</dd>
@@ -96,7 +122,7 @@
       </dl>
     </article>
 
-    <article class="card">
+    <article class="card" id="exp2">
       <h3>Exp 2 · Does better geometry give better wrapping? <span class="tag realism">Realism</span></h3>
       <dl>
         <dt>Question</dt><dd>If we already know exactly how the object moved, which shape gives the most accurate wrap?</dd>
@@ -126,7 +152,7 @@
       </dl>
     </article>
 
-    <article class="card">
+    <article class="card" id="exp6">
       <h3>Exp 6 · Bundle adjustment <span class="tag realism">Realism</span></h3>
       <dl>
         <dt>Question</dt><dd>Could we reduce drift by revisiting several recent poses together?</dd>
@@ -136,7 +162,7 @@
       </dl>
     </article>
 
-    <article class="card">
+    <article class="card" id="exp9">
       <h3>Exp 9 · Feed-forward 3D models for the pose <span class="tag speed">Speed</span></h3>
       <dl>
         <dt>Question</dt><dd>Could CUT3R or VGGT estimate pose directly from the video fast enough to replace PnP?</dd>
@@ -161,7 +187,7 @@
       </dl>
     </article>
 
-    <article class="card">
+    <article class="card" id="exp10">
       <h3>Exp 10 · Complete the shape up front <span class="tag realism">Realism</span></h3>
       <dl>
         <dt>Question</dt><dd>Could SAM 3D Objects guess the back accurately enough to texture it before the camera saw it?</dd>
@@ -171,7 +197,7 @@
       </dl>
     </article>
 
-    <article class="card">
+    <article class="card" id="exp11">
       <h3>Exp 11 · A growing surfel model <span class="tag realism">Realism</span></h3>
       <dl>
         <dt>Question</dt><dd>Could a model made of small surface patches grow to cover the object and still track it accurately?</dd>
@@ -181,7 +207,7 @@
       </dl>
     </article>
 
-    <article class="card">
+    <article class="card" id="exp12">
       <h3>Exp 12 · New depth fitted to the model <span class="tag realism">Realism</span></h3>
       <dl>
         <dt>Question</dt><dd>Exp 5 often left cracks between pieces. Could we join them using the pose we already had?</dd>
@@ -206,7 +232,7 @@
       <p><a href="index.html#comparisons">Watch the cap and mug comparisons</a></p>
     </article>
 
-    <article class="card">
+    <article class="card" id="exp7">
       <h3>Exp 7 · Local deformation <span class="tag realism">Realism</span></h3>
       <dl>
         <dt>Status</dt><dd>We planned this test for clothing and other flexible surfaces. We haven't run it.</dd>
