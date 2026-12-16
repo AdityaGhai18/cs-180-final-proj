@@ -141,15 +141,50 @@ const TEX={
    g.fillStyle='#fff';g.font='bold 64px system-ui,sans-serif';g.textAlign='center';g.textBaseline='middle';g.fillText(String(y*4+x+1),x*128+64,y*128+68)}
   g.strokeStyle='rgba(0,0,0,.6)';g.lineWidth=4;for(let i=0;i<=4;i++){g.beginPath();g.moveTo(i*128,0);g.lineTo(i*128,512);g.moveTo(0,i*128);g.lineTo(512,i*128);g.stroke()}
   return c})(),
+ // CS 180 wordmark (drawn here, not an official logo file): once, like a printed shirt...
+ cs180:(()=>{const c=document.createElement('canvas');c.width=c.height=512;csLogo(c.getContext('2d'),512);return c})(),
+ // ...and as a repeating pattern of small logos (tiles seamlessly; hides small wrapping errors)
+ cs180tile:make(g=>{g.fillStyle='#f4efe6';g.fillRect(0,0,256,256);
+  for(const [x,y] of [[0,0],[128,128],[-128,128],[128,-128],[0,256],[256,0],[256,256]]){g.save();g.translate(x+64,y+64);g.rotate(-.12);g.translate(-56,-56);csLogo(g,112,true);g.restore()}}),
 };
+// CS 180 mark: a lens ring around the course number; `small` = compact version for the pattern
+function csLogo(g,S,small){
+ const k=S/512;
+ if(!small){g.fillStyle='#14213d';g.fillRect(0,0,S,S)}
+ g.save();g.translate(S/2,small?S/2:S*0.42);
+ const R=(small?250:172)*k;  // lens ring around the course number
+ g.fillStyle='#fca311';g.beginPath();g.arc(0,0,R,0,7);g.fill();
+ g.fillStyle=small?'#f4efe6':'#14213d';g.beginPath();g.arc(0,0,R*0.78,0,7);g.fill();
+ g.strokeStyle='#fca311';g.lineWidth=R*0.07;
+ g.beginPath();g.arc(0,0,R*0.7,0,7);g.stroke();  // thin inner ring, like a lens
+ g.fillStyle=small?'#14213d':'#ffffff';g.textAlign='center';g.textBaseline='middle';
+ g.font=`900 ${(small?150:80)*k}px system-ui,-apple-system,sans-serif`;g.fillText('CS',0,-(small?60:32)*k);
+ g.font=`900 ${(small?150:80)*k}px system-ui,-apple-system,sans-serif`;g.fillText('180',0,(small?80:44)*k);
+ g.restore();
+ if(!small){g.fillStyle='#e5e5e5';g.textAlign='center';g.font=`600 ${34*k}px system-ui,-apple-system,sans-serif`;
+  g.fillText('Computer Vision',S/2,S*0.83);g.fillStyle='#fca311';g.fillRect(S*0.3,S*0.88,S*0.4,6*k)}
+}
 // the 3D wrap textures on the server, so it gets a copy of the current texture
 function sendTexture(){if(!ws||ws.readyState!==1||!texture)return;const s=Math.min(1,512/Math.max(texture.width,texture.height)),c=document.createElement('canvas');c.width=Math.round(texture.width*s);c.height=Math.round(texture.height*s);c.getContext('2d').drawImage(texture,0,0,c.width,c.height);ws.send(JSON.stringify({type:'texture',tileable:tileable,png:c.toDataURL('image/png').split(',')[1]}))}
 // repeating patterns tile seamlessly; gradients and photos are wrapped once, like a label
-const TILEABLE=new Set(['stripes','checker','dots','plaid','peel']);let tileable=true;
-function pick(name,canvas){texture=canvas;tileable=TILEABLE.has(name);sendTexture();document.querySelectorAll('.tex button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.n===name))}
-const NAMES={numbers:'Numbered grid',checker:'Checkerboard',dots:'Polka dots',stripes:'Stripes',plaid:'Plaid',rainbow:'Rainbow',peel:'Orange peel'};
-for(const n of ['numbers','checker','dots','stripes','plaid','rainbow','peel']){const c=TEX[n];const b=document.createElement('button');b.type='button';b.dataset.n=n;b.title=NAMES[n]+' texture';b.setAttribute('aria-label',NAMES[n]+' texture');const s=document.createElement('canvas');s.width=s.height=56;s.getContext('2d').drawImage(c,0,0,56,56);b.append(s);b.onclick=()=>pick(n,c);$('tex').append(b)}
+// single images (the CS 180 logo, data/textures logos, uploads) are placed once, centred, clear
+// around them; every built-in pattern (numbers, rainbow, ...) tiles over the object as before
+const isLogo=n=>n===''||n==='cs180'||n.startsWith('img_');let tileable=true;
+function pick(name,canvas){texture=canvas;tileable=!isLogo(name);sendTexture();document.querySelectorAll('.tex button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.n===name))}
+const NAMES={cs180:'CS 180 logo',cs180tile:'CS 180 pattern',numbers:'Numbered grid',checker:'Checkerboard',dots:'Polka dots',stripes:'Stripes',plaid:'Plaid',rainbow:'Rainbow',peel:'Orange peel'};
+for(const n of ['numbers','cs180','cs180tile','checker','dots','stripes','plaid','rainbow','peel']){const c=TEX[n];const b=document.createElement('button');b.type='button';b.dataset.n=n;b.title=NAMES[n]+' texture';b.setAttribute('aria-label',NAMES[n]+' texture');const s=document.createElement('canvas');s.width=s.height=56;s.getContext('2d').drawImage(c,0,0,56,56);b.append(s);b.onclick=()=>pick(n,c);$('tex').append(b)}
 pick('numbers',TEX.numbers);
+// local image textures from realtime_tracking/data/textures (gitignored), e.g. cal.png: each
+// gets a button; a logo is placed once, centred, its transparent background left clear. A
+// gold copy is added too, since a dark logo vanishes on a dark object once shaded.
+function addTexButton(n,label,c){TEX[n]=c;NAMES[n]=label;const b=document.createElement('button');b.type='button';b.dataset.n=n;b.title=label+' texture';b.setAttribute('aria-label',label+' texture');const s=document.createElement('canvas');s.width=s.height=56;const g=s.getContext('2d'),k=Math.min(56/c.width,56/c.height);g.drawImage(c,(56-c.width*k)/2,(56-c.height*k)/2,c.width*k,c.height*k);b.append(s);b.onclick=()=>pick(n,c);$('tex').append(b)}
+function recolor(c,rgb){const o=document.createElement('canvas');o.width=c.width;o.height=c.height;const g=o.getContext('2d');g.drawImage(c,0,0);g.globalCompositeOperation='source-in';g.fillStyle=rgb;g.fillRect(0,0,o.width,o.height);return o}
+fetch('/textures').then(r=>r.ok?r.json():[]).then(async names=>{for(const f of names){
+ const bmp=await createImageBitmap(await (await fetch('/textures/'+encodeURIComponent(f))).blob());
+ const c=document.createElement('canvas');c.width=bmp.width;c.height=bmp.height;c.getContext('2d').drawImage(bmp,0,0);
+ const base=f.replace(/\.png$/,''),label=base==='cal'?'Cal':base;
+ addTexButton('img_'+base,label,c);addTexButton('img_'+base+'_gold',label+' (gold)',recolor(c,'#FDB515'));
+}}).catch(()=>{});
 $('upload').onchange=async e=>{const f=e.target.files[0];if(!f)return;const bmp=await createImageBitmap(f);const c=document.createElement('canvas');c.width=bmp.width;c.height=bmp.height;c.getContext('2d').drawImage(bmp,0,0);pick('',c)};
 
 // ---------- drawing: the server's textured layer, shaded by the frame's brightness, cut to the mask

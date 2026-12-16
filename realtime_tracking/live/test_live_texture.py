@@ -69,9 +69,45 @@ class MipTextureTest(unittest.TestCase):
         tex = checker()
         mip = lt.MipTexture(tex)
         uv = (np.array([[40.0, 40.0], [100.0, 72.0]]) + 0.5) / 256
-        np.testing.assert_allclose(mip.sample(uv, np.zeros(2)) * 255, tex[[40, 72], [40, 100]], atol=1)
+        near = mip.sample(uv, np.zeros(2))  # premultiplied RGBA; an RGB texture has alpha 1
+        np.testing.assert_allclose(near[:, :3] * 255, tex[[40, 72], [40, 100]], atol=1)
+        np.testing.assert_allclose(near[:, 3], 1.0)
         far = mip.sample(np.random.default_rng(1).random((50, 2)), np.full(50, 20.0))
-        np.testing.assert_allclose(far, tex.mean() / 255, atol=1e-3)
+        np.testing.assert_allclose(far[:, :3], tex.mean() / 255, atol=1e-3)
+
+    def test_transparent_parts_stay_clear_without_dark_fringes(self):
+        tex = np.zeros((64, 64, 4), np.uint8)
+        tex[:32] = (255, 60, 0, 255)  # opaque orange top half, fully clear bottom half
+        mip = lt.MipTexture(tex)
+        top, bottom = mip.sample(np.array([[0.5, 0.2], [0.5, 0.8]]), np.zeros(2))
+        self.assertAlmostEqual(top[3], 1.0, places=3)
+        self.assertAlmostEqual(bottom[3], 0.0, places=3)
+        far = mip.sample(np.array([[0.3, 0.3]]), np.array([20.0]))[0]  # fully blurred: half clear
+        self.assertAlmostEqual(far[3], 0.5, places=2)
+        np.testing.assert_allclose(far[:3] / far[3], (1.0, 60 / 255, 0.0), atol=0.02)  # still orange
+
+    def test_layer_alpha_is_the_texture_alpha(self):
+        tex = np.zeros((64, 64, 4), np.uint8)
+        tex[:, :32] = (255, 255, 255, 255)  # left half opaque white, right half clear
+        m = box_mask()
+        layer = lt.triplanar_layer(lt.MipTexture(tex), plane(1 / W), None, m, np.zeros(3), 1.0, feather=0)  # u spans 0..1
+        a = layer[..., 3][m]
+        self.assertGreater((a > 200).mean(), 0.2)
+        self.assertGreater((a < 50).mean(), 0.2)
+
+
+    def test_logo_is_one_centred_copy_clear_outside(self):
+        tex = np.full((64, 64, 4), 255, np.uint8)  # an all-opaque image, so its extent is visible
+        m = box_mask()
+        # coordinates centred on the object: -1..1 tiles across, so one copy covers the middle half
+        q = plane(2 / W) - np.array([1.0, H / W, 0.0])
+        layer = lt.triplanar_layer(lt.MipTexture(tex), q, None, m, np.zeros(3), 1.0, feather=0, logo=True)
+        a = layer[..., 3]
+        self.assertEqual(a[H // 2, W // 2], 255)              # centre: the image
+        self.assertEqual(a[H // 2, 12], 0)                    # far left: clear, not a second copy
+        self.assertEqual(a[H // 2, W - 13], 0)                # far right: clear
+        tiled = lt.triplanar_layer(lt.MipTexture(tex), q, None, m, np.zeros(3), 1.0, feather=0)
+        self.assertEqual(tiled[H // 2, 12, 3], 255)           # a pattern tiles there instead
 
 
 class TriplanarLayerTest(unittest.TestCase):
