@@ -87,6 +87,9 @@ section { scroll-margin-top: 20px; }
 figure { margin: 0; min-width: 0; }
 figure video, figure img { display: block; width: 100%; height: auto; border-radius: var(--radius); background: var(--panel); }
 figcaption { color: var(--muted); font-size: 0.9rem; margin-top: 0.5em; line-height: 1.5; }
+.overline { font-size: 0.85rem; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); margin: 2.2em 0 0.6em; }
+.overline:first-child { margin-top: 0; }
+#live-demo .second-row { margin-top: 3.2em; }  /* a little space between the two rows of top videos */
 .grid { display: grid; gap: 16px; }
 .grid-2 { grid-template-columns: repeat(2, 1fr); }
 .grid-3 { grid-template-columns: repeat(3, 1fr); }

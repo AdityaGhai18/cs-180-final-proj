@@ -8,7 +8,7 @@
   <meta name="description"
     content="Name an object on your webcam and give it a new pattern. We built a way to keep the pattern on its surface as it turns, live on a MacBook.">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="css/site.css">
+  <link rel="stylesheet" href="css/site.css?v=2">
 </head>
 
 <body>
@@ -27,13 +27,39 @@
 
   <main>
 
-    <div class="wide">
-      <figure class="teaser" id="live-demo">
-        <video data-loop controls muted loop playsinline preload="metadata" width="640" height="480"
-          poster="media/hero/teaser.jpg" src="media/hero/teaser.mp4"
-          aria-label="A numbered grid appears on a black cap. A hand presses the crown, then the grid changes to checks."></video>
-        <figcaption>We press down on the cap, let it spring back, then switch from numbers to checks while the tracker
-          keeps running.</figcaption>
+    <div class="wide" id="live-demo">
+      <div class="grid grid-3">
+        <figure>
+          <video data-loop controls muted loop playsinline preload="metadata" width="640" height="480"
+            poster="media/gallery/cal-shirt.jpg" src="media/gallery/cal-shirt.mp4"
+            aria-label="A person in a grey shirt moves and tugs the fabric while a gold Cal logo stays on the shirt."></video>
+          <figcaption>We type "shirt" and wrap a Cal logo on it in the scene in real-time.</figcaption>
+        </figure>
+        <figure>
+          <video data-loop controls muted loop playsinline preload="metadata" width="640" height="480"
+            poster="media/gallery/photo-shirt.jpg" src="media/gallery/photo-shirt.mp4"
+            aria-label="A portrait photo is wrapped onto a grey shirt and stays on as the fabric is stretched and pulled."></video>
+          <figcaption>Another texture on the same shirt, but with a photo of Professor Efros! It stretches with the fabric when it is pulled and follows the shirt.</figcaption>
+        </figure>
+        <figure>
+          <video data-loop controls muted loop playsinline preload="metadata" width="640" height="480"
+            poster="media/hero/teaser.jpg" src="media/hero/teaser.mp4"
+            aria-label="A numbered grid appears on a black cap. A hand presses the crown, then the grid changes to checks."></video>
+          <figcaption>We press down on the cap, let it spring back, then switch from numbers to checks while the tracker
+            keeps running.</figcaption>
+        </figure>
+      </div>
+
+      <figure class="second-row">
+        <video data-loop controls muted loop playsinline preload="metadata" width="1440" height="270"
+          poster="media/hero/sail-prompts.jpg" src="media/hero/sail-prompts.mp4"
+          aria-label="Three copies of a sailboat clip. In the second, a Cal logo is on the back sail; in the third, the front sail is checkered."></video>
+        <figcaption>Text-conditioned selection with SAM 3 (EfficientSAM3), still in real time. Typing
+          <strong>"back sail"</strong> wraps a logo onto the rear sail; <strong>"front sail"</strong> wraps checks onto
+          the front one. The clip plays on a real-time 30 fps clock, and each panel shows only the frames the demo
+          finished in time (about 10 per second). Video: "American Sonder Class boat" by Don Ramey Logan,
+          <a href="https://commons.wikimedia.org/wiki/File:American_Sonder_Class_boat_by_Don_Ramey_Logan.webm">Wikimedia
+          Commons</a>, <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>.</figcaption>
       </figure>
     </div>
 
@@ -141,7 +167,9 @@
         </figure>
         <p>The <strong>virtual mirror</strong> (Hilsmann and Eisert 2009) tracks a patch of fabric with a 2D mesh and
           uses the shirt's brightness to shade the portrait. A limitation of their approach is that the mesh only
-          covers the original patch, so it can't tell us how to extend the pattern around a newly visible side.
+          covers the original patch, so it can't tell us how to extend the pattern around a newly visible side. It is
+          also not text conditioned: it is built to track a textured patch on a shirt, so it can't be pointed at a
+          different object with natural language.
         </p>
         <p>Other common live filters include phone filters, which need a template prepared in advance for a face or a
           specific product.</p>
@@ -216,7 +244,10 @@
       <!-- Heilmeier Q3: what's new, and why we thought it would work. -->
       <section id="idea">
         <h2>What's novel in our project!</h2>
-        <p>SAM 3 finds the named object at 0.4 frames per second (fps) on our laptop. Once it marks the object's pixels,
+        <p>SAM 3 is the current state of the art for finding objects from a short text phrase. It runs at only 0.4
+          frames per second (fps) on our laptop, so we use it once, to find the object, not to track it. Our live demo
+          uses EfficientSAM3, a distilled SAM 3 about 8× smaller. SAM 3.1 wasn't an option, since it was built for
+          datacenter GPUs and its released code runs only on NVIDIA hardware. Once EfficientSAM3 marks the object's pixels,
           EdgeTAM (a tracker built to operate on-the-edge/directly on consumer devices) follows that mask at up to 18
           fps with comparable accuracy.</p>
         <p>The mask tells us where to stop drawing our pattern. To curve the pattern over the surface, we make a
@@ -354,8 +385,8 @@
           another.</p>
 
         <h3 id="find">When you press Find</h3>
-        <p>SAM 3 encodes incoming frames and matches your text prompt to a mask in about 0.3–0.4
-          seconds. DepthPro2-S estimates depth on a crop 2.5× the object's size, resized to 512 px. We use a fixed 60°
+        <p>EfficientSAM3 encodes incoming frames and matches your text prompt to a mask in about 0.5 seconds on our
+          laptop (full SAM 3, which the demo can also use, took 0.3–0.9 s depending on free memory). DepthPro2-S estimates depth on a crop 2.5× the object's size, resized to 512 px. We use a fixed 60°
           field of view (the most common FOV used by laptop webcams) to place those pixels in 3D and join them into
           triangles.
           A least-squares conformal map flattens the mesh while preserving local angles as closely as possible.
@@ -575,8 +606,8 @@
         </dl>
 
         <h3>Which models run when?</h3>
-        <p>Only EdgeTAM runs on every tracked frame. These counts include all the weights loaded for the SAM 3 version
-          of the demo.</p>
+        <p>Only EdgeTAM runs on every tracked frame. The demo finds objects with EfficientSAM3 by default, and SAM 3 can
+          be swapped in.</p>
         <div class="table-scroll">
           <table class="model-counts">
             <thead>
@@ -588,9 +619,14 @@
             </thead>
             <tbody>
               <tr>
-                <td>SAM 3</td>
-                <td>840,376,374</td>
+                <td>EfficientSAM3</td>
+                <td>103,557,882</td>
                 <td><a href="#find">Find</a> the object named in the prompt and produce its first mask.</td>
+              </tr>
+              <tr>
+                <td>SAM 3 (alternative)</td>
+                <td>840,376,374</td>
+                <td>Same job, larger and slower.</td>
               </tr>
               <tr>
                 <td>EdgeTAM</td>
@@ -754,6 +790,8 @@
         <ul>
           <li>SAM 3 finds the object from its name (<a href="https://arxiv.org/abs/2511.16719">arXiv 2511.16719</a>).
           </li>
+          <li>EfficientSAM3, a distilled SAM 3, finds the object in the live demo (<a
+              href="https://github.com/SimonZeng7108/efficientsam3">code</a>).</li>
           <li>EdgeTAM tracks the object on the laptop (<a href="https://arxiv.org/abs/2501.07256">arXiv 2501.07256</a>).
           </li>
           <li>Apple’s DepthPro2 estimates depth from one image (<a
