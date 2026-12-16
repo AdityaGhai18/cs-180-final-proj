@@ -79,12 +79,15 @@ def edge_on_outline(nrm_obj: np.ndarray, valid: np.ndarray, mask: np.ndarray, po
 
 
 class MipTexture:
-    """A tileable texture resampled to a power-of-two square and box-filtered down to 1 px."""
+    """A tileable texture resampled to a power-of-two square and box-filtered down to 1 px.
+
+    Kept as premultiplied RGBA (colour x alpha, alpha) so a texture with transparent parts (a logo
+    on a clear background) filters without dark fringes; RGB textures get alpha 1."""
 
     def __init__(self, texture: np.ndarray):
         h, w = texture.shape[:2]
         n = int(2 ** np.clip(np.round(np.log2(max(h, w))), 2, 10))
-        t = np.ascontiguousarray(texture[..., :3], np.float32) / 255.0
+        t = _premultiplied(texture)
         t = cv2.resize(t, (n, n), interpolation=cv2.INTER_AREA if n < max(h, w) else cv2.INTER_LINEAR)
         self.levels = [t]
         while self.levels[-1].shape[0] > 1:
@@ -92,15 +95,16 @@ class MipTexture:
             self.levels.append(0.25 * (a[0::2, 0::2] + a[1::2, 0::2] + a[0::2, 1::2] + a[1::2, 1::2]))
         self.size = n
 
-    def sample(self, uv: np.ndarray, lod: np.ndarray) -> np.ndarray:
+    def sample(self, uv: np.ndarray, lod: np.ndarray, clamp: bool = False) -> np.ndarray:
         """Trilinear lookup: ``uv`` (N, 2) in tiles (one tile = the whole texture), ``lod``
-        (N,) mip level (0 = full size). Returns (N, 3) float32."""
+        (N,) mip level (0 = full size). Returns (N, 4) float32, premultiplied RGBA."""
         top = len(self.levels) - 1
         lod = np.clip(np.nan_to_num(lod, nan=0.0), 0, top).astype(np.float32)
         l0 = np.minimum(lod.astype(np.int32), top - 1) if top else np.zeros(len(lod), np.int32)
         f = np.clip(lod - l0, 0, 1)[:, None]
-        frac = np.mod(uv, 1.0).astype(np.float32)
-        out = np.empty((len(uv), 3), np.float32)
+        # clamp: one copy of the image, transparent outside [0, 1) (a logo), not tiled
+        frac = (np.clip(uv, 0.0, 1.0) if clamp else np.mod(uv, 1.0)).astype(np.float32)
+        out = np.empty((len(uv), 4), np.float32)
         for lv in np.flatnonzero(np.bincount(l0, minlength=max(top, 1))):  # blend lv and lv + 1
             sel = np.flatnonzero(l0 == lv)
             uvs = frac[sel]
@@ -109,16 +113,27 @@ class MipTexture:
             out[sel] = lo + f[sel] * (hi - lo)
         if top == 0:
             out[:] = self.levels[0][0, 0]
+        if clamp:
+            out[((uv < 0) | (uv >= 1)).any(1)] = 0.0  # premultiplied: fully clear
         return out
 
 
+def _premultiplied(texture: np.ndarray) -> np.ndarray:
+    """(H, W, 4) float32 in [0, 1]: RGB x alpha, alpha (alpha 1 for an RGB texture)."""
+    t = np.ascontiguousarray(texture, np.float32) / 255.0
+    if t.ndim == 2:
+        t = np.dstack([t, t, t])
+    a = t[..., 3:4] if t.shape[2] == 4 else np.ones(t.shape[:2] + (1,), np.float32)
+    return np.ascontiguousarray(np.dstack([t[..., :3] * a, a]))
+
+
 def _remap(img: np.ndarray, xy: np.ndarray) -> np.ndarray:
-    n = len(xy)
+    n, c = len(xy), img.shape[2]
     if img.shape[0] == 1:
-        return np.broadcast_to(img[0, 0], (n, 3))
+        return np.broadcast_to(img[0, 0], (n, c))
     pad = (-n) % 1024  # cv2.remap caps each map side at 32767
     m = np.concatenate([xy, np.zeros((pad, 2), np.float32)]).reshape(-1, 1024, 2)
-    return cv2.remap(img, m, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP).reshape(-1, 3)[:n]
+    return cv2.remap(img, m, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP).reshape(-1, c)[:n]
 
 
 def footprint(q: np.ndarray) -> np.ndarray:
@@ -155,7 +170,7 @@ def _pow(x: np.ndarray, k: int) -> np.ndarray:
 def triplanar_layer(mip: MipTexture, obj: np.ndarray, nrm: np.ndarray | None, valid: np.ndarray,
                     origin, tile: float, mask: np.ndarray | None = None,
                     k: int = TRIPLANAR_K, bias: float = MIP_BIAS,
-                    feather: float = FEATHER_PX) -> np.ndarray:
+                    feather: float = FEATHER_PX, logo: bool = False) -> np.ndarray:
     """RGBA uint8 layer: mip-mapped triplanar texture at the valid pixels, transparent
     elsewhere, with a ``feather``-px soft edge along the outline of ``mask``. With ``nrm``
     None, ``obj`` holds surface coordinates (u, v, 0) and the texture is looked up at (u, v)."""
@@ -178,19 +193,21 @@ def triplanar_layer(mip: MipTexture, obj: np.ndarray, nrm: np.ndarray | None, va
         w = _pow(np.abs(np.nan_to_num(nrm[sl][ys, xs])).astype(np.float32), k)
         w[w <= MIN_PLANE_WEIGHT * w.max(1, keepdims=True)] = 0  # an invisible share: not sampled
         w /= np.maximum(w.sum(1, keepdims=True), 1e-12)
-    rgb = np.zeros((len(ys), 3), np.float32)
+    rgba = np.zeros((len(ys), 4), np.float32)  # premultiplied
     for i, (a, b) in enumerate(((1, 2), (0, 2), (0, 1))):  # x-, y-, z-facing planes
         use = np.flatnonzero(w[:, i] > MIN_PLANE_WEIGHT)
         if len(use):
-            rgb[use] += w[use, i, None] * mip.sample(qv[use][:, [a, b]], lod[use])
+            # logo: coordinates are centred on the object, so shift by half an image to centre it
+            rgba[use] += w[use, i, None] * mip.sample(qv[use][:, [a, b]] + (0.5 if logo else 0.0), lod[use], clamp=logo)
     sub = layer[sl]
-    sub[ys, xs, :3] = np.clip(rgb * 255 + 0.5, 0, 255).astype(np.uint8)
-    alpha = np.full(len(ys), 255, np.uint8)
+    tex_a = rgba[:, 3]
+    sub[ys, xs, :3] = np.clip(rgba[:, :3] / np.maximum(tex_a, 1e-4)[:, None] * 255 + 0.5, 0, 255).astype(np.uint8)
+    alpha = np.ones(len(ys), np.float32)
     if feather > 0 and mask is not None:
         m = np.pad(mask[sl], 1).astype(np.uint8)
         dist = cv2.distanceTransform(m, cv2.DIST_L2, 3)[1:-1, 1:-1][ys, xs]
-        alpha = np.clip(255 * (dist - 0.5) / feather, 64, 255).astype(np.uint8)
-    sub[ys, xs, 3] = alpha
+        alpha = np.clip((dist - 0.5) / feather, 0.25, 1.0)
+    sub[ys, xs, 3] = np.clip(255 * alpha * np.clip(tex_a, 0, 1) + 0.5, 0, 255).astype(np.uint8)  # edge x texture
     return layer
 
 
@@ -214,6 +231,7 @@ uniform sampler2D nrm;   // xyz = smoothed object normal, w = alpha
 uniform float sharp;
 uniform float min_w;
 uniform int planar;      // 1: qv.xy are surface coordinates, no triplanar blend
+uniform int logo;        // 1: one centred copy, clear outside it (a logo), instead of tiling
 uniform ivec2 size;
 out vec4 o;
 const float FAR = 1e18;
@@ -225,6 +243,13 @@ vec3 step_(ivec2 p, ivec2 d, vec3 c) {
     vec3 g = dot(df, df) <= dot(db, db) ? df : db;
     return g.x >= FAR ? vec3(0.0) : g;
 }
+vec4 look(vec2 uv, vec2 gx, vec2 gy) {
+    if (logo == 1) {
+        uv += 0.5;
+        if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) return vec4(0.0);
+    }
+    return textureGrad(tex, uv, gx, gy);
+}
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
     vec4 c = texelFetch(qv, p, 0);
@@ -233,18 +258,19 @@ void main() {
     vec3 gy = step_(p, ivec2(0, 1), c.xyz);
     vec4 nn = texelFetch(nrm, p, 0);
     if (planar == 1) {
-        o = vec4(clamp(textureGrad(tex, c.xy, gx.xy, gy.xy).rgb, 0.0, 1.0), nn.w);
+        vec4 t = look(c.xy, gx.xy, gy.xy);  // premultiplied
+        o = vec4(clamp(t.rgb / max(t.a, 1e-4), 0.0, 1.0), nn.w * clamp(t.a, 0.0, 1.0));
         return;
     }
     vec3 w = pow(abs(nn.xyz), vec3(sharp));
     w /= max(w.x + w.y + w.z, 1e-12);
     w *= step(min_w * max(w.x, max(w.y, w.z)), w);
     w /= max(w.x + w.y + w.z, 1e-12);
-    vec3 col = vec3(0.0);
-    if (w.x > 0.0) col += w.x * textureGrad(tex, c.yz, gx.yz, gy.yz).rgb;
-    if (w.y > 0.0) col += w.y * textureGrad(tex, c.xz, gx.xz, gy.xz).rgb;
-    if (w.z > 0.0) col += w.z * textureGrad(tex, c.xy, gx.xy, gy.xy).rgb;
-    o = vec4(clamp(col, 0.0, 1.0), nn.w);
+    vec4 col = vec4(0.0);  // premultiplied RGBA: a logo's clear background stays clear
+    if (w.x > 0.0) col += w.x * look(c.yz, gx.yz, gy.yz);
+    if (w.y > 0.0) col += w.y * look(c.xz, gx.xz, gy.xz);
+    if (w.z > 0.0) col += w.z * look(c.xy, gx.xy, gy.xy);
+    o = vec4(clamp(col.rgb / max(col.a, 1e-4), 0.0, 1.0), nn.w * clamp(col.a, 0.0, 1.0));
 }
 """
 
@@ -272,9 +298,8 @@ class GLTriplanar:
             return self._mat
         if self._mat is not None:
             self._mat.release()
-        img = np.ascontiguousarray(texture[..., :3], np.uint8)
-        h, w = img.shape[:2]
-        rgba = np.dstack([img, np.full((h, w, 1), 255, np.uint8)])
+        h, w = texture.shape[:2]
+        rgba = np.clip(_premultiplied(texture) * 255 + 0.5, 0, 255).astype(np.uint8)  # mipmaps filter it cleanly
         t = self.ctx.texture((w, h), 4, rgba.tobytes())
         t.build_mipmaps()
         t.filter = (self.M.LINEAR_MIPMAP_LINEAR, self.M.LINEAR)
@@ -299,7 +324,7 @@ class GLTriplanar:
 
     def layer(self, texture: np.ndarray, obj: np.ndarray, nrm: np.ndarray, valid: np.ndarray,
               origin, tile: float, mask: np.ndarray | None = None, k: int = TRIPLANAR_K,
-              feather: float = FEATHER_PX) -> np.ndarray:
+              feather: float = FEATHER_PX, logo: bool = False) -> np.ndarray:
         H, W = valid.shape
         layer = np.zeros((H, W, 4), np.uint8)
         if not valid.any():
@@ -328,6 +353,9 @@ class GLTriplanar:
         self.n_tex.use(2)
         self.prog["sharp"].value = float(k)
         self.prog["planar"].value = int(nrm is None)
+        self.prog["logo"].value = int(logo)
+        mat = self._material(texture)
+        mat.repeat_x = mat.repeat_y = not logo  # a logo's edge must not filter in its far side
         self.prog["min_w"].value = float(MIN_PLANE_WEIGHT)
         self.prog["size"].value = (W, H)
         self.fbo.use()

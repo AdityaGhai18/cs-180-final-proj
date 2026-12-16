@@ -63,8 +63,8 @@
       <dl>
         <dt>Question</dt><dd>How often do we need to ask SAM 3 which pixels belong to the object?</dd>
         <dt>What we did</dt><dd>We tried SAM 3 on every frame, then tried running it once and following the mask with EdgeTAM or with feature matching. We also let SAM 3 recheck EdgeTAM in the background. For input size and cropping, we scored 21 DAVIS video-prompt pairs where SAM 3 had found the right object.</dd>
-        <dt>What we found</dt><dd>On car-shadow, EdgeTAM raised the rate from 0.4 to 5 fps and the mask score (J&amp;F, which measures overlap and boundary accuracy) from 0.96 to 0.99. Across the 21 pairs, EdgeTAM reached 18 fps on a 512 px crop. Its score of 0.892 nearly matched the 0.893 on the full 1024 px frame.</dd>
-        <dt>Decision</dt><dd class="decision">We use SAM 3 to find the object once, then run EdgeTAM on a 512 px crop around its last mask.</dd>
+        <dt>What we found</dt><dd>On car-shadow, EdgeTAM raised the rate from 0.4 to 5 fps and the mask score (J&amp;F, which measures overlap and boundary accuracy) from 0.96 to 0.99. Across the 21 pairs, EdgeTAM reached 18 fps on a 512 px crop. Its score of 0.892 nearly matched the 0.893 on the full 1024 px frame. SAM 3.1 adds faster video tracking to the original SAM 3, but it was built for datacenter GPUs (Meta reports SAM 3's speeds on NVIDIA H200s) and its released code runs only on NVIDIA hardware (a community Mac port runs at about 0.5 fps), so we couldn't use it on our Macs.</dd>
+        <dt>Decision</dt><dd class="decision">We use SAM 3 (EfficientSAM3 in the live demo) to find the object once, then run EdgeTAM on a 512 px crop around its last mask.</dd>
       </dl>
       <figure>
         <video data-loop preload="metadata" poster="media/experiments/tracking-car-shadow.jpg" src="media/experiments/tracking-car-shadow.mp4" muted loop playsinline></video>

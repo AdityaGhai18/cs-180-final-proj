@@ -102,6 +102,7 @@ SMOOTH_SIGMA_PX = 2.0       # depth smoothing inside the mask before meshing (pe
 PIECE_SEAM_FRAC = 0.05      # a grown piece's seam mismatch fades out over this x model size
 DEFAULT_HFOV_DEG = 60.0     # camera's horizontal field of view when not told (a typical laptop webcam)
 TILE_REPEATS = 3            # texture tiles across the object's robust size (fewer = bigger pattern)
+LOGO_REPEATS = 3.6          # a single image (logo, photo): one copy, about 45% of the object's width, centred
 
 
 def fit_affine(src: np.ndarray, dst: np.ndarray, iters: int = 4, trim: float = 0.8,
@@ -394,7 +395,7 @@ class FastGrowMethod(MemoryMethod):
         # texture placement from the robust extent: the bounding box is inflated by a few
         # background-depth vertices along the outline, which makes the tiles far too big
         self._tile_origin = np.median(v, axis=0)
-        self._tile_world = self.size / TILE_REPEATS
+        self._tile_world = self.size / getattr(self, "tile_repeats", TILE_REPEATS)
         # surface coordinates (``surface_uv``): the frame-0 surface flattened, one unit = one
         # unit of length along the surface; x, y of frame 0 fix its rotation and position
         t0 = time.perf_counter()
@@ -616,6 +617,9 @@ class LiveFastGrow:
         # texture wraps around the object; "triplanar": object position seen along 3 axes
         self.mapping = mapping
         self.clean_texture = clean_texture  # live_texture: smooth normals, mipmaps, no edge-on rim
+        # logo=True (the page sent a single image, not a repeating pattern): one centred copy,
+        # transparent beyond its edges, instead of tiling; size applies from the next Find
+        self.logo = False
         self._mip, self._mip_src = None, None
         self._gl_tex = None  # GLTriplanar once the GL renderer is up; False: NumPy layer
         self.lock = threading.Lock()
@@ -693,6 +697,7 @@ class LiveFastGrow:
             self.renderer = _renderer()
         self.method = FastGrowMethod(self.depth, renderer=self.renderer)
         self.method.crop_depth = self.crop_depth
+        self.method.tile_repeats = LOGO_REPEATS if self.logo else TILE_REPEATS
         self.indices[0.0] = 0
         self.method.initialize(InitData(frame=self.frame0, mask=self.mask0, timestamp=0.0, K=K,
                                         placement=Placement.from_mask(self.mask0), depth=d,
@@ -834,8 +839,8 @@ class LiveFastGrow:
                     print(f"GPU texture layer unavailable ({type(e).__name__}: {e})", flush=True)
         self.timings["texture_on"] = "GPU" if self._gl_tex else "CPU"
         if self._gl_tex:
-            return self._gl_tex.layer(texture, obj, nrm, valid, origin, tile, mask)
-        return triplanar_layer(self._mip_for(texture), obj, nrm, valid, origin, tile, mask)
+            return self._gl_tex.layer(texture, obj, nrm, valid, origin, tile, mask, logo=self.logo)
+        return triplanar_layer(self._mip_for(texture), obj, nrm, valid, origin, tile, mask, logo=self.logo)
 
     def _mip_for(self, texture: np.ndarray) -> MipTexture:
         if self._mip is None or self._mip_src is not texture:  # the page sent a new texture

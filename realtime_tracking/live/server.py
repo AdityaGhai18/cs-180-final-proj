@@ -93,7 +93,11 @@ class ChildDetector:
                 except Exception as e:  # noqa: BLE001 - fall back to a full detection
                     print(f"pre-encode failed: {e}", flush=True)
             latest, self.latest = self.latest, None
-            if latest is not None and time.time() - latest[2] <= PRE_ENCODE_MAX_AGE_S:
+            # reuse it only if it is recent and the same size as now: an encode still in flight
+            # from an earlier session (another frame size) would start tracking on a frame that
+            # doesn't match the ones that follow, and optical flow then fails
+            if (latest is not None and time.time() - latest[2] <= PRE_ENCODE_MAX_AGE_S
+                    and latest[1].shape == frame.shape):
                 masks, scores, secs = self.proc.call("decode", latest[0], prompt)
                 return masks, scores, secs, latest[1]
         masks, scores, secs = self.proc.call("detect", frame, prompt)
@@ -129,7 +133,7 @@ class Engine:
         t = time.perf_counter()
         self.edgetam = EdgeTamTracker(self.device, size=size)
         self.tracker = CropTracker(self.edgetam) if crop else self.edgetam
-        self.texture = None  # RGB uint8, sent by the browser; the 3D wrap samples it here
+        self.texture = None  # RGB or RGBA uint8 (RGBA keeps a logo's transparency), sent by the browser
         # 3D wraps, picked in the page's Wrap menu (from the next Find): fast grow (default) and,
         # when coremltools and its model are installed, teammates' Core ML Experiment 12
         self.wraps = {"fastgrow": LiveFastGrow(self.depth3d)}
@@ -182,6 +186,7 @@ class Engine:
                 w.reset()
         if self.live3d is not None:
             self.live3d.start(frame, mask)
+        self.recoveries = 0
         self.tracking = True
         return {"found": True, "score": float(scores[i]), "count": int(len(masks)),
                 "sam3_ms": secs * 1000, "start_ms": start_s * 1000, "mask": mask}
@@ -199,8 +204,22 @@ class Engine:
             try:
                 res["layer"] = self.live3d.step(frame, mask, self.texture)
             except Exception as e:  # never let the 3D wrap kill tracking
-                print(f"3D wrap error: {type(e).__name__}: {e}", flush=True)
-                self.live3d.status = "failed"
+                import traceback
+                print(f"3D wrap error: {type(e).__name__}: {e}\n{traceback.format_exc()}", flush=True)
+                # recover instead of switching the texture off for the rest of the session: rebuild
+                # the 3D model from this frame (the wrap's own re-anchor), at most 3 times per Find
+                # (an intermittent optical-flow size mismatch inside the tracker hit this mid-clip)
+                self.recoveries = getattr(self, "recoveries", 0) + 1
+                reanchor = getattr(self.live3d, "_reanchor", None)
+                if reanchor is not None and self.recoveries <= 3 and mask.any():
+                    try:
+                        reanchor(frame, mask)
+                        print(f"3D wrap recovered (re-anchored, {self.recoveries}/3)", flush=True)
+                    except Exception as e2:  # noqa: BLE001
+                        print(f"3D wrap recovery failed: {e2}", flush=True)
+                        self.live3d.status = "failed"
+                else:
+                    self.live3d.status = "failed"
             res["w3d_ms"] = (time.perf_counter() - t2) * 1000
         return res
 
@@ -263,6 +282,12 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
     prompt = None  # set by a "find" message; the next frame goes to SAM 3
     rec = None     # folder while recording: every frame (as sent) + mask + reply, for offline replay
     engine.tracking = False
+    # a new connection starts clean: a 3D model or pre-encoded frame left from the last one (maybe
+    # at another frame size, e.g. a replayed clip) crashed optical flow on the next re-anchor
+    for w in engine.wraps.values():
+        w.reset()
+    if hasattr(engine.sam3, "latest"):
+        engine.sam3.latest = None
     async for msg in ws:
         if msg.type == WSMsgType.TEXT:
             cmd = json.loads(msg.data)
@@ -299,7 +324,12 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     engine.method = cmd["value"]
             elif cmd.get("type") == "texture":
                 png = np.frombuffer(base64.b64decode(cmd["png"]), np.uint8)
-                engine.texture = cv2.cvtColor(cv2.imdecode(png, cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+                img = cv2.imdecode(png, cv2.IMREAD_UNCHANGED)  # keep a logo's transparency
+                if img.ndim == 2:
+                    img = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
+                engine.texture = cv2.cvtColor(img, cv2.COLOR_BGRA2RGBA if img.shape[2] == 4 else cv2.COLOR_BGR2RGB)
+                # a single image (upload, logo, gradient) is placed once, centred; patterns tile
+                engine.wraps["fastgrow"].logo = not cmd.get("tileable", True)
             continue
         if msg.type != WSMsgType.BINARY:
             continue
@@ -355,6 +385,21 @@ async def index(request: web.Request) -> web.FileResponse:
     return web.FileResponse(HERE / "index.html")
 
 
+TEXTURE_DIR = HERE.parent / "data" / "textures"  # local image textures (gitignored, e.g. logos)
+
+
+async def local_textures(request: web.Request) -> web.Response:
+    """The PNGs in data/textures, listed (``/textures``) or served (``/textures/<name>``)."""
+    name = request.match_info.get("name")
+    if name is None:
+        names = sorted(p.name for p in TEXTURE_DIR.glob("*.png")) if TEXTURE_DIR.is_dir() else []
+        return web.json_response(names)
+    path = (TEXTURE_DIR / name).resolve()
+    if path.parent != TEXTURE_DIR.resolve() or path.suffix != ".png" or not path.is_file():
+        raise web.HTTPNotFound()
+    return web.FileResponse(path)
+
+
 async def save_video(request: web.Request) -> web.Response:
     """Save only explicitly recorded browser video to the user's Desktop."""
     origin = request.headers.get("Origin")
@@ -397,6 +442,8 @@ def main():
             wrap=args.wrap, progress=app["progress"]))
     app.on_startup.append(boot)
     app.router.add_get("/", index)
+    app.router.add_get("/textures", local_textures)
+    app.router.add_get("/textures/{name}", local_textures)
     app.router.add_get("/ws", ws_handler)
     app.router.add_post("/recording", save_video)
     print(f"open http://localhost:{args.port}", flush=True)
